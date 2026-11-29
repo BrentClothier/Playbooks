@@ -83,13 +83,14 @@ def container(image, data, hba, command):
             raise ValueError("Scratch container identity changed")
         if info[0].get("State", {}).get("Running"):
             docker(["stop", "--time=30", cid], stdout=subprocess.DEVNULL)
-        docker(["rm", cid], stdout=subprocess.DEVNULL)
+        docker(["rm", "-v", cid], stdout=subprocess.DEVNULL)
 
 
 def server_args():
     return ["postgres", "-D", DATA, "-c", "listen_addresses=",
             "-c", "unix_socket_directories=/tmp",
-            "-c", "hba_file=/recovery-hba.conf"]
+            "-c", "hba_file=/recovery-hba.conf", "-c", "ssl=off",
+            "-c", "shared_preload_libraries=", "-c", "archive_mode=off"]
 
 
 def psql(cid, user, db, sql):
@@ -178,7 +179,7 @@ def restore(bundle):
                 raise ValueError("Empty logical dump")
         with container(image, fresh, hba,
                        ["initdb", "-D", DATA, "-U", user,
-                        "--auth-local=trust", "--auth-host=reject"]) as cid:
+                        "--auth-local=trust", "--auth-host=scram-sha-256"]) as cid:
             docker(["start", "-a", cid], stdout=subprocess.DEVNULL)
             if output(["inspect", "--format={{.State.ExitCode}}", cid]) != "0":
                 raise ValueError("Fresh database initialization failed")
