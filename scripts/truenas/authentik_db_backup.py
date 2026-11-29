@@ -15,11 +15,11 @@ import subprocess
 import sys
 import tempfile
 
-SOURCE = Path("/mnt/USB_Storage_Space/appdata/authentik/database")
+SOURCE = Path("/mnt/USB_Storage_Space/appdata/authentik-catalog/database")
 BACKUP = Path("/mnt/Backup/system")
 DEST = BACKUP / "authentik-db"
-PROJECT = "ix-authentik"
-IMAGE = "postgres:16@sha256:933463a6c8eba2b9f5cd414138738cd8d5519cd2c471214c222652f547a66a32"
+PROJECT = "ix-authentik-catalog"
+IMAGE = "postgres:18.7-trixie@sha256:eb63372c1e05c755f55fa30cbd07aecc443676fc6c0fa90b9002d01537841e1a"
 DOCKER = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 
@@ -52,7 +52,7 @@ def private_dir(path):
 
 def container_id():
     ids = capture(["ps", "--filter", "label=com.docker.compose.project=" + PROJECT,
-                   "--filter", "label=com.docker.compose.service=postgresql",
+                   "--filter", "label=com.docker.compose.service=postgres",
                    "--format", "{{.ID}}"]).splitlines()
     if len(ids) != 1 or not re.fullmatch(r"[0-9a-f]{12,64}", ids[0]):
         raise ValueError("Expected one running PostgreSQL service")
@@ -60,7 +60,7 @@ def container_id():
     if capture(["inspect", "--format", "{{.Config.Image}}", cid]) != IMAGE:
         raise ValueError("Unexpected database image")
     mounts = json.loads(capture(["inspect", "--format", "{{json .Mounts}}", cid]))
-    matches = [m for m in mounts if m.get("Destination") == "/var/lib/postgresql/data"]
+    matches = [m for m in mounts if m.get("Destination") == "/var/lib/postgresql"]
     if (len(matches) != 1 or matches[0].get("Type") != "bind"
             or matches[0].get("Source") != str(SOURCE) or matches[0].get("RW") is not True):
         raise ValueError("Unexpected database mount")
@@ -73,11 +73,11 @@ def create_archive(cid, dest, before_publish):
     with tempfile.NamedTemporaryFile(dir=dest, prefix=".partial-", delete=False) as out:
         tmp = Path(out.name)
         try:
-            run(["exec", "--user", "postgres", cid, "sh", "-c",
-                 'test -n "$POSTGRES_USER" && test -n "$POSTGRES_DB" && '
+            run(["exec", "--user", "999:999", cid, "sh", "-c",
+                 'test "$POSTGRES_USER" = authentik && test "$POSTGRES_DB" = authentik && '
                  'test -n "$POSTGRES_PASSWORD" && export PGPASSWORD="$POSTGRES_PASSWORD" && '
                  'exec pg_dump --format=custom --no-password --host=127.0.0.1 '
-                 '--username="$POSTGRES_USER" --dbname="$POSTGRES_DB"'],
+                 '--port="${PGPORT:-5432}" --username="$POSTGRES_USER" --dbname="$POSTGRES_DB"'],
                 stdout=out)
             out.flush()
             os.fsync(out.fileno())
@@ -85,11 +85,11 @@ def create_archive(cid, dest, before_publish):
             if not size:
                 raise ValueError("Empty archive")
             with tmp.open("rb") as inp:
-                run(["exec", "-i", "--user", "postgres", cid,
+                run(["exec", "-i", "--user", "999:999", cid,
                      "pg_restore", "--list"], stdin=inp, stdout=subprocess.DEVNULL)
             before_publish()
             stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-            final = dest / ("authentik-" + stamp + ".dump")
+            final = dest / ("authentik-pg18-" + stamp + ".dump")
             os.link(tmp, final)
             fd = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
