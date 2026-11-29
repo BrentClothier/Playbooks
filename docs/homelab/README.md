@@ -42,13 +42,13 @@ Use logical hostnames and roles instead.
 
 ChatGPT reaches the HomeLab through an outbound-only secure MCP tunnel. The MCP service exposes narrowly scoped integrations:
 
-- **TrueNAS:** primary storage and application host; bounded read-only diagnostics deployed, staged administrative capabilities planned.
+- **TrueNAS:** primary storage and application host; bounded diagnostics and backend-scoped dataset, snapshot, application lifecycle and reviewed application creation actions.
 - **Proxmox:** transitional read-only infrastructure visibility.
 - **Semaphore:** controlled execution of existing automation templates.
 - **Portainer:** Docker visibility, selected container actions, and guarded Git-backed stack redeploys.
 - **UniFi:** network visibility and retained system-event telemetry.
 
-Use native TrueNAS APIs for future narrow administrative operations and Semaphore for approved repeatable automation. Current TrueNAS MCP actions are read-only. Arbitrary shell or SSH execution is intentionally not exposed through MCP.
+Use native TrueNAS APIs for narrowly scoped administrative operations and Semaphore for approved repeatable automation. Discover live approved actions; deployment profiles and backend allowlists govern writes. Arbitrary shell or SSH execution is intentionally not exposed through MCP.
 
 See [architecture.md](architecture.md), [automation.md](automation.md), and [operations.md](operations.md).
 
@@ -69,4 +69,6 @@ See [architecture.md](architecture.md), [automation.md](automation.md), and [ope
 
 Prefer small updates alongside infrastructure changes. Where practical, automation may refresh factual inventory, but generated data must remain public-safe and must never include secrets.
 
-Last structured review: 2026-11-27.
+Current migration ordering and Authentik recovery gates: [operations.md](operations.md#revised-consolidation-roadmap-owner-decision-november-28-2026).
+
+Last structured review: 2026-11-28.
