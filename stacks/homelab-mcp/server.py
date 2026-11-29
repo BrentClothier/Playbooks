@@ -3267,6 +3267,10 @@ from semaphore_bootstrap import register as register_semaphore_bootstrap
 register_semaphore_bootstrap(mcp)
 
 
+from authentik_read import register as register_authentik
+register_authentik(mcp)
+
+
 if __name__ == "__main__":
     start_unifi_syslog_receiver()
     mcp.run(transport="http", host="0.0.0.0", port=8000)
