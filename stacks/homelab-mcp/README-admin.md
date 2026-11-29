@@ -153,6 +153,6 @@ source stopped, export counts and integrity separately. Preflight does not
 inspect backup contents. Creates with web port **unpublished** to prevent
 exposure of the default bootstrap account. Restore via reviewed owner-side
 procedure, verify identities, then configure private access and OIDC separately.
-The future HTTPS URL derives from the configured TrueNAS Tailscale hostname.
+The unpublished bootstrap uses a loopback base URL. Set the final private HTTPS URL separately before enabling access.
 No arbitrary app values, no update/delete, persistent attempt fence.
 Do not self-redeploy MCP. Disable the profile after creation.
