@@ -1002,5 +1002,55 @@ class ReviewedCatalogTests(unittest.IsolatedAsyncioTestCase):
                 write.assert_awaited_once()
 
 
+    def test_authentik_render(self):
+        root = "${AUTHENTIK_APPDATA_ROOT:?Set approved appdata root}"
+        bind = "${AUTHENTIK_BIND_ADDRESS:?Set approved private host address}"
+        # These are literal Compose interpolation tokens.
+        root, bind = root.replace("\\", ""), bind.replace("\\", "")
+        template = "\n".join([root] * 8 + [bind, "$POSTGRES_DB", "$POSTGRES_USER"])
+        out = tn._render_authentik(template, "192.168.1.10")
+        self.assertEqual(out.count("/mnt/" + tn._AUTHENTIK_ROOT), 8)
+        for address in ("0.0.0.0", "8.8.8.8", "::"):
+            with self.assertRaises(ValueError):
+                tn._render_authentik(template, address)
+        with self.assertRaises(RuntimeError):
+            tn._render_authentik(template + "$OTHER", "192.168.1.10")
+        with self.assertRaises(RuntimeError):
+            tn._render_authentik(template + root, "192.168.1.10")
+
+    async def test_authentik_create_gates(self):
+        with patch.object(tn, "_write_credentials"), \
+                patch.dict(os.environ, {"TRUENAS_CATALOG_BIND_ADDRESS": "192.168.1.10"}), \
+                patch.object(tn, "_authentik_preflight", new_callable=AsyncMock,
+                             return_value={"preflight_passed": False}) as preflight, \
+                patch.object(tn, "_pinned_compose", new_callable=AsyncMock,
+                             return_value="reviewed") as fetch, \
+                patch.object(tn, "_render_authentik", return_value="rendered"), \
+                patch.object(tn, "_admin_exchange", new_callable=AsyncMock,
+                             side_effect=RuntimeError("ambiguous")) as write, \
+                tempfile.TemporaryDirectory() as tmp, \
+                patch.object(tn, "_AUTHENTIK_ATTEMPT", Path(tmp) / "attempt.json"):
+            with patch.dict(os.environ, {"TRUENAS_AUTHENTIK_DEPLOY_ENABLED": "false"}):
+                with self.assertRaises(ValueError):
+                    await tn._custom_create("authentik-migration", tn._AUTHENTIK_CONFIRM)
+            with patch.dict(os.environ, {"TRUENAS_AUTHENTIK_DEPLOY_ENABLED": "true"}):
+                with self.assertRaises(ValueError):
+                    await tn._custom_create("authentik-migration", "wrong")
+                with self.assertRaises(ValueError):
+                    await tn._custom_create("authentik-migration", tn._AUTHENTIK_CONFIRM)
+                write.assert_not_awaited()
+                self.assertFalse(tn._AUTHENTIK_ATTEMPT.exists())
+                preflight.return_value = {"preflight_passed": True}
+                with self.assertRaises(RuntimeError):
+                    await tn._custom_create("authentik-migration", tn._AUTHENTIK_CONFIRM)
+                fetch.assert_awaited_once_with(tn._AUTHENTIK_REV, tn._AUTHENTIK_BLOB,
+                                               "stacks/authentik-truenas/docker-compose.yml")
+                write.assert_awaited_once_with("app.create", [{"app_name": "authentik",
+                    "custom_app": True, "custom_compose_config_string": "rendered"}])
+                self.assertTrue(tn._AUTHENTIK_ATTEMPT.exists())
+                with self.assertRaises(ValueError):
+                    await tn._custom_create("authentik-migration", tn._AUTHENTIK_CONFIRM)
+                write.assert_awaited_once()
+
 if __name__ == "__main__":
     unittest.main()

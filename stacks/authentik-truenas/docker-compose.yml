@@ -1,0 +1,74 @@
+# Immutable migration template; no Docker socket, Redis, or public DB port.
+services:
+  postgresql:
+    image: postgres:16@sha256:933463a6c8eba2b9f5cd414138738cd8d5519cd2c471214c222652f547a66a32
+    restart: unless-stopped
+    env_file:
+      - path: ${AUTHENTIK_APPDATA_ROOT:?Set approved appdata root}/private/database.env
+        format: raw
+    volumes:
+      - type: bind
+        source: ${AUTHENTIK_APPDATA_ROOT:?Set approved appdata root}/database
+        target: /var/lib/postgresql/data
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d \"$$POSTGRES_DB\" -U \"$$POSTGRES_USER\""]
+      start_period: 60s
+      interval: 10s
+      timeout: 5s
+      retries: 30
+  server:
+    image: ghcr.io/goauthentik/server:2026.5.3@sha256:377ee38726785f98aafc3665202ad198a366fa979b0f61c0660a9c05e3a9b1b3
+    command: server
+    restart: unless-stopped
+    shm_size: 512mb
+    env_file:
+      - path: ${AUTHENTIK_APPDATA_ROOT:?Set approved appdata root}/private/authentik.env
+        format: raw
+    environment:
+      AUTHENTIK_POSTGRESQL__HOST: postgresql
+      AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
+      AUTHENTIK_DISABLE_UPDATE_CHECK: "true"
+    depends_on:
+      postgresql:
+        condition: service_healthy
+    volumes:
+      - type: bind
+        source: ${AUTHENTIK_APPDATA_ROOT:?Set approved appdata root}/media
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AUTHENTIK_APPDATA_ROOT:?Set approved appdata root}/templates
+        target: /templates
+        bind:
+          create_host_path: false
+    ports:
+      - "${AUTHENTIK_BIND_ADDRESS:?Set approved private host address}:9000:9000"
+  worker:
+    image: ghcr.io/goauthentik/server:2026.5.3@sha256:377ee38726785f98aafc3665202ad198a366fa979b0f61c0660a9c05e3a9b1b3
+    command: worker
+    restart: unless-stopped
+    shm_size: 512mb
+    env_file:
+      - path: ${AUTHENTIK_APPDATA_ROOT:?Set approved appdata root}/private/authentik.env
+        format: raw
+    environment:
+      AUTHENTIK_POSTGRESQL__HOST: postgresql
+      AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
+      AUTHENTIK_DISABLE_UPDATE_CHECK: "true"
+    depends_on:
+      postgresql:
+        condition: service_healthy
+    volumes:
+      - type: bind
+        source: ${AUTHENTIK_APPDATA_ROOT:?Set approved appdata root}/media
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AUTHENTIK_APPDATA_ROOT:?Set approved appdata root}/templates
+        target: /templates
+        bind:
+          create_host_path: false

@@ -23,6 +23,10 @@ class ProfileTests(unittest.IsolatedAsyncioTestCase):
                     "_semaphore_profile_preflight": AsyncMock(return_value={"preflight_passed": False}),
                     "_romm_preflight": AsyncMock(return_value={"preflight_passed": True}),
                     "_deploy_semaphore": AsyncMock(), "_deploy_romm": AsyncMock(),
+                    "_AUTHENTIK_REV": "e"*40, "_AUTHENTIK_BLOB": "f"*40,
+                    "_AUTHENTIK_CONFIRM": "create:authentik:"+"e"*40,
+                    "_authentik_preflight": AsyncMock(return_value={"preflight_passed": True}),
+                    "_deploy_authentik": AsyncMock(),
                     "_dataset_root_stat": AsyncMock(), "_romm_stat": AsyncMock(return_value=True),
                     "_read": AsyncMock()}
         exec(compile(ast.Module(body=nodes, type_ignores=[]), "<test>", "exec"), self.env)
