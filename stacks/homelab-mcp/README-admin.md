@@ -138,3 +138,21 @@ no contents or raw paths. The 36-hour threshold is a daily-backup monitoring
 heuristic. It does not prove dump integrity, scheduled execution or restore
 success. Missing or inaccessible evidence is unknown, not an outage. No new
 host runner permissions or arbitrary filesystem RPC are introduced.
+
+
+### Mealie migration profile
+Opt in by appending `mealie-migration` to the existing comma-separated
+`TRUENAS_CATALOG_CREATE_PROFILES` value (do not remove other entries).
+Uses the existing catalog actions and separate admin credentials; no new action
+schema. The fixed profile pins Community package 1.9.23 / Mealie v3.31.0,
+PostgreSQL 18, existing staged host paths and a generated database password.
+It checks the exact staged portable ZIP and independent copy metadata,
+ownership, empty destination database, app absence, future port availability,
+snapshot and replication configuration. Owner must verify backup checksums,
+source stopped, export counts and integrity separately. Preflight does not
+inspect backup contents. Creates with web port **unpublished** to prevent
+exposure of the default bootstrap account. Restore via reviewed owner-side
+procedure, verify identities, then configure private access and OIDC separately.
+The future HTTPS URL derives from the configured TrueNAS Tailscale hostname.
+No arbitrary app values, no update/delete, persistent attempt fence.
+Do not self-redeploy MCP. Disable the profile after creation.
