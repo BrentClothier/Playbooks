@@ -1556,7 +1556,13 @@ def _render_authentik(template, bind):
         if template.count(token) != count:
             raise RuntimeError("Reviewed Authentik Compose placeholder mismatch.")
         template = template.replace(token, value)
-    if "$" in template.replace("$POSTGRES_DB", "").replace("$POSTGRES_USER", ""):
+    # Compose passes these exact escaped variables to the container shell.
+    remaining = template
+    for token in ("$$POSTGRES_DB", "$$POSTGRES_USER"):
+        if remaining.count(token) != 1:
+            raise RuntimeError("Reviewed Authentik healthcheck placeholder mismatch.")
+        remaining = remaining.replace(token, "")
+    if "$" in remaining:
         raise RuntimeError("Unexpected Compose interpolation.")
     return template
 
