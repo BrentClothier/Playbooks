@@ -71,6 +71,23 @@ def configuration(path):
     return data
 
 
+def quiesced_agent_parent(c, m, root):
+    # Permit only the observed management agent's parent mount, and only
+    # while explicitly stopped. Owner must prevent concurrent starts.
+    state = c.get("State") or {}
+    config = c.get("Config") or {}
+    return (c.get("Name") == "/portainer_agent"
+            and config.get("Image") == "portainer/agent:2.45.1"
+            and state.get("Status") == "exited"
+            and state.get("Running") is False
+            and state.get("Restarting") is False
+            and state.get("Pid") == 0
+            and m.get("Type") == "bind"
+            and m.get("Source") == str(root / "volumes")
+            and m.get("Destination") == "/var/lib/docker/volumes"
+            and not m.get("Name"))
+
+
 def inventory():
     root = Path(docker_json(["info", "--format", "{{json .DockerRootDir}}"]))
     if root.resolve() != root or not root.is_absolute():
@@ -96,6 +113,7 @@ def inventory():
         paths[role] = path
     # Any container reference blocks capture, even if it is stopped: this
     # deliberately requires the old Compose stack to have been taken down.
+    # Only the exact quiesced Portainer agent parent bind is excepted.
     ids = command(DOCKER + ["ps", "-aq", "--no-trunc"],
                   stdout=subprocess.PIPE, text=True).stdout.splitlines()
     if ids:
@@ -106,6 +124,8 @@ def inventory():
             if not isinstance(mounts, list):
                 raise ValueError("Unknown mount inventory")
             for m in mounts:
+                if quiesced_agent_parent(c, m, root):
+                    continue
                 source = m.get("Source")
                 if m.get("Name") in names or (isinstance(source, str) and any(
                         Path(source) == p or p in Path(source).parents
