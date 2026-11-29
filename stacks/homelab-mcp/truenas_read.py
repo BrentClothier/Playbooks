@@ -1534,6 +1534,136 @@ async def _deploy_romm(confirmation):
 
 
 
+# Fixed Authentik recovery profile. Only private host-local env files are used.
+_AUTHENTIK_REV = "0e048166e80782b9951708147c4b64b49d50e90f"
+_AUTHENTIK_BLOB = "c7143af59086cd30006e405609813b2d7c9e9f6b"
+_AUTHENTIK_ROOT = "USB_Storage_Space/appdata/authentik"
+_AUTHENTIK_CHILDREN = ("database", "media", "templates")
+_AUTHENTIK_ATTEMPT = Path("/data/authentik-create-attempt.json")
+_AUTHENTIK_LOCK = asyncio.Lock()
+_AUTHENTIK_CONFIRM = "create:authentik:" + _AUTHENTIK_REV
+
+
+def _render_authentik(template, bind):
+    address = ipaddress.IPv4Address(bind)
+    if not any(address in ipaddress.IPv4Network(n) for n in
+               ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+        raise ValueError("Private IPv4 address required.")
+    for token, value, count in (
+        ("${AUTHENTIK_APPDATA_ROOT:?Set approved appdata root}", "/mnt/" + _AUTHENTIK_ROOT, 8),
+        ("${AUTHENTIK_BIND_ADDRESS:?Set approved private host address}", str(address), 1),
+    ):
+        if template.count(token) != count:
+            raise RuntimeError("Reviewed Authentik Compose placeholder mismatch.")
+        template = template.replace(token, value)
+    if "$" in template.replace("$POSTGRES_DB", "").replace("$POSTGRES_USER", ""):
+        raise RuntimeError("Unexpected Compose interpolation.")
+    return template
+
+
+async def _authentik_preflight():
+    checks = {"app_absent": await _installed_app("authentik", required=False) is None,
+              "no_prior_create_attempt": not _AUTHENTIK_ATTEMPT.exists()}
+    roots = (_AUTHENTIK_ROOT, *(_AUTHENTIK_ROOT + "/" + c for c in _AUTHENTIK_CHILDREN))
+    try:
+        for root in roots:
+            await _dataset_root_stat(root)
+        checks["mounted_dataset_roots"] = True
+    except (RuntimeError, ValueError):
+        checks["mounted_dataset_roots"] = False
+    try:
+        txgs = []
+        for root in roots:
+            snap = root + "@pre-install"
+            rows = await _read("pool.snapshot.query", [[["id", "=", snap]], {"limit": 2}])
+            if (not isinstance(rows, list) or len(rows) != 1 or
+                    not isinstance(rows[0], dict) or rows[0].get("id") != snap
+                    or not rows[0].get("createtxg")):
+                break
+            txgs.append(str(rows[0]["createtxg"]))
+        checks["matching_rollback_snapshots"] = len(txgs) == 4 and len(set(txgs)) == 1
+    except (RuntimeError, ValueError):
+        checks["matching_rollback_snapshots"] = False
+    base = "/mnt/" + _AUTHENTIK_ROOT
+    try:
+        checks["staged_database"] = (await _romm_stat(base + "/database/PG_VERSION", "FILE")
+            and await _romm_stat(base + "/database/global/pg_control", "FILE")
+            and await _romm_stat(base + "/media/media", "DIRECTORY"))
+        checks["private_configuration"] = (await _romm_stat(base + "/private", "DIRECTORY", True)
+            and all([await _romm_stat(base + "/private/" + p, "FILE", True)
+                     for p in ("authentik.env", "database.env", "stage.json")]))
+    except (RuntimeError, ValueError):
+        checks["staged_database"] = checks["private_configuration"] = False
+    try:
+        await _dataset_root_stat("Backup/system")
+        archive = "/mnt/Backup/system/authentik-recovery"
+        logical = "/mnt/Backup/system/authentik-logical"
+        checks["independent_backup_metadata"] = False
+        if await _romm_stat(archive, "DIRECTORY", True) and await _romm_stat(logical, "DIRECTORY", True):
+            rows = await _read("filesystem.listdir", [archive, [], {"limit": 100, "select": ["name", "type"]}])
+            if isinstance(rows, list) and len(rows) < 100:
+                for row in rows:
+                    if (not isinstance(row, dict) or row.get("type") != "DIRECTORY"
+                            or not isinstance(row.get("name"), str)
+                            or not re.fullmatch(r"authentik-[0-9]{8}T[0-9]{12}Z", row["name"])):
+                        continue
+                    p = archive + "/" + row["name"]
+                    if (await _romm_stat(p, "DIRECTORY", True)
+                            and all([await _romm_stat(p + "/" + f, "FILE", True)
+                                     for f in ("postgres.tar", "redis.tar", "runtime.json", "manifest.json")])
+                            and await _romm_stat(logical + "/" + row["name"] + ".dump", "FILE", True)):
+                        checks["independent_backup_metadata"] = True
+                        break
+    except (RuntimeError, ValueError):
+        checks["independent_backup_metadata"] = False
+    ports = (await _app_host_resources())["app_used_ports"]
+    checks["app_port_available"] = isinstance(ports, list) and 9000 not in ports
+    try:
+        bind = _catalog_bind()
+        interfaces = await _read("interface.query", [])
+        checks["bind_address_present"] = isinstance(interfaces, list) and any(
+            a.get("address") == bind for r in interfaces if isinstance(r, dict)
+            for a in ((r.get("state") or {}).get("aliases") or []) if isinstance(a, dict))
+    except (RuntimeError, ValueError):
+        checks["bind_address_present"] = False
+    tasks = await _read("pool.snapshottask.query", [[["dataset", "=", "USB_Storage_Space/appdata"]], {"limit": 20}])
+    replication = await _read("replication.query", [])
+    checks["recursive_snapshots_enabled"] = isinstance(tasks, list) and any(
+        isinstance(t, dict) and t.get("enabled") is True and t.get("recursive") is True for t in tasks)
+    checks["independent_replication_configured"] = isinstance(replication, list) and any(
+        isinstance(t, dict) and t.get("enabled") is True and t.get("recursive") is True
+        and t.get("direction") == "PUSH" and t.get("transport") == "LOCAL"
+        and "USB_Storage_Space/appdata" in (t.get("source_datasets") or [])
+        and t.get("target_dataset") == "Backup/appdata" for t in replication)
+    return {"checks": checks, "preflight_passed": all(checks.values()),
+            "coverage": "Metadata only; owner verifies actual staged bundle, restore, original media, credentials, source inactivity, raw env support and host port availability."}
+
+
+async def _deploy_authentik(confirmation):
+    _write_credentials()
+    if os.getenv("TRUENAS_AUTHENTIK_DEPLOY_ENABLED") != "true" or confirmation != _AUTHENTIK_CONFIRM:
+        raise ValueError("Exact enabled Authentik profile required.")
+    async with _AUTHENTIK_LOCK:
+        if _AUTHENTIK_ATTEMPT.exists():
+            raise ValueError("Prior create attempt; inspect live state before retry.")
+        if not (await _authentik_preflight())["preflight_passed"]:
+            raise ValueError("Authentik migration preflight incomplete.")
+        template = await _pinned_compose(_AUTHENTIK_REV, _AUTHENTIK_BLOB,
+                                          "stacks/authentik-truenas/docker-compose.yml")
+        rendered = _render_authentik(template, _catalog_bind())
+        try:
+            with _AUTHENTIK_ATTEMPT.open("x", encoding="utf-8") as f:
+                json.dump({"app": "authentik", "revision": _AUTHENTIK_REV}, f)
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError:
+            raise RuntimeError("Cannot persist create fence; no app submitted.") from None
+        result = await _admin_exchange("app.create", [{"app_name": "authentik",
+            "custom_app": True, "custom_compose_config_string": rendered}])
+        return {"app": "authentik", "revision": _AUTHENTIK_REV, "job": result,
+                "coverage": "Create job only; verify runtime mounts, database, login, MFA and integrations separately."}
+
+
 # Closed registry: profiles cannot supply user-defined YAML, repositories,
 # revision identifiers, dataset paths, RPCs or credentials.
 def _custom_profile_registry():
@@ -1543,6 +1673,12 @@ def _custom_profile_registry():
             "blob": _SEMAPHORE_BLOB, "enable_flag": "TRUENAS_SEMAPHORE_DEPLOY_ENABLED",
             "confirmation": "create:semaphore:" + _SEMAPHORE_REV,
             "preflight": _semaphore_profile_preflight, "create": _deploy_semaphore,
+        },
+        "authentik-migration": {
+            "app": "authentik", "revision": _AUTHENTIK_REV,
+            "blob": _AUTHENTIK_BLOB, "enable_flag": "TRUENAS_AUTHENTIK_DEPLOY_ENABLED",
+            "confirmation": _AUTHENTIK_CONFIRM,
+            "preflight": _authentik_preflight, "create": _deploy_authentik,
         },
         "romm-migration": {
             "app": "romm", "revision": _ROMM_REV,
