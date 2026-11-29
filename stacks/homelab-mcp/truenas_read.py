@@ -1331,11 +1331,10 @@ _MEALIE_LOCK = asyncio.Lock()
 
 
 def _mealie_base_url():
-    uri, _, _ = _endpoint()
-    host = urlsplit(uri).hostname
-    if not host or not re.fullmatch(r"[a-z0-9.-]+\.ts\.net", host):
-        raise ValueError("Mealie requires the private TrueNAS Tailscale HTTPS hostname.")
-    return f"https://{host}:30111"
+    # The web port is unpublished during recovery. The API endpoint is not
+    # necessarily the eventual browser-facing HTTPS hostname. Configure that
+    # separately after restoring accounts and validating the private route.
+    return "http://127.0.0.1:30111"
 
 
 def _mealie_values(base_url, password):
@@ -1410,11 +1409,6 @@ async def _mealie_preflight():
         pass
     ports = (await _app_host_resources())["app_used_ports"]
     checks["future_web_port_available"] = isinstance(ports, list) and 30111 not in ports
-    try:
-        _mealie_base_url()
-        checks["private_base_url_configured"] = True
-    except (RuntimeError, ValueError):
-        checks["private_base_url_configured"] = False
     tasks = await _read("pool.snapshottask.query", [[["dataset", "=", "USB_Storage_Space/appdata"]], {"limit": 20}])
     replication = await _read("replication.query", [])
     checks["recursive_snapshots_enabled"] = isinstance(tasks, list) and any(

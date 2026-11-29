@@ -1061,6 +1061,10 @@ class ReviewedCatalogTests(unittest.IsolatedAsyncioTestCase):
                 write.assert_awaited_once()
 
 
+    def test_mealie_bootstrap_url_independent_of_api_endpoint(self):
+        with patch.object(tn, "_endpoint", side_effect=AssertionError("Must not use API endpoint")):
+            self.assertEqual(tn._mealie_base_url(), "http://127.0.0.1:30111")
+
     def test_mealie_values_isolated(self):
         values = tn._mealie_values("https://nas.example.ts.net:30111", "private-test")
         self.assertEqual(values["network"]["web_port"]["bind_mode"], "")
