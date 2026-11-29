@@ -1,0 +1,61 @@
+# Reviewed migration candidate; render only through an approved deployment profile.
+services:
+  romm:
+    image: rommapp/romm:5.4.1@sha256:923a808be529a834a171b3e045821aeb7e2851f4b6fc9514076785b68a9142f6
+    restart: unless-stopped
+    env_file:
+      - path: ${ROMM_APPDATA_ROOT:?Set approved appdata root}/private/romm.env
+        format: raw
+    environment:
+      DB_HOST: romm-db
+    volumes:
+      - type: bind
+        source: ${ROMM_APPDATA_ROOT:?Set approved appdata root}/resources
+        target: /romm/resources
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ROMM_APPDATA_ROOT:?Set approved appdata root}/redis
+        target: /redis-data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ROMM_LIBRARY_ROOT:?Set approved library root}
+        target: /romm/library
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ROMM_LIBRARY_ROOT:?Set approved library root}/assets
+        target: /romm/assets
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ROMM_LIBRARY_ROOT:?Set approved library root}/config
+        target: /romm/config
+        bind:
+          create_host_path: false
+    ports:
+      - "${ROMM_BIND_ADDRESS:?Set approved private host address}:30080:8080"
+    depends_on:
+      romm-db:
+        condition: service_healthy
+        restart: true
+
+  romm-db:
+    image: mariadb:13.0.2@sha256:0231965d72f758adea93162ed7be119dfd49f14172c5754ed8c9d49b0f17bbc6
+    restart: unless-stopped
+    env_file:
+      - path: ${ROMM_APPDATA_ROOT:?Set approved appdata root}/private/database.env
+        format: raw
+    volumes:
+      - type: bind
+        source: ${ROMM_APPDATA_ROOT:?Set approved appdata root}/database
+        target: /var/lib/mysql
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      start_period: 5m
+      interval: 10s
+      timeout: 10s
+      retries: 30
