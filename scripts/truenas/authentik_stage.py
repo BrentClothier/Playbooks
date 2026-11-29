@@ -10,7 +10,6 @@ import sys
 import authentik_offline_recovery as recovery
 
 ROOT = Path("/mnt/USB_Storage_Space/appdata/authentik")
-BUNDLE = "authentik-20261129T054523710162Z"
 PG = "postgres@sha256:933463a6c8eba2b9f5cd414138738cd8d5519cd2c471214c222652f547a66a32"
 APP = "ghcr.io/goauthentik/server@sha256:377ee38726785f98aafc3665202ad198a366fa979b0f61c0660a9c05e3a9b1b3"
 LEGACY = Path("/mnt/USB_Storage_Space/subvol-105-disk-1/data/apps/auth/authentik")
@@ -36,17 +35,17 @@ def envfile(path, values):
         os.fsync(f.fileno())
 
 
-def stage():
-    if os.geteuid() != 0:
+def stage(bundle):
+    if os.geteuid() != 0 or not recovery.STAMP.fullmatch(bundle):
         raise ValueError("Owner invocation required")
-    recovery.verify_backup(BUNDLE)
-    source = recovery.DEST / BUNDLE
+    recovery.verify_backup(bundle)
+    source = recovery.DEST / bundle
     config = recovery.configuration(source / "runtime.json")
     if config["AUTHENTIK_VERSION"] != "2026.5.3" or config["POSTGRES_IMAGE"].removeprefix("docker.io/library/") != PG:
         raise ValueError("Unexpected recovered version")
-    dump = recovery.BACKUP / "authentik-logical" / (BUNDLE + ".dump")
+    dump = recovery.BACKUP / "authentik-logical" / (bundle + ".dump")
     recovery.private(dump, False)
-    if dump.stat().st_size != 14030719:
+    if dump.stat().st_size <= 0:
         raise ValueError("Expected tested dump missing")
     mounted_empty(ROOT, True)
     for child in ("database", "media", "templates"):
@@ -89,13 +88,20 @@ def stage():
         os.chmod(ROOT / child, 0o750)
     (ROOT / "media/media").mkdir(mode=0o750)
     os.chown(ROOT / "media/media", 1000, 1000)
+    with (private / "stage.json").open("x") as out:
+        json.dump({"bundle": bundle, "physical_sha256": recovery.sha(source / "postgres.tar"),
+                   "logical_sha256": recovery.sha(dump)}, out)
+        out.flush()
+        os.fsync(out.fileno())
     print(json.dumps({"passed": True, "staged": True, "application_tested": False}))
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     try:
-        stage()
+        if len(sys.argv) != 2:
+            raise ValueError("Expected bundle name")
+        stage(sys.argv[1])
     except Exception:
         print(json.dumps({"passed": False, "error": "Staging failed; inspect privately before retry; do not overwrite."}))
         sys.exit(1)
