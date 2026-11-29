@@ -1003,20 +1003,28 @@ class ReviewedCatalogTests(unittest.IsolatedAsyncioTestCase):
 
 
     def test_authentik_render(self):
-        root = "${AUTHENTIK_APPDATA_ROOT:?Set approved appdata root}"
-        bind = "${AUTHENTIK_BIND_ADDRESS:?Set approved private host address}"
-        # These are literal Compose interpolation tokens.
-        root, bind = root.replace("\\", ""), bind.replace("\\", "")
-        template = "\n".join([root] * 8 + [bind, "$POSTGRES_DB", "$POSTGRES_USER"])
+        import hashlib
+        path = Path(__file__).resolve().parents[1] / "authentik-truenas" / "docker-compose.yml"
+        data = path.read_bytes()
+        self.assertEqual(hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest(),
+                         tn._AUTHENTIK_BLOB)
+        template = data.decode("utf-8")
         out = tn._render_authentik(template, "192.168.1.10")
         self.assertEqual(out.count("/mnt/" + tn._AUTHENTIK_ROOT), 8)
+        self.assertIn("192.168.1.10:9000:9000", out)
+        self.assertIn("$$POSTGRES_DB", out)
+        self.assertIn("$$POSTGRES_USER", out)
+        self.assertNotIn("${", out)
         for address in ("0.0.0.0", "8.8.8.8", "::"):
             with self.assertRaises(ValueError):
                 tn._render_authentik(template, address)
-        with self.assertRaises(RuntimeError):
-            tn._render_authentik(template + "$OTHER", "192.168.1.10")
-        with self.assertRaises(RuntimeError):
-            tn._render_authentik(template + root, "192.168.1.10")
+        for invalid in (template + "$OTHER",
+                        template.replace("$$POSTGRES_DB", "$POSTGRES_DB"),
+                        template + "$$POSTGRES_USER",
+                        template.replace("$$POSTGRES_USER", ""),
+                        template + "${AUTHENTIK_APPDATA_ROOT:?Set approved appdata root}"):
+            with self.assertRaises(RuntimeError):
+                tn._render_authentik(invalid, "192.168.1.10")
 
     async def test_authentik_create_gates(self):
         with patch.object(tn, "_write_credentials"), \
