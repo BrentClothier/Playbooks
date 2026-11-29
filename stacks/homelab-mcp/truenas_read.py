@@ -12,6 +12,7 @@ import re
 import time
 import os
 import ssl
+import secrets
 from urllib.parse import urlsplit, urlunsplit
 
 from websockets.asyncio.client import connect
@@ -1183,7 +1184,7 @@ _ABS_CHILDREN = ("config", "metadata", "podcasts")
 _ABS_ATTEMPT = Path("/data/audiobookshelf-create-attempt.json")
 _ABS_LOCK = asyncio.Lock()
 _ABS_CONFIRM = "create-migrated:audiobookshelf:community:1.6.27"
-_CATALOG_PROFILES = ("qbittorrent-fresh", "audiobookshelf-migration")
+_CATALOG_PROFILES = ("qbittorrent-fresh", "audiobookshelf-migration", "mealie-migration")
 
 
 def _catalog_bind():
@@ -1317,17 +1318,163 @@ async def _abs_preflight():
             "coverage": "Destination metadata only. Owner must independently confirm source stopped, archive checksum, compatible source version, SQLite integrity using target image, effective media access and host port/firewall. Does not read database or archive contents."}
 
 
+
+# Mealie starts without a published web port until restore and authentication
+# have been verified. The original SQLite archive is never mounted writable.
+_MEALIE_VERSION = "1.9.23"
+_MEALIE_ROOT = "USB_Storage_Space/appdata/mealie"
+_MEALIE_BACKUP = "mealie_v3.31.0_2026.11.29.23.09.22.zip"
+_MEALIE_PROFILE = "mealie-migration"
+_MEALIE_CONFIRM = "create-migrated:mealie:community:1.9.23"
+_MEALIE_ATTEMPT = Path("/data/mealie-create-attempt.json")
+_MEALIE_LOCK = asyncio.Lock()
+
+
+def _mealie_base_url():
+    uri, _, _ = _endpoint()
+    host = urlsplit(uri).hostname
+    if not host or not re.fullmatch(r"[a-z0-9.-]+\.ts\.net", host):
+        raise ValueError("Mealie requires the private TrueNAS Tailscale HTTPS hostname.")
+    return f"https://{host}:30111"
+
+
+def _mealie_values(base_url, password):
+    def host(child):
+        return {"type": "host_path", "host_path_config": {
+            "path": "/mnt/" + _MEALIE_ROOT + "/" + child, "acl_enable": False}}
+    database = host("database")
+    database["host_path_config"]["auto_permissions"] = False
+    return {"TZ": "America/Los_Angeles", "run_as": {"user": 568, "group": 568},
+            "mealie": {"postgres_image_selector": "postgres_18_image",
+                       "db_password": password, "allow_signup": False,
+                       "default_group": "Home", "base_url": base_url,
+                       "additional_envs": []},
+            "network": {"web_port": {"bind_mode": "", "port_number": 30111,
+                                      "host_ips": []}, "networks": []},
+            "storage": {"data": host("data"), "postgres_data": database,
+                        "additional_storage": []},
+            "resources": {"limits": {"cpus": 2, "memory": 2048}}, "labels": []}
+
+
+async def _mealie_preflight():
+    checks = {"app_absent": await _installed_app("mealie", required=False) is None,
+              "no_prior_create_attempt": not _MEALIE_ATTEMPT.exists()}
+    catalog = await _read("app.available", [[["name", "=", "mealie"]], {"limit": 20}])
+    checks["catalog_version_verified"] = isinstance(catalog, list) and any(
+        isinstance(c, dict) and c.get("name") == "mealie" and
+        c.get("train") == "community" and c.get("latest_version") == _MEALIE_VERSION and
+        c.get("latest_app_version") == "v3.31.0" and c.get("healthy") is True for c in catalog)
+    for child, uid in (("data", 568), ("database", 999)):
+        try:
+            stat = (await _dataset_root_stat(_MEALIE_ROOT + "/" + child))["stat"]
+            checks[child + "_root_owned"] = (stat.get("uid") == uid and stat.get("gid") == uid
+                and stat.get("acl") is False and type(stat.get("mode")) is int
+                and stat["mode"] & 0o777 == 0o700)
+        except (RuntimeError, ValueError):
+            checks[child + "_root_owned"] = False
+    try:
+        await _dataset_root_stat(_MEALIE_ROOT)
+        await _dataset_root_stat("Backup/system")
+        checks["mounted_parent_and_backup"] = True
+    except (RuntimeError, ValueError):
+        checks["mounted_parent_and_backup"] = False
+    data = "/mnt/" + _MEALIE_ROOT + "/data"
+    db = "/mnt/" + _MEALIE_ROOT + "/database"
+    archive = "/mnt/Backup/system/mealie-recovery/" + _MEALIE_BACKUP
+    staged = data + "/backups/" + _MEALIE_BACKUP
+    checks["empty_database"] = False
+    checks["only_staged_backup"] = False
+    checks["private_independent_and_staged_backup"] = False
+    try:
+        dbrows = await _read("filesystem.listdir", [db, [], {"limit": 1, "select": ["name"]}])
+        checks["empty_database"] = isinstance(dbrows, list) and not dbrows
+        rows = await _read("filesystem.listdir", [data, [], {"limit": 2, "select": ["name"]}])
+        children = await _read("filesystem.listdir", [data + "/backups", [],
+            {"limit": 2, "select": ["name"]}])
+        checks["only_staged_backup"] = (rows == [{"name": "backups"}] and
+            children == [{"name": _MEALIE_BACKUP}])
+        parent = await _read("filesystem.stat", [data + "/backups"])
+        a = await _read("filesystem.stat", [archive])
+        z = await _read("filesystem.stat", [staged])
+        def private(row, path, kind, uid, mode):
+            return (isinstance(row, dict) and row.get("realpath") == path and
+                row.get("type") == kind and row.get("uid") == uid and
+                row.get("acl") is False and row.get("is_mountpoint") is False and
+                type(row.get("mode")) is int and row["mode"] & 0o777 == mode)
+        checks["private_independent_and_staged_backup"] = (
+            private(parent, data + "/backups", "DIRECTORY", 568, 0o700) and
+            private(a, archive, "FILE", 0, 0o600) and
+            private(z, staged, "FILE", 568, 0o600) and z.get("gid") == 568 and
+            type(a.get("size")) is int and a["size"] > 0 and a["size"] == z.get("size"))
+    except (RuntimeError, ValueError):
+        pass
+    ports = (await _app_host_resources())["app_used_ports"]
+    checks["future_web_port_available"] = isinstance(ports, list) and 30111 not in ports
+    try:
+        _mealie_base_url()
+        checks["private_base_url_configured"] = True
+    except (RuntimeError, ValueError):
+        checks["private_base_url_configured"] = False
+    tasks = await _read("pool.snapshottask.query", [[["dataset", "=", "USB_Storage_Space/appdata"]], {"limit": 20}])
+    replication = await _read("replication.query", [])
+    checks["recursive_snapshots_enabled"] = isinstance(tasks, list) and any(
+        isinstance(t, dict) and t.get("enabled") is True and t.get("recursive") is True for t in tasks)
+    checks["independent_replication_configured"] = isinstance(replication, list) and any(
+        isinstance(t, dict) and t.get("enabled") is True and t.get("recursive") is True and
+        t.get("direction") == "PUSH" and t.get("transport") == "LOCAL" and
+        "USB_Storage_Space/appdata" in (t.get("source_datasets") or []) and
+        t.get("target_dataset") == "Backup/appdata" for t in replication)
+    return {"app": "mealie", "version": _MEALIE_VERSION, "checks": checks,
+            "preflight_passed": all(checks.values()),
+            "coverage": "Metadata only; owner verified archive checksums, SQLite integrity and export counts separately. No published port; restore, OIDC, login and production backup still required."}
+
+
+async def _deploy_mealie(confirmation):
+    _write_credentials()
+    enabled = {x.strip() for x in os.getenv("TRUENAS_CATALOG_CREATE_PROFILES", "").split(",") if x.strip()}
+    if _MEALIE_PROFILE not in enabled:
+        raise ValueError("Mealie catalog profile not enabled in backend configuration.")
+    if confirmation != _MEALIE_CONFIRM:
+        raise ValueError("Exact Mealie migration confirmation required.")
+    async with _MEALIE_LOCK:
+        if _MEALIE_ATTEMPT.exists():
+            raise ValueError("Prior Mealie create attempt; inspect before retry.")
+        if not (await _mealie_preflight())["preflight_passed"]:
+            raise ValueError("Mealie migration preflight incomplete.")
+        # Generate a dedicated database password internally, never return it.
+        values = _mealie_values(_mealie_base_url(), secrets.token_urlsafe(48))
+        try:
+            with _MEALIE_ATTEMPT.open("x", encoding="utf-8") as f:
+                json.dump({"profile": _MEALIE_PROFILE, "version": _MEALIE_VERSION}, f)
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError:
+            raise RuntimeError("Cannot persist Mealie create fence; no app submitted.") from None
+        try:
+            job = await _admin_exchange("app.create", [{"app_name": "mealie",
+                "catalog_app": "mealie", "train": "community", "version": _MEALIE_VERSION,
+                "custom_app": False, "values": values}])
+        except Exception:
+            raise RuntimeError("Mealie create outcome unknown; inspect live app/job state before retry.") from None
+        return {"app": "mealie", "version": _MEALIE_VERSION, "job": job,
+                "coverage": "Create only, web port unpublished. Restore and verify users before enabling network access."}
+
+
 async def _catalog_preflight(profile):
     if profile == "qbittorrent-fresh":
         return await _qbit_preflight()
     if profile == "audiobookshelf-migration":
         return await _abs_preflight()
+    if profile == _MEALIE_PROFILE:
+        return await _mealie_preflight()
     raise ValueError("Unknown reviewed catalog profile.")
 
 
 async def _catalog_create(profile, confirmation):
     if profile == "qbittorrent-fresh":
         return await _deploy_qbit(confirmation)
+    if profile == _MEALIE_PROFILE:
+        return await _deploy_mealie(confirmation)
     if profile != "audiobookshelf-migration":
         raise ValueError("Unknown reviewed catalog profile.")
     _write_credentials()
@@ -1363,7 +1510,9 @@ def _catalog_profiles():
          "enabled": os.getenv("TRUENAS_QBITTORRENT_DEPLOY_ENABLED") == "true",
          "confirmation": "create-fresh:qbittorrent:community:" + _QBIT_VERSION},
         {"profile": "audiobookshelf-migration", "app": "audiobookshelf", "version": _ABS_VERSION,
-         "enabled": "audiobookshelf-migration" in enabled, "confirmation": _ABS_CONFIRM}],
+         "enabled": "audiobookshelf-migration" in enabled, "confirmation": _ABS_CONFIRM},
+        {"profile": _MEALIE_PROFILE, "app": "mealie", "version": _MEALIE_VERSION,
+         "enabled": _MEALIE_PROFILE in enabled, "confirmation": _MEALIE_CONFIRM}],
         "coverage": "Reviewed profiles only; enabled is not authorization or preflight readiness."}
 
 

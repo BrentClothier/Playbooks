@@ -407,3 +407,16 @@ Native catalog Authentik 2026.8.7 (package 1.3.74), PostgreSQL 18.7, server and 
 The proposed optional Authentik read integration exposes only paginated application, generic provider, group and flow metadata. No user records, tokens, client secrets, keys, expressions, flow exports, membership changes, generic API or write methods. Use a dedicated service account with a dedicated role granting only view permissions for applications, providers (including concrete types if necessary), groups and flows. Prefer object-scoped grants where practical; do not grant superuser, administrator role, change/add/delete, token-key access or access to sensitive credentials. Authentik permissions are enforced by Authentik; MCP projections are not a substitute. Verify each read separately and check denied permissions using the owner's local admin interface. An empty list may indicate permission filtering.
 
 Set AUTHENTIK_URL to the private verified HTTPS origin and AUTHENTIK_API_TOKEN to the dedicated API token in the private Portainer stack environment and service mapping. Do not share token values with the model or commit them. The server makes fixed GET requests, does not follow redirects or use ambient proxies, requires verified TLS and returns only bounded selected scalar metadata. No HTTP or certificate-verification fallback. Owner manually deploys the tested image and refreshes the ChatGPT action set, then verifies all four read calls. Do not self-redeploy the active tunnel. Keep future write actions separately reviewed and explicitly scoped, with distinct credentials; never delegate administrator, group privilege escalation, MFA or global authentication-flow modifications automatically.
+
+
+### Mealie migration (November 29, 2026)
+Owner recovered the quiesced SQLite volume and private runtime configuration,
+verified the encrypted transfer and inner checksums on independent Backup,
+and reported SQLite integrity success. An isolated Mealie v3.31.0 rehearsal
+successfully exported a portable ZIP with matching recipe/user/group counts.
+Owner staged a verified copy on dedicated POSIX data and PostgreSQL datasets.
+The proposed fixed native catalog create profile uses the existing catalog
+actions, PostgreSQL 18 and a generated private DB password. It intentionally
+does not publish a web port until restore and identity verification. Creation,
+PostgreSQL restore, OIDC reconnection, login, and recurring backups remain
+separate gates. No changes to RomM: owner deferred cross-engine conversion.

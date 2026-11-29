@@ -1060,5 +1060,102 @@ class ReviewedCatalogTests(unittest.IsolatedAsyncioTestCase):
                     await tn._custom_create("authentik-migration", tn._AUTHENTIK_CONFIRM)
                 write.assert_awaited_once()
 
+
+    def test_mealie_values_isolated(self):
+        values = tn._mealie_values("https://nas.example.ts.net:30111", "private-test")
+        self.assertEqual(values["network"]["web_port"]["bind_mode"], "")
+        self.assertEqual(values["network"]["web_port"]["host_ips"], [])
+        self.assertFalse(values["mealie"]["allow_signup"])
+        self.assertEqual(values["mealie"]["postgres_image_selector"], "postgres_18_image")
+        self.assertEqual(values["storage"]["data"]["host_path_config"]["path"],
+                         "/mnt/" + tn._MEALIE_ROOT + "/data")
+        self.assertEqual(values["storage"]["postgres_data"]["host_path_config"]["path"],
+                         "/mnt/" + tn._MEALIE_ROOT + "/database")
+        self.assertFalse(values["storage"]["postgres_data"]["host_path_config"]["auto_permissions"])
+        self.assertEqual(values["mealie"]["db_password"], "private-test")
+
+    async def test_mealie_create_gates_and_no_replay(self):
+        with patch.object(tn, "_write_credentials"), \
+                patch.object(tn, "_mealie_base_url", return_value="https://nas.example.ts.net:30111"), \
+                patch.object(tn, "_mealie_preflight", new_callable=AsyncMock,
+                             return_value={"preflight_passed": False}) as preflight, \
+                patch.object(tn, "_admin_exchange", new_callable=AsyncMock,
+                             side_effect=RuntimeError("ambiguous")) as write, \
+                tempfile.TemporaryDirectory() as tmp, \
+                patch.object(tn, "_MEALIE_ATTEMPT", Path(tmp) / "attempt.json"):
+            with patch.dict(os.environ, {"TRUENAS_CATALOG_CREATE_PROFILES": ""}):
+                with self.assertRaises(ValueError):
+                    await tn._catalog_create(tn._MEALIE_PROFILE, tn._MEALIE_CONFIRM)
+            with patch.dict(os.environ, {"TRUENAS_CATALOG_CREATE_PROFILES": tn._MEALIE_PROFILE}):
+                with self.assertRaises(ValueError):
+                    await tn._catalog_create(tn._MEALIE_PROFILE, "wrong")
+                with self.assertRaises(ValueError):
+                    await tn._catalog_create(tn._MEALIE_PROFILE, tn._MEALIE_CONFIRM)
+                write.assert_not_awaited()
+                self.assertFalse(tn._MEALIE_ATTEMPT.exists())
+                preflight.return_value = {"preflight_passed": True}
+                with self.assertRaisesRegex(RuntimeError, "outcome unknown"):
+                    await tn._catalog_create(tn._MEALIE_PROFILE, tn._MEALIE_CONFIRM)
+                method, params = write.call_args.args
+                self.assertEqual(method, "app.create")
+                self.assertEqual(params[0]["app_name"], "mealie")
+                self.assertEqual(params[0]["version"], tn._MEALIE_VERSION)
+                self.assertFalse(params[0]["custom_app"])
+                self.assertEqual(params[0]["values"]["network"]["web_port"]["bind_mode"], "")
+                self.assertGreaterEqual(len(params[0]["values"]["mealie"]["db_password"]), 48)
+                self.assertTrue(tn._MEALIE_ATTEMPT.exists())
+                self.assertNotIn(params[0]["values"]["mealie"]["db_password"],
+                                 tn._MEALIE_ATTEMPT.read_text())
+                with self.assertRaises(ValueError):
+                    await tn._catalog_create(tn._MEALIE_PROFILE, tn._MEALIE_CONFIRM)
+                write.assert_awaited_once()
+
+    async def test_mealie_preflight_rejects_nonempty_database(self):
+        data = "/mnt/" + tn._MEALIE_ROOT + "/data"
+        db = "/mnt/" + tn._MEALIE_ROOT + "/database"
+        archive = "/mnt/Backup/system/mealie-recovery/" + tn._MEALIE_BACKUP
+        staged = data + "/backups/" + tn._MEALIE_BACKUP
+        nonempty = False
+        async def read(method, params):
+            if method == "app.available":
+                return [{"name": "mealie", "train": "community", "latest_version": tn._MEALIE_VERSION,
+                         "latest_app_version": "v3.31.0", "healthy": True}]
+            if method == "filesystem.listdir":
+                if params[0] == db:
+                    return [{"name": "unexpected"}] if nonempty else []
+                if params[0] == data:
+                    return [{"name": "backups"}]
+                if params[0] == data + "/backups":
+                    return [{"name": tn._MEALIE_BACKUP}]
+            if method == "filesystem.stat":
+                p = params[0]
+                return {"realpath": p, "type": "DIRECTORY" if p == data + "/backups" else "FILE",
+                        "uid": 0 if p == archive else 568, "gid": 568, "acl": False,
+                        "is_mountpoint": False, "mode": 0o700 if p == data + "/backups" else 0o600,
+                        "size": 42}
+            if method == "pool.snapshottask.query":
+                return [{"enabled": True, "recursive": True}]
+            if method == "replication.query":
+                return [{"enabled": True, "recursive": True, "direction": "PUSH", "transport": "LOCAL",
+                         "source_datasets": ["USB_Storage_Space/appdata"], "target_dataset": "Backup/appdata"}]
+            raise AssertionError(method)
+        async def root_stat(dataset):
+            uid = 999 if dataset.endswith("/database") else 568
+            return {"stat": {"uid": uid, "gid": uid, "acl": False, "mode": 0o700}}
+        with patch.object(tn, "_installed_app", new_callable=AsyncMock, return_value=None), \
+                patch.object(tn, "_read", side_effect=read), \
+                patch.object(tn, "_dataset_root_stat", side_effect=root_stat), \
+                patch.object(tn, "_app_host_resources", new_callable=AsyncMock,
+                             return_value={"app_used_ports": []}), \
+                patch.object(tn, "_mealie_base_url", return_value="https://nas.example.ts.net:30111"), \
+                tempfile.TemporaryDirectory() as tmp, \
+                patch.object(tn, "_MEALIE_ATTEMPT", Path(tmp) / "attempt.json"):
+            self.assertTrue((await tn._catalog_preflight(tn._MEALIE_PROFILE))["preflight_passed"])
+            nonempty = True
+            result = await tn._catalog_preflight(tn._MEALIE_PROFILE)
+            self.assertFalse(result["preflight_passed"])
+            self.assertFalse(result["checks"]["empty_database"])
+
+
 if __name__ == "__main__":
     unittest.main()
