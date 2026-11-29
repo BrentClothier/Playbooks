@@ -90,3 +90,15 @@ class RecoveryTests(unittest.TestCase):
 
     def test_bundle_name_validation(self):
         self.assertIsNone(a.STAMP.fullmatch("../escape"))
+
+    def test_only_stopped_exact_agent_parent_allowed(self):
+        root = Path("/var/lib/docker")
+        c = {"Name": "/portainer_agent", "Config": {"Image": "portainer/agent:2.45.1"},
+             "State": {"Status": "exited", "Running": False, "Restarting": False, "Pid": 0}}
+        m = {"Type": "bind", "Source": str(root/"volumes"),
+             "Destination": "/var/lib/docker/volumes"}
+        self.assertTrue(a.quiesced_agent_parent(c, m, root))
+        self.assertFalse(a.quiesced_agent_parent(c, dict(m, Source=str(root/"volumes"/"authentik_authentik_postgres")), root))
+        self.assertFalse(a.quiesced_agent_parent(dict(c, Name="/other"), m, root))
+        self.assertFalse(a.quiesced_agent_parent(dict(c, State={"Status": "running", "Running": True}), m, root))
+        self.assertFalse(a.quiesced_agent_parent(dict(c, Config={"Image": "other"}), m, root))
