@@ -177,9 +177,11 @@ def restore(bundle):
                 os.fsync(out.fileno())
             if not dump.stat().st_size:
                 raise ValueError("Empty logical dump")
+        # initdb needs no password in this networkless disposable test;
+        # server startup always overrides HBA with socket-only local trust.
         with container(image, fresh, hba,
                        ["initdb", "-D", DATA, "-U", user,
-                        "--auth-local=trust", "--auth-host=scram-sha-256"]) as cid:
+                        "--auth-local=trust", "--auth-host=trust"]) as cid:
             docker(["start", "-a", cid], stdout=subprocess.DEVNULL)
             if output(["inspect", "--format={{.State.ExitCode}}", cid]) != "0":
                 raise ValueError("Fresh database initialization failed")
