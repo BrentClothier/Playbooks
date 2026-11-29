@@ -139,3 +139,6 @@ container-state verification. Recent backup success and restorability were not
 verified. This is a historical outcome, not current telemetry or a pending upgrade;
 re-query live state for future decisions. The assistant performed no deployment,
 restart, or configuration change during this review.
+
+### RomM migration outcome (November 28, 2026)
+RomM and MariaDB now run as a native TrueNAS custom app (PR #35), pinned to the observed source digests. The incomplete MariaDB system-schema upgrade was repaired in an isolated copy, never the source; a fresh logical restore passed. Owner reported application looks good and Tailscale access configured; full playback/save round trip not independently verified. The old source VM is stopped, not deleted. Do not restart it while the replacement writes the shared library. Do not repeat physical recovery or deploy a second instance. Next: recurring logical backups, verify replication, then Home Assistant OS migration; retain control plane until replacement connectivity is validated.
