@@ -45,3 +45,23 @@ for this local helper. Later automation must use separately reviewed,
 fixed-purpose operations and private configuration. Source recovery,
 independent verification, database restoration and application cutover are
 distinct gates.
+
+## Isolated restore test
+
+Install authentik_restore_test.py beside authentik_offline_recovery.py in a
+reviewed root-owned directory. Owner creates a dedicated canonical mounted
+POSIX scratch dataset at /mnt/USB_Storage_Space/appdata/authentik-recovery,
+root-owned mode 0700, and a root-owned mode 0700 authentik-logical directory
+under the independent Backup/system dataset. Ensure sufficient free space for
+two database copies and logical dump. Verify the exact source PostgreSQL
+image digest is cached on the NAS. Run locally as root using Python with
+isolated import path (trusted script directory only), the restore-test
+operation and verified bundle name. Do not grant generic sudo or remote
+execution. The helper starts two network-isolated disposable scratch database
+instances, produces a custom logical dump, restores it, compares exact public
+table names and row counts and publishes the tested dump without overwrite.
+It removes only its own exact labeled scratch containers and temporary data.
+Review any leftover scratch resources after failures; never prune globally.
+The test does not validate original ownership/grants, external schemas, MFA,
+application login, signing material, or client connectivity. Unit tests are
+not an end-to-end live database test. Do not retire the source on this basis.
