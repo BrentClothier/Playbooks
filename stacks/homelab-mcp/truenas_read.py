@@ -1533,6 +1533,152 @@ async def _deploy_romm(confirmation):
                 "coverage": "Creation job only; verify mounts, image identity, login and saves separately."}
 
 
+
+# Closed registry: profiles cannot supply user-defined YAML, repositories,
+# revision identifiers, dataset paths, RPCs or credentials.
+def _custom_profile_registry():
+    return {
+        "semaphore-initial": {
+            "app": "semaphore", "revision": _SEMAPHORE_REV,
+            "blob": _SEMAPHORE_BLOB, "enable_flag": "TRUENAS_SEMAPHORE_DEPLOY_ENABLED",
+            "confirmation": "create:semaphore:" + _SEMAPHORE_REV,
+            "preflight": _semaphore_profile_preflight, "create": _deploy_semaphore,
+        },
+        "romm-migration": {
+            "app": "romm", "revision": _ROMM_REV,
+            "blob": _ROMM_BLOB, "enable_flag": "TRUENAS_ROMM_DEPLOY_ENABLED",
+            "confirmation": _ROMM_CONFIRM,
+            "preflight": _romm_preflight, "create": _deploy_romm,
+        },
+    }
+
+
+def _custom_profile(profile):
+    registry = _custom_profile_registry()
+    if not isinstance(profile, str) or profile not in registry:
+        raise ValueError("Unknown reviewed custom profile.")
+    return registry[profile]
+
+
+def _custom_profile_projection(name, profile):
+    return {"profile": name, "app": profile["app"], "revision": profile["revision"],
+            "blob": profile["blob"], "confirmation": profile["confirmation"],
+            "enabled": os.getenv(profile["enable_flag"]) == "true",
+            "create_only": True}
+
+
+def _custom_profiles():
+    return {"profiles": [_custom_profile_projection(name, profile)
+                         for name, profile in _custom_profile_registry().items()],
+            "coverage": "Reviewed profiles only; enabled is not authorization or readiness."}
+
+
+async def _semaphore_profile_preflight():
+    # Never return rendered Compose, private bind address, or credentials.
+    installed = await _semaphore_app() is not None
+    attempted = _SEMAPHORE_ATTEMPT.exists() or _SEMAPHORE_JOB is not None
+    checks = {"app_absent": not installed, "no_prior_create_attempt": not attempted,
+              "private_configuration_ready": False, "destination_preflight": False}
+    try:
+        values = _semaphore_secrets()
+        checks["private_configuration_ready"] = True
+        if not installed and not attempted:
+            await _semaphore_preflight(values[-1])
+            checks["destination_preflight"] = True
+    except (RuntimeError, ValueError):
+        pass
+    return {"checks": checks, "preflight_passed": all(checks.values()),
+            "coverage": "Metadata and configuration only; no application or restore validation."}
+
+
+async def _custom_preflight(profile):
+    spec = _custom_profile(profile)
+    result = await spec["preflight"]()
+    # Existing per-app projections are intentionally sanitized.
+    return {**result, **_custom_profile_projection(profile, spec)}
+
+
+async def _custom_create(profile, confirmation):
+    spec = _custom_profile(profile)
+    if confirmation != spec["confirmation"]:
+        raise ValueError("Exact reviewed profile confirmation required.")
+    if os.getenv(spec["enable_flag"]) != "true":
+        raise ValueError("Reviewed custom profile disabled.")
+    # Delegate to original implementation, including its lock, preflight,
+    # persistent attempt fence, credentials, and immutable template checks.
+    return await spec["create"](confirmation)
+
+
+# Fixed read-only evidence of scheduled production database archives.
+# No file contents, generic file paths, restore actions or shell access.
+_DB_ARCHIVES = {
+    "semaphore": ("semaphore-db", r"semaphore-([0-9]{8}T[0-9]{12}Z)\.dump"),
+    "romm": ("romm-db", r"romm-([0-9]{8}T[0-9]{12}Z)\.sql"),
+}
+
+
+def _archive_timestamp(name, pattern):
+    from datetime import datetime, timezone
+    if not isinstance(name, str):
+        return None
+    match = re.fullmatch(pattern, name)
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match[1], "%Y%m%dT%H%M%S%fZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+async def _db_archive_evidence(app):
+    from datetime import datetime, timezone
+    if not isinstance(app, str) or app not in _DB_ARCHIVES:
+        raise ValueError("Expected semaphore or romm.")
+    directory, pattern = _DB_ARCHIVES[app]
+    base = "/mnt/Backup/system/" + directory
+    now = datetime.now(timezone.utc)
+    result = {"app": app, "observed_at": now.isoformat(),
+              "archive_metadata_verified": False, "fresh_within_36h": None,
+              "checksum_verified": False, "restore_tested": False,
+              "coverage": "Filename timestamp and private nonempty file metadata only; not dump integrity or scheduled execution proof."}
+    try:
+        await _dataset_root_stat("Backup/system")
+        if not await _romm_stat(base, "DIRECTORY", True):
+            return {**result, "state": "DIRECTORY_NOT_VERIFIED"}
+        rows = await _read("filesystem.listdir", [base, [], {
+            "limit": 501, "order_by": ["-name"], "select": ["name", "type"]}])
+        if not isinstance(rows, list) or len(rows) >= 501 or any(
+                not isinstance(row, dict) for row in rows):
+            return {**result, "state": "INVENTORY_INCOMPLETE"}
+        candidates = []
+        for row in rows:
+            stamp = _archive_timestamp(row.get("name"), pattern)
+            if stamp is not None:
+                candidates.append((stamp, row))
+        if not candidates:
+            return {**result, "state": "NO_MATCHING_ARCHIVES"}
+        stamp, row = max(candidates, key=lambda item: item[0])
+        if row.get("type") != "FILE" or stamp > now:
+            return {**result, "state": "LATEST_ARCHIVE_NOT_VERIFIED"}
+        path = base + "/" + row["name"]
+        stat = await _read("filesystem.stat", [path])
+        if (not isinstance(stat, dict) or stat.get("realpath") != path
+                or stat.get("type") != "FILE" or stat.get("is_mountpoint") is not False
+                or stat.get("uid") != 0 or stat.get("acl") is not False
+                or type(stat.get("mode")) is not int or stat["mode"] & 0o077
+                or not stat["mode"] & 0o400 or type(stat.get("size")) is not int
+                or stat["size"] <= 0):
+            return {**result, "state": "LATEST_ARCHIVE_NOT_VERIFIED"}
+        age = (now - stamp).total_seconds() / 3600
+        return {**result, "state": "METADATA_VERIFIED", "archive_metadata_verified": True,
+                "matching_archive_count": len(candidates), "latest_archive_utc": stamp.isoformat(),
+                "latest_bytes": stat["size"], "age_hours": round(age, 2),
+                "fresh_within_36h": age <= 36}
+    except (RuntimeError, ValueError, OSError):
+        return {**result, "state": "UNAVAILABLE"}
+
+
+
 def register(mcp):
     @mcp.tool
     async def truenas_system_info():
@@ -1844,3 +1990,23 @@ def register(mcp):
     async def truenas_deploy_romm(confirmation: str):
         """Create only the fixed pinned RomM migration after owner checks and enabled backend preflight. No arbitrary YAML, paths, upgrades or replacement."""
         return await _deploy_romm(confirmation)
+
+    @mcp.tool
+    async def truenas_custom_profiles():
+        """List reviewed immutable custom Compose profiles and enablement."""
+        return _custom_profiles()
+
+    @mcp.tool
+    async def truenas_custom_preflight(profile: str):
+        """Check one reviewed custom profile destination. No writes or secret output."""
+        return await _custom_preflight(profile)
+
+    @mcp.tool
+    async def truenas_custom_create(profile: str, confirmation: str):
+        """Create one backend-enabled reviewed profile; original per-app safeguards apply. No arbitrary Compose, upgrades or replacement."""
+        return await _custom_create(profile, confirmation)
+
+    @mcp.tool
+    async def truenas_database_archive_evidence(app: str):
+        """Check latest production Semaphore or RomM dump metadata and filename freshness on independent backup dataset. No contents, checksum or restore proof."""
+        return await _db_archive_evidence(app)

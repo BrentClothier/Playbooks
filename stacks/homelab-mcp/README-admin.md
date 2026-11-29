@@ -120,3 +120,21 @@ The official UniFi Network Integration API gains bounded read-only tools for net
 ### Reviewed catalog profile interface
 
 `truenas_catalog_profiles` lists exact reviewed profiles and backend enablement; `truenas_catalog_preflight` reads readiness; `truenas_catalog_create` requires the profile and its exact confirmation. The existing qBittorrent fresh-install gate is unchanged. To enable the migrated Audiobookshelf profile, set TRUENAS_CATALOG_CREATE_PROFILES=audiobookshelf-migration and TRUENAS_CATALOG_BIND_ADDRESS to the private static IPv4 accepted by the catalog. Separate admin credentials remain mandatory. No caller-supplied app values, raw RPC, shell, arbitrary paths, overwrite or upgrade. Native community version 1.6.27 / 2.38.0 preserves /config, /metadata, /podcasts and read-only /mnt/shared/audiobooks. Preflight checks exact restored dataset roots, nonempty owned database, matching recursive pre-install snapshots, private independent archive presence, library root mode, bind and catalog IP choices, app-reported port availability, snapshot and replication schedules, and persistent attempt fence. Owner must independently verify source stopped, original version, archive checksum, database integrity with target image, effective access, host listeners and firewall. Presence is not integrity. Exact confirmation create-migrated:audiobookshelf:community:1.6.27. Never replay after failure or ambiguous response; inspect jobs, apps and data first. Owner manually deploys image and refreshes actions; no self-redeploy.
+
+## Reviewed custom profile dispatch and archive evidence
+
+The custom profile list, preflight and create actions dispatch only to the
+existing reviewed Semaphore initial-install and RomM migration implementations.
+Their original per-app enable flags, exact confirmation, immutable source and
+blob checks, preflight, persistent attempt fences and locks remain in force.
+No arbitrary YAML, path, revision, upgrade or overwrite is accepted. Do not
+enable create flags for already installed applications. New applications require
+reviewed code, a pinned Compose definition and application-specific preflight.
+
+The database archive evidence action checks only fixed Semaphore/RomM backup
+directories under the independent Backup/system dataset. It returns bounded
+latest archive filename timestamp, size, privacy metadata and freshness, with
+no contents or raw paths. The 36-hour threshold is a daily-backup monitoring
+heuristic. It does not prove dump integrity, scheduled execution or restore
+success. Missing or inaccessible evidence is unknown, not an outage. No new
+host runner permissions or arbitrary filesystem RPC are introduced.
