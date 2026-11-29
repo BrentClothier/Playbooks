@@ -1367,6 +1367,172 @@ def _catalog_profiles():
         "coverage": "Reviewed profiles only; enabled is not authorization or preflight readiness."}
 
 
+
+# Fixed custom RomM migration. Credentials remain in owner-created NAS files.
+_ROMM_REV = "b90b0d0ecafc348057cfad1b0196092c94958091"
+_ROMM_BLOB = "cfd6bc6ac4d90fd9e5f0fc37370f9df7b48e52cb"
+_ROMM_ROOT = "USB_Storage_Space/appdata/romm"
+_ROMM_LIBRARY = _QBIT_ROOT + "/data/apps/romm"
+_ROMM_CHILDREN = ("database", "resources", "redis")
+_ROMM_ATTEMPT = Path("/data/romm-create-attempt.json")
+_ROMM_LOCK = asyncio.Lock()
+_ROMM_CONFIRM = "create:romm:" + _ROMM_REV
+
+
+def _render_romm(template, bind):
+    try:
+        address = ipaddress.IPv4Address(bind)
+        if not any(address in ipaddress.IPv4Network(n) for n in
+                   ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+            raise ValueError()
+    except ValueError:
+        raise ValueError("Private IPv4 address required.") from None
+    for token, value, count in (
+        ("${ROMM_APPDATA_ROOT:?Set approved appdata root}", "/mnt/" + _ROMM_ROOT, 5),
+        ("${ROMM_LIBRARY_ROOT:?Set approved library root}", "/mnt/" + _ROMM_LIBRARY, 3),
+        ("${ROMM_BIND_ADDRESS:?Set approved private host address}", str(address), 1),
+    ):
+        if template.count(token) != count:
+            raise RuntimeError("Reviewed RomM Compose placeholder mismatch.")
+        template = template.replace(token, value)
+    if "$" in template:
+        raise RuntimeError("Unexpected Compose interpolation.")
+    return template
+
+
+async def _romm_stat(path, kind, private=False):
+    row = await _read("filesystem.stat", [path])
+    return (isinstance(row, dict) and row.get("realpath") == path
+            and row.get("type") == kind and row.get("is_mountpoint") is False
+            and (kind != "FILE" or (type(row.get("size")) is int and row["size"] > 0))
+            and (not private or (row.get("uid") == 0 and row.get("acl") is False
+                 and type(row.get("mode")) is int and row["mode"] & 0o077 == 0
+                 and row["mode"] & (0o700 if kind == "DIRECTORY" else 0o600)
+                    == (0o700 if kind == "DIRECTORY" else 0o600))))
+
+
+async def _romm_preflight():
+    checks = {"app_absent": await _installed_app("romm", required=False) is None,
+              "no_prior_create_attempt": not _ROMM_ATTEMPT.exists()}
+    roots = (_ROMM_ROOT, *(_ROMM_ROOT + "/" + c for c in _ROMM_CHILDREN))
+    try:
+        for root in roots:
+            await _dataset_root_stat(root)
+        checks["mounted_dataset_roots"] = True
+    except (RuntimeError, ValueError):
+        checks["mounted_dataset_roots"] = False
+    try:
+        txgs = []
+        for root in roots:
+            snap = root + "@pre-install"
+            rows = await _read("pool.snapshot.query", [[["id", "=", snap]], {"limit": 2}])
+            if (not isinstance(rows, list) or len(rows) != 1 or
+                    not isinstance(rows[0], dict) or rows[0].get("id") != snap
+                    or not rows[0].get("createtxg")):
+                break
+            txgs.append(str(rows[0]["createtxg"]))
+        checks["matching_rollback_snapshots"] = len(txgs) == 4 and len(set(txgs)) == 1
+    except (RuntimeError, ValueError):
+        checks["matching_rollback_snapshots"] = False
+    base = "/mnt/" + _ROMM_ROOT
+    try:
+        checks["restored_data_present"] = (
+            await _romm_stat(base + "/database/ibdata1", "FILE")
+            and await _romm_stat(base + "/database/romm", "DIRECTORY")
+            and await _romm_stat(base + "/database/mariadb_upgrade_info", "FILE")
+            and await _romm_stat(base + "/redis/dump.rdb", "FILE")
+            and await _romm_stat(base + "/resources/roms", "DIRECTORY"))
+    except (RuntimeError, ValueError):
+        checks["restored_data_present"] = False
+    try:
+        checks["private_env_files"] = (
+            await _romm_stat(base + "/private", "DIRECTORY", True)
+            and await _romm_stat(base + "/private/romm.env", "FILE", True)
+            and await _romm_stat(base + "/private/database.env", "FILE", True))
+    except (RuntimeError, ValueError):
+        checks["private_env_files"] = False
+    try:
+        await _dataset_root_stat(_QBIT_ROOT)
+        checks["library_paths_present"] = all([
+            await _romm_stat("/mnt/" + _ROMM_LIBRARY + suffix, "DIRECTORY")
+            for suffix in ("", "/roms", "/assets", "/config")])
+    except (RuntimeError, ValueError):
+        checks["library_paths_present"] = False
+    try:
+        await _dataset_root_stat("Backup/system")
+        archive = "/mnt/Backup/system/romm-migration"
+        checks["independent_backup_present"] = False
+        if (await _romm_stat(archive, "DIRECTORY", True)
+                and await _romm_stat(archive + "/romm.sql", "FILE", True)):
+            rows = await _read("filesystem.listdir", [archive, [],
+                {"limit": 100, "select": ["name", "type"]}])
+            if isinstance(rows, list) and len(rows) < 100:
+                for row in rows:
+                    if (not isinstance(row, dict) or row.get("type") != "DIRECTORY"
+                            or not isinstance(row.get("name"), str)
+                            or not re.fullmatch(r"romm-recovery\.[A-Za-z0-9]{6}", row["name"])):
+                        continue
+                    path = archive + "/" + row["name"]
+                    if (await _romm_stat(path, "DIRECTORY", True)
+                            and await _romm_stat(path + "/volumes.tar", "FILE", True)
+                            and await _romm_stat(path + "/containers.json", "FILE", True)
+                            and await _romm_stat(path + "/SHA256SUMS", "FILE", True)):
+                        checks["independent_backup_present"] = True
+                        break
+    except (RuntimeError, ValueError):
+        checks["independent_backup_present"] = False
+    ports = (await _app_host_resources())["app_used_ports"]
+    checks["app_port_available"] = isinstance(ports, list) and 30080 not in ports
+    try:
+        bind = _catalog_bind()
+        interfaces = await _read("interface.query", [])
+        checks["bind_address_present"] = isinstance(interfaces, list) and any(
+            a.get("address") == bind for r in interfaces if isinstance(r, dict)
+            for a in ((r.get("state") or {}).get("aliases") or []) if isinstance(a, dict))
+    except (RuntimeError, ValueError):
+        checks["bind_address_present"] = False
+    tasks = await _read("pool.snapshottask.query", [[["dataset", "=", "USB_Storage_Space/appdata"]], {"limit": 20}])
+    replication = await _read("replication.query", [])
+    checks["recursive_snapshots_enabled"] = isinstance(tasks, list) and any(
+        isinstance(t, dict) and t.get("enabled") is True and t.get("recursive") is True for t in tasks)
+    checks["independent_replication_configured"] = isinstance(replication, list) and any(
+        isinstance(t, dict) and t.get("enabled") is True and t.get("recursive") is True
+        and t.get("direction") == "PUSH" and t.get("transport") == "LOCAL"
+        and "USB_Storage_Space/appdata" in (t.get("source_datasets") or [])
+        and t.get("target_dataset") == "Backup/appdata" for t in replication)
+    return {"app": "romm", "revision": _ROMM_REV, "confirmation": _ROMM_CONFIRM,
+            "enabled": os.getenv("TRUENAS_ROMM_DEPLOY_ENABLED") == "true",
+            "checks": checks, "preflight_passed": all(checks.values()),
+            "coverage": "Metadata only. Owner must verify source shut down, restored database and credentials, archive checksums, raw env-file support and host port availability. No secret or archive content read."}
+
+
+async def _deploy_romm(confirmation):
+    _write_credentials()
+    if os.getenv("TRUENAS_ROMM_DEPLOY_ENABLED") != "true":
+        raise ValueError("RomM migration deployment is disabled.")
+    if confirmation != _ROMM_CONFIRM:
+        raise ValueError("Exact reviewed RomM migration confirmation required.")
+    async with _ROMM_LOCK:
+        if _ROMM_ATTEMPT.exists():
+            raise ValueError("Prior create attempt; inspect live state before retry.")
+        if not (await _romm_preflight())["preflight_passed"]:
+            raise ValueError("RomM migration preflight incomplete.")
+        template = await _pinned_compose(_ROMM_REV, _ROMM_BLOB,
+                                          "stacks/romm-truenas/docker-compose.yml")
+        rendered = _render_romm(template, _catalog_bind())
+        try:
+            with _ROMM_ATTEMPT.open("x", encoding="utf-8") as f:
+                json.dump({"app": "romm", "revision": _ROMM_REV}, f)
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError:
+            raise RuntimeError("Cannot persist create fence; no app submitted.") from None
+        result = await _admin_exchange("app.create", [{"app_name": "romm",
+            "custom_app": True, "custom_compose_config_string": rendered}])
+        return {"app": "romm", "revision": _ROMM_REV, "job": result,
+                "coverage": "Creation job only; verify mounts, image identity, login and saves separately."}
+
+
 def register(mcp):
     @mcp.tool
     async def truenas_system_info():
@@ -1668,3 +1834,13 @@ def register(mcp):
     async def truenas_semaphore_deployment_status():
         """Read Semaphore runtime state and compare expected service images; never expose config, credentials or job arguments."""
         return await _semaphore_status()
+
+    @mcp.tool
+    async def truenas_romm_migration_preflight():
+        """Read fixed custom RomM migration destination readiness, no secrets or writes."""
+        return await _romm_preflight()
+
+    @mcp.tool
+    async def truenas_deploy_romm(confirmation: str):
+        """Create only the fixed pinned RomM migration after owner checks and enabled backend preflight. No arbitrary YAML, paths, upgrades or replacement."""
+        return await _deploy_romm(confirmation)
