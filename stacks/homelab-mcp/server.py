@@ -2187,6 +2187,103 @@ async def portainer_container(
     )
 
 
+
+@mcp.tool
+async def portainer_authentik_recovery_inventory() -> Any:
+    """Inspect only the legacy Authentik stack, named volumes and cached images.
+
+    Read-only fixed recovery target; no raw environment, filesystem paths,
+    secrets, image configuration, container execution or archive creation.
+    A matching cached image is not proof of the last running image.
+    """
+    try:
+        stacks = await _portainer_get_private_json("/stacks")
+        if not isinstance(stacks, list):
+            raise ValueError("stack list")
+        matches = [s for s in stacks if isinstance(s, dict)
+                   and s.get("Name") == "authentik" and s.get("Type") == 2]
+        if len(matches) != 1:
+            raise ValueError("stack identity")
+        stack = matches[0]
+        git = stack.get("GitConfig")
+        if (not isinstance(git, dict)
+                or git.get("URL") != "https://github.com/BrentClothier/Playbooks"
+                or stack.get("EntryPoint") != "stacks/auth/authentik/docker-compose.yml"):
+            raise ValueError("stack provenance")
+        endpoint = stack.get("EndpointId")
+        if type(endpoint) is not int or endpoint <= 0:
+            raise ValueError("endpoint identity")
+        endpoints = await _portainer_get_private_json("/endpoints")
+        if not isinstance(endpoints, list) or len([
+            e for e in endpoints if isinstance(e, dict)
+            and e.get("Id") == endpoint and e.get("Name") == "admin-vm01"
+            and e.get("Status") == 1
+        ]) != 1:
+            raise ValueError("endpoint availability")
+        env = stack.get("Env")
+        if not isinstance(env, list):
+            raise ValueError("stack environment")
+        tags = [e.get("value") for e in env if isinstance(e, dict)
+                and e.get("name") == "AUTHENTIK_VERSION"]
+        # Return only a release-shaped version, never arbitrary environment data.
+        tag = tags[0] if len(tags) == 1 and isinstance(tags[0], str) and re.fullmatch(
+            r"20[0-9]{2}\.[0-9]{1,2}\.[0-9]{1,3}", tags[0]) else None
+        prefix = f"/endpoints/{endpoint}/docker"
+        payload = await _portainer_get_private_json(prefix + "/volumes")
+        containers = await _portainer_get_private_json(
+            prefix + "/containers/json", params={"all": "true"})
+        images = await _portainer_get_private_json(prefix + "/images/json")
+        if (not isinstance(payload, dict) or not isinstance(payload.get("Volumes"), list)
+                or not isinstance(containers, list) or not isinstance(images, list)
+                or any(not isinstance(c, dict) or not isinstance(c.get("Mounts"), list)
+                       or any(not isinstance(m, dict) for m in c["Mounts"])
+                       for c in containers)):
+            raise ValueError("Docker inventory")
+        volumes = []
+        for role in ("authentik_postgres", "authentik_redis"):
+            expected = "authentik_" + role
+            found = [v for v in payload["Volumes"] if isinstance(v, dict)
+                     and v.get("Name") == expected]
+            v = found[0] if len(found) == 1 else {}
+            labels = v.get("Labels") or {}
+            verified = (isinstance(labels, dict)
+                        and labels.get("com.docker.compose.project") == "authentik"
+                        and labels.get("com.docker.compose.volume") == role
+                        and v.get("Driver") == "local" and not v.get("Options"))
+            consumers = [c for c in containers if any(
+                m.get("Name") == expected for m in c["Mounts"])]
+            volumes.append({"role": role, "name": expected, "present": len(found) == 1,
+                            "ownership_verified": bool(verified),
+                            "container_references": len(consumers),
+                            "running_or_unknown_references": sum(
+                                c.get("State") not in ("exited", "created", "dead")
+                                for c in consumers)})
+        candidates = []
+        allowed_tags = {"postgres:16", "redis:7-alpine"}
+        if tag:
+            allowed_tags.add("ghcr.io/goauthentik/server:" + tag)
+        for image in images:
+            if not isinstance(image, dict) or not isinstance(image.get("RepoTags"), list):
+                continue
+            matched = sorted(t for t in image["RepoTags"] if isinstance(t, str)
+                             and t in allowed_tags)
+            if not matched:
+                continue
+            digests = image.get("RepoDigests") or []
+            safe_digests = sorted(d for d in digests if isinstance(d, str)
+                                  and re.fullmatch(r"(?:ghcr\.io/goauthentik/server|postgres|redis|docker\.io/library/(?:postgres|redis))@sha256:[0-9a-f]{64}", d))
+            image_id = image.get("Id")
+            candidates.append({"tags": matched, "repo_digests": safe_digests,
+                               "image_id": image_id if isinstance(image_id, str)
+                               and re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) else None})
+        return {"configured_release": tag, "volumes": volumes,
+                "cached_image_candidates": candidates,
+                "coverage": "Metadata only; no data, archive or restore verified."}
+    except Exception:
+        # Avoid propagating raw HTTP responses, private values or paths.
+        raise RuntimeError("Authentik recovery inventory could not be verified.") from None
+
+
 @mcp.tool
 async def portainer_container_logs(
     environment_id: int,
