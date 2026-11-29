@@ -57,7 +57,7 @@ Replace legacy Portainer stacks with reproducible TrueNAS Apps incrementally. Se
 - Orphaned Portainer Compose records may be removed through `portainer_delete_orphaned_stack` only after an exact-name confirmation and a successful collision-free preflight on a live cleanup environment. The action is version-locked to tested Portainer 2.45.x behavior and is not a general live-stack delete.
 - Some workloads are historical/manual Portainer stacks rather than Git-backed stacks.
 - Family Archive was deleted by the owner; do not recreate it without request.
-- Humboldt will be rebuilt as a native Compose application from public sources; old database migration is not required.
+- Humboldt development is paused until consolidation and the native S3 decision. Preserve irreplaceable data; reingest reproducible public-source data when resumed.
 - The imported TrueNAS dataset is authoritative; selected files have independent backup, but full media and consistent database coverage remain incomplete.
 - Old PBS backup disk was repurposed by explicit owner decision; verify remaining dependencies before removing legacy services.
 - The Home Assistant VMs are intentionally stopped pending a later rebuild; their stopped state is not a cleanup signal.
@@ -66,7 +66,7 @@ Replace legacy Portainer stacks with reproducible TrueNAS Apps incrementally. Se
 
 ## Current monitoring and migration priorities
 
-Health Watch runs every six hours, read-only; notify on meaningful new/worsening or resolved exceptions, consolidate nonurgent warnings daily, suppress routine healthy reports, recognize intentional outages, and report monitoring failures. No automatic remediation. Prefer native reporting before adding Prometheus/Grafana. Next: sample restore, appdata, fresh Semaphore, native app backups, control-plane migration, entertainment apps, Humboldt and Home Assistant. Check live dependencies before retiring hosts.
+Health Watch runs every six hours, read-only; notify on meaningful new/worsening or resolved exceptions, consolidate nonurgent warnings daily, suppress routine healthy reports, recognize intentional outages, and report monitoring failures. No automatic remediation. Prefer native reporting before adding Prometheus/Grafana. Follow the revised consolidation roadmap below. Check live dependencies before retiring hosts.
 
 ## Change-risk model
 
@@ -141,4 +141,91 @@ re-query live state for future decisions. The assistant performed no deployment,
 restart, or configuration change during this review.
 
 ### RomM migration outcome (November 28, 2026)
-RomM and MariaDB now run as a native TrueNAS custom app (PR #35), pinned to the observed source digests. The incomplete MariaDB system-schema upgrade was repaired in an isolated copy, never the source; a fresh logical restore passed. Owner reported application looks good and Tailscale access configured; full playback/save round trip not independently verified. The old source VM is stopped, not deleted. Do not restart it while the replacement writes the shared library. Do not repeat physical recovery or deploy a second instance. Next: recurring logical backups, verify replication, then Home Assistant OS migration; retain control plane until replacement connectivity is validated.
+RomM and MariaDB now run as a native TrueNAS custom app (PR #35), pinned to the observed source digests. The incomplete MariaDB system-schema upgrade was repaired in an isolated copy, never the source; a fresh logical restore passed. Owner reported application looks good and Tailscale access configured; full playback/save round trip not independently verified. The old source VM is stopped, not deleted. Do not restart it while the replacement writes the shared library. Do not repeat physical recovery or deploy a second instance. Next: verify recurring logical backups and replication, then follow the revised consolidation roadmap below; retain control plane until replacement connectivity is validated.
+
+
+## Revised consolidation roadmap (owner decision, November 28, 2026)
+
+This section supersedes earlier migration ordering, not recovery or safety rules.
+TrueNAS is the independent always-on storage, applications and management host.
+Free the gaming Proxmox host for bare-metal Linux Mint, on-demand GPU workloads
+and Wake-on-LAN. The NAS must remain operational while the workstation is off.
+Prioritize this objective over optional application development.
+
+1. Recover and migrate Authentik.
+2. Recover and migrate Mealie.
+3. Migrate the authoritative Home Assistant OS instance if needed for host
+   retirement; otherwise defer until after the critical path. Never start
+   obsolete or competing instances.
+4. Migrate the HomeLab MCP service to pinned Git-backed native TrueNAS Compose.
+5. Migrate the outbound secure tunnel, preserving connection identity and an
+   independent recovery path. Validate from the client before retiring either
+   source component; never self-redeploy the active MCP.
+6. Resolve legacy proxy, Portainer, Ansible and management-VM dependencies;
+   preserve MinIO objects, configuration and IAM privately in a recoverable
+   format. Do not deploy another MinIO instance. Preserve personal workstation
+   data and all necessary stopped-guest recovery sources.
+7. Retire the gaming Proxmox host only after dependency tests, independent
+   backups, disk identification and safe cluster membership/quorum resolution.
+   Explicit owner authorization is required before destructive operations.
+8. Install bare-metal Linux Mint, configure GPU drivers and Wake-on-LAN, and
+   verify shutdown/wake behavior. Consider bounded wake, availability, GPU
+   telemetry and graceful shutdown actions.
+9. Evaluate native TrueNAS S3 when mature; verify Community Edition
+   availability, licensing, compatibility, durability and restore behavior.
+   Do not upgrade production to an unsuitable prerelease for S3 or WebShare.
+10. Resume Humboldt Intelligence Platform after consolidation and the S3
+    decision. Preserve project code, schemas, configuration, isolated IaC
+    state and irreplaceable derived data; reingest reproducible public data
+    when appropriate. Active development is paused.
+
+### Authentik recovery gate
+
+The existing Git-backed Authentik definition uses PostgreSQL 16 and Redis 7
+with named volumes; the application tag is supplied privately at deployment.
+Shared media/templates do not contain the authoritative database. A dated
+November 28 inspection found the stack inactive and no Authentik containers
+on its management host, while MCP and its tunnel were running. This is
+historical evidence; verify live state before any change. Preserve the source
+VM, original volumes, private environment and proxy configuration. Exact
+source image digest and database integrity remain unverified.
+
+Recover the database volume and private configuration without exposing
+secrets. Inspect installed/cached image metadata and PostgreSQL major version,
+create an independent physical archive from the quiescent source, and produce
+a logical PostgreSQL dump from an isolated matching copy. Test restore and
+validate identity objects, local emergency access, MFA and signing material.
+Inventory existing OIDC/SAML/proxy clients and their issuer/redirect URLs;
+legacy Mealie and RomM stack definitions contain OIDC settings but actual
+active dependencies require verification. Keep native clients and API access
+working. Keep the MCP independent of Authentik.
+
+The native Community catalog is a candidate only after compatibility checks.
+Authentik 2025.10 removed Redis, and upgrades must follow sequential supported
+release steps. Avoid combining source recovery, application upgrade and
+PostgreSQL upgrade. Use exact tested images and dedicated POSIX datasets;
+prefer a reviewed custom Compose recovery deployment if catalog versions
+cannot match. Protect private environment, media/templates, logical archives
+and database restore procedures. Use private Tailscale Serve, not Funnel.
+Retain original sources until replacement login, dependent apps, backup and
+restore tests pass. Existing fixed deployment actions do not authorize
+arbitrary Compose or access to named volumes; use reviewed fixed-purpose
+recovery tooling and independently controlled deployment.
+
+### Remaining protection and control-plane gates
+
+The six migrated applications are not to be migrated again. Verify recurring
+RomM logical dumps and first replication of RomM child datasets; scheduled
+cron configuration alone is not evidence. Add bounded backup archive checks,
+retention and tested production dump restores as needed. Consider offsite
+protection and private control-plane recovery. Disable one-time create flags
+after use without losing ordinary management. Preserve the authoritative legacy
+dataset and independent recovery archives. Retire NFS only after client audit.
+Continue six-hour read-only Health Watch with intentional outage exceptions.
+
+Before retiring the gaming host, resolve remaining cluster membership: the
+former NAS Proxmox member was still registered offline at the dated inspection.
+Do not assume the remaining host will retain quorum. Unknown guest records
+must be reconciled with ownership and backing storage, not deleted on status
+alone. Confirm Home Assistant authority separately; absence from the TrueNAS VM
+inventory does not establish where the authoritative instance runs.
