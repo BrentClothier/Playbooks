@@ -11,11 +11,11 @@ import authentik_db_backup as b
 class ContainerTests(unittest.TestCase):
     def test_exact_container(self):
         mounts = [{"Type": "bind", "Source": str(b.SOURCE),
-                   "Destination": "/var/lib/postgresql/data", "RW": True}]
+                   "Destination": "/var/lib/postgresql", "RW": True}]
         with patch.object(b, "capture", side_effect=["123456abcdef", b.IMAGE, json.dumps(mounts)]) as c:
             self.assertEqual(b.container_id(), "123456abcdef")
-            self.assertIn("label=com.docker.compose.project=ix-authentik", c.call_args_list[0].args[0])
-            self.assertIn("label=com.docker.compose.service=postgresql", c.call_args_list[0].args[0])
+            self.assertIn("label=com.docker.compose.project=ix-authentik-catalog", c.call_args_list[0].args[0])
+            self.assertIn("label=com.docker.compose.service=postgres", c.call_args_list[0].args[0])
 
     def test_reject_multiple(self):
         with patch.object(b, "capture", return_value="123456abcdef\nabcdef123456"):
@@ -41,6 +41,8 @@ class ArchiveTests(unittest.TestCase):
             def fake_run(args, **kw):
                 if "pg_dump" in args[-1]:
                     self.assertIn("--no-password", args[-1])
+                    self.assertIn("999:999", args)
+                    self.assertIn('--port="${PGPORT:-5432}"', args[-1])
                     self.assertIn('--dbname="$POSTGRES_DB"', args[-1])
                     self.assertIn('--username="$POSTGRES_USER"', args[-1])
                     kw["stdout"].write(b"PGDMP test")
@@ -59,6 +61,7 @@ class ArchiveTests(unittest.TestCase):
             self.assertEqual(steps, ["dump", "catalog", "mount"])
             files = list(dest.iterdir())
             self.assertEqual(len(files), 1)
+            self.assertTrue(files[0].name.startswith("authentik-pg18-"))
             self.assertEqual(files[0].read_bytes(), b"PGDMP test")
             self.assertEqual(files[0].stat().st_mode & 0o077, 0)
 
