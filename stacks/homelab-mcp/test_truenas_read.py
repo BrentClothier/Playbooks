@@ -937,5 +937,70 @@ class ReviewedCatalogTests(unittest.IsolatedAsyncioTestCase):
                 write.assert_awaited_once()
 
 
+
+    def test_romm_render_fixed_paths_and_bind(self):
+        root = "${ROMM_APPDATA_ROOT:?Set approved appdata root}"
+        library = "${ROMM_LIBRARY_ROOT:?Set approved library root}"
+        bind = "${ROMM_BIND_ADDRESS:?Set approved private host address}"
+        template = "\n".join([root] * 5 + [library] * 3 + [bind])
+        out = tn._render_romm(template, "192.168.1.10")
+        self.assertEqual(out.count("/mnt/" + tn._ROMM_ROOT), 5)
+        self.assertEqual(out.count("/mnt/" + tn._ROMM_LIBRARY), 3)
+        self.assertNotIn("$", out)
+        for invalid in ("0.0.0.0", "8.8.8.8", "192.168.1.10:80", "::"):
+            with self.assertRaises(ValueError):
+                tn._render_romm(template, invalid)
+        for invalid in (template + root, template + "\n${UNEXPECTED}", template.replace(root, "")):
+            with self.assertRaises(RuntimeError):
+                tn._render_romm(invalid, "192.168.1.10")
+
+    async def test_romm_private_metadata_rejects_unsafe_files(self):
+        path = "/mnt/test/private.env"
+        safe = {"realpath": path, "type": "FILE", "is_mountpoint": False,
+                "uid": 0, "acl": False, "mode": 0o100600, "size": 10}
+        with patch.object(tn, "_read", new_callable=AsyncMock) as read:
+            read.return_value = safe
+            self.assertTrue(await tn._romm_stat(path, "FILE", True))
+            for bad in ({"realpath": "/other"}, {"mode": 0o100644}, {"uid": 1000},
+                        {"acl": True}, {"size": 0}, {"is_mountpoint": True},
+                        {"type": "SYMLINK"}):
+                read.return_value = {**safe, **bad}
+                self.assertFalse(await tn._romm_stat(path, "FILE", True))
+
+    async def test_romm_create_gates_and_no_replay(self):
+        with patch.object(tn, "_write_credentials"), \
+                patch.dict(os.environ, {"TRUENAS_CATALOG_BIND_ADDRESS": "192.168.1.10"}), \
+                patch.object(tn, "_romm_preflight", new_callable=AsyncMock,
+                             return_value={"preflight_passed": False}) as preflight, \
+                patch.object(tn, "_pinned_compose", new_callable=AsyncMock,
+                             return_value="reviewed") as fetch, \
+                patch.object(tn, "_render_romm", return_value="rendered"), \
+                patch.object(tn, "_admin_exchange", new_callable=AsyncMock,
+                             side_effect=RuntimeError("ambiguous")) as write, \
+                tempfile.TemporaryDirectory() as tmp, \
+                patch.object(tn, "_ROMM_ATTEMPT", Path(tmp) / "attempt.json"):
+            with patch.dict(os.environ, {"TRUENAS_ROMM_DEPLOY_ENABLED": "false"}):
+                with self.assertRaises(ValueError):
+                    await tn._deploy_romm(tn._ROMM_CONFIRM)
+            with patch.dict(os.environ, {"TRUENAS_ROMM_DEPLOY_ENABLED": "true"}):
+                with self.assertRaises(ValueError):
+                    await tn._deploy_romm("wrong")
+                with self.assertRaises(ValueError):
+                    await tn._deploy_romm(tn._ROMM_CONFIRM)
+                write.assert_not_awaited()
+                self.assertFalse(tn._ROMM_ATTEMPT.exists())
+                preflight.return_value = {"preflight_passed": True}
+                with self.assertRaises(RuntimeError):
+                    await tn._deploy_romm(tn._ROMM_CONFIRM)
+                fetch.assert_awaited_once_with(tn._ROMM_REV, tn._ROMM_BLOB,
+                                               "stacks/romm-truenas/docker-compose.yml")
+                write.assert_awaited_once_with("app.create", [{"app_name": "romm",
+                    "custom_app": True, "custom_compose_config_string": "rendered"}])
+                self.assertTrue(tn._ROMM_ATTEMPT.exists())
+                with self.assertRaises(ValueError):
+                    await tn._deploy_romm(tn._ROMM_CONFIRM)
+                write.assert_awaited_once()
+
+
 if __name__ == "__main__":
     unittest.main()
