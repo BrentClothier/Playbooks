@@ -21,6 +21,7 @@ jobs:
         run: |
           docker compose -f compose.stage.yml config --no-env-resolution --quiet
           docker compose -f compose.cutover.yml config --no-env-resolution --quiet
+          docker compose -f compose.production.yml config --no-env-resolution --quiet
           test "$(docker compose -f compose.stage.yml config --no-env-resolution --services)" = homelab-mcp
           test "$(docker compose -f compose.cutover.yml config --no-env-resolution --services | sort | tr '\n' ' ')" = "homelab-mcp openai-tunnel-client "
       - name: Check staging and cutover boundary
@@ -32,6 +33,12 @@ jobs:
           from pathlib import Path
           s = yaml.safe_load(Path("compose.stage.yml").read_text())["services"]
           c = yaml.safe_load(Path("compose.cutover.yml").read_text())["services"]
+          p = yaml.safe_load(Path("compose.production.yml").read_text())["services"]
+          import copy
+          expected = copy.deepcopy(c)
+          del expected["homelab-mcp"]["environment"]["TRUENAS_ADMIN_ENABLED"]
+          del expected["homelab-mcp"]["environment"]["SEMAPHORE_ALLOWED_TEMPLATES"]
+          assert p == expected
           assert s["homelab-mcp"] == c["homelab-mcp"]
           for service in c.values():
               assert "@sha256:" in service["image"]
