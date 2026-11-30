@@ -1,0 +1,45 @@
+name: Validate native MCP migration
+on:
+  pull_request:
+    paths:
+      - 'stacks/homelab-mcp-truenas/**'
+      - '.github/workflows/homelab-mcp-truenas.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'stacks/homelab-mcp-truenas/**'
+      - '.github/workflows/homelab-mcp-truenas.yml'
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Compose models without resolving private env files
+        working-directory: stacks/homelab-mcp-truenas
+        run: |
+          docker compose -f compose.stage.yml config --no-env-resolution --quiet
+          docker compose -f compose.cutover.yml config --no-env-resolution --quiet
+          test "$(docker compose -f compose.stage.yml config --no-env-resolution --services)" = homelab-mcp
+          test "$(docker compose -f compose.cutover.yml config --no-env-resolution --services | sort | tr '\n' ' ')" = "homelab-mcp openai-tunnel-client "
+      - name: Check staging and cutover boundary
+        working-directory: stacks/homelab-mcp-truenas
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 - <<'PY'
+          import yaml
+          from pathlib import Path
+          s = yaml.safe_load(Path("compose.stage.yml").read_text())["services"]
+          c = yaml.safe_load(Path("compose.cutover.yml").read_text())["services"]
+          assert s["homelab-mcp"] == c["homelab-mcp"]
+          for service in c.values():
+              assert "@sha256:" in service["image"]
+              assert all(port.startswith("127.0.0.1:") for port in service["ports"])
+              assert not service.get("privileged")
+              assert not service.get("network_mode") == "host"
+          assert s["homelab-mcp"]["environment"]["TRUENAS_ADMIN_ENABLED"] == "false"
+          assert s["homelab-mcp"]["environment"]["SEMAPHORE_ALLOWED_TEMPLATES"] == ""
+          assert s["homelab-mcp"]["environment"]["UNIFI_SYSLOG_ENABLED"] == "false"
+          assert c["openai-tunnel-client"]["depends_on"]["homelab-mcp"]["condition"] == "service_healthy"
+          PY
