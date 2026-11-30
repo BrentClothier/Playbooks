@@ -50,3 +50,18 @@ jobs:
           assert s["homelab-mcp"]["environment"]["UNIFI_SYSLOG_ENABLED"] == "false"
           assert c["openai-tunnel-client"]["depends_on"]["homelab-mcp"]["condition"] == "service_healthy"
           PY
+      - name: Validate private LAN syslog renderer
+        working-directory: stacks/homelab-mcp-truenas
+        run: |
+          python3 render_syslog.py 10.123.45.67 > /tmp/mcp-lan-test.yml
+          docker compose -f /tmp/mcp-lan-test.yml config --no-env-resolution --quiet
+          if python3 render_syslog.py 8.8.8.8; then exit 1; fi
+          if python3 render_syslog.py 0.0.0.0; then exit 1; fi
+          python3 - <<'PY'
+          import yaml
+          from pathlib import Path
+          p = yaml.safe_load(Path("compose.production.yml").read_text())
+          p["services"]["homelab-mcp"]["environment"]["UNIFI_SYSLOG_ENABLED"] = "true"
+          p["services"]["homelab-mcp"]["ports"].append("10.123.45.67:5514:5514/udp")
+          assert yaml.safe_load(Path("/tmp/mcp-lan-test.yml").read_text()) == p
+          PY
