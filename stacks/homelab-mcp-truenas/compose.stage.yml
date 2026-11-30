@@ -1,0 +1,42 @@
+# Owner-installed native custom app. No credentials in this file.
+services:
+  homelab-mcp:
+    image: ghcr.io/brentclothier/homelab-mcp@sha256:1ea590a06cdf8d2125abf5458f2dce441fbb8c92c2f31576c4712f9a5ee9b9ce
+    pull_policy: if_not_present
+    restart: unless-stopped
+    user: "100:101"
+    env_file:
+      - path: /mnt/USB_Storage_Space/appdata/homelab-mcp/private/mcp.env
+        format: raw
+    environment:
+      UNIFI_EVENT_DB: /data/unifi_events.db
+      UNIFI_SYSLOG_ENABLED: "false"
+      SEMAPHORE_BOOTSTRAP_ENABLED: "false"
+      TRUENAS_SEMAPHORE_DEPLOY_ENABLED: "false"
+      TRUENAS_QBITTORRENT_DEPLOY_ENABLED: "false"
+      TRUENAS_AUTHENTIK_DEPLOY_ENABLED: "false"
+      TRUENAS_ROMM_DEPLOY_ENABLED: "false"
+      TRUENAS_CATALOG_CREATE_PROFILES: ""
+      TRUENAS_ADMIN_ENABLED: "false"
+      SEMAPHORE_ALLOWED_TEMPLATES: ""
+    ports:
+      - "127.0.0.1:8765:8000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    volumes:
+      - type: bind
+        source: /mnt/USB_Storage_Space/appdata/homelab-mcp/data
+        target: /data
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:size=64m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
