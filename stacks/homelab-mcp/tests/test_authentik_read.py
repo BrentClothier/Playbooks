@@ -30,8 +30,11 @@ class AuthentikReadTests(unittest.IsolatedAsyncioTestCase):
         m = MCP()
         a.register(m, get)
         self.assertEqual(set(m.tools), {"authentik_applications", "authentik_providers",
-                                       "authentik_groups", "authentik_flows"})
-        for fn in m.tools.values():
+                                       "authentik_groups", "authentik_flows",
+                                       "authentik_oauth2_providers", "authentik_scope_mappings",
+                                       "authentik_user_verification", "authentik_events"})
+        for name in ("authentik_applications", "authentik_providers", "authentik_groups", "authentik_flows"):
+            fn = m.tools[name]
             result = await fn(page=2, limit=1)
             self.assertEqual(result["items"], [{"name": "demo", "pk": 1}])
             self.assertTrue(result["possibly_more"])
@@ -90,3 +93,37 @@ class AuthentikReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(config["follow_redirects"])
         self.assertFalse(config["trust_env"])
         self.assertEqual(request["headers"]["Authorization"], "Bearer dummy")
+
+    def test_diagnostic_redaction(self):
+        def project(resource, row):
+            result = a.project(resource, {"pagination": {}, "results": [row]}, 1, 10)
+            self.assertNotIn("NOPE", str(result))
+            return result["items"][0]
+        ident = "12345678-1234-1234-1234-123456789abc"
+        p = project("oauth2_providers", {
+            "pk": 3, "client_secret": "NOPE", "client_id": "NOPE",
+            "property_mappings": [ident, "NOPE"],
+            "include_claims_in_id_token": True,
+            "redirect_uris": [
+                {"matching_mode": "strict", "url": "https://example.test/login"},
+                {"matching_mode": "strict", "url": "https://example.test/?token=NOPE"},
+                {"matching_mode": "regex", "url": "NOPE"},
+            ]})
+        self.assertEqual(p["property_mapping_ids"], [ident])
+        self.assertTrue(p["mappings_truncated_or_unrecognized"])
+        self.assertEqual(p["redirect_uris"][0]["url"], "https://example.test/login")
+        self.assertTrue(p["redirect_uris"][1]["url_omitted"])
+        self.assertTrue(p["redirect_uris"][2]["url_omitted"])
+        self.assertTrue(p["include_claims_in_id_token"])
+        m = project("scope_mappings", {"scope_name": "email", "expression": a._EMAIL_MAPPING})
+        self.assertTrue(m["matches_reviewed_email_expression"])
+        self.assertFalse(project("scope_mappings", {"expression": "NOPE"})["matches_reviewed_email_expression"])
+        for attrs, expected in [
+            ({"email_verified_address": "NOPE@example.test", "other": "NOPE"}, True),
+            ({"email_verified_address": "wrong@example.test"}, False),
+            ({}, False),
+            (None, None),
+        ]:
+            u = project("user_verification", {"pk": 1, "email": "NOPE@example.test", "attributes": attrs})
+            self.assertIs(u["verified_address_matches"], expected)
+        self.assertEqual(project("events", {"action": "login", "created": "2026-01-01", "context": {"token": "NOPE"}, "user": "NOPE", "client_ip": "NOPE"}), {"action": "login", "created": "2026-01-01"})

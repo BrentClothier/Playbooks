@@ -1,11 +1,16 @@
 """Optional Authentik metadata-only integration; no mutations or generic proxy."""
 import os
+import uuid
 from urllib.parse import urlsplit
 
 RESOURCES = {
     "applications": ("/api/v3/core/applications/", ("pk", "name", "slug", "group", "provider", "policy_engine_mode")),
     "providers": ("/api/v3/providers/all/", ("pk", "name", "meta_model_name", "assigned_application_slug", "authentication_flow", "authorization_flow", "invalidation_flow")),
     "groups": ("/api/v3/core/groups/", ("pk", "name", "is_superuser")),
+    "oauth2_providers": ("/api/v3/providers/oauth2/", ("pk", "name", "assigned_application_slug", "client_type", "sub_mode", "issuer_mode", "include_claims_in_id_token")),
+    "scope_mappings": ("/api/v3/propertymappings/provider/scope/", ("pk", "name", "scope_name", "managed")),
+    "user_verification": ("/api/v3/core/users/", ("pk", "username", "is_active", "type")),
+    "events": ("/api/v3/events/events/", ("action", "created")),
     "flows": ("/api/v3/flows/instances/", ("pk", "name", "slug", "designation", "authentication")),
 }
 
@@ -55,6 +60,71 @@ async def fetch(resource, page, limit):
         raise RuntimeError("Authentik connection failed; check HTTPS, DNS and connectivity.") from None
 
 
+# Compare only the known administrator-controlled address-specific mapping.
+# Never return arbitrary Python expressions or evaluate them here.
+_EMAIL_MAPPING = """email = request.user.email
+verified_address = request.user.attributes.get("email_verified_address")
+return {
+    "email": email,
+    "email_verified": bool(email and verified_address == email),
+}"""
+
+
+def _mapping_id(value):
+    if isinstance(value, str):
+        try:
+            return str(uuid.UUID(value))
+        except ValueError:
+            pass
+    return None
+
+
+def _redirect(value):
+    if not isinstance(value, dict):
+        return None
+    url = value.get("url")
+    mode = value.get("matching_mode")
+    if not isinstance(url, str) or len(url) > 512 or mode != "strict":
+        return {"matching_mode": "regex_or_unknown", "url_omitted": True}
+    try:
+        p = urlsplit(url)
+        if (p.scheme not in ("https", "http") or not p.hostname or p.username is not None
+                or p.password is not None or p.query or p.fragment
+                or any(c.isspace() or c == chr(92) for c in url)):
+            return {"matching_mode": "strict", "url_omitted": True}
+        return {"matching_mode": "strict", "url": url}
+    except ValueError:
+        return {"matching_mode": "strict", "url_omitted": True}
+
+
+def _diagnostic_fields(resource, row, item):
+    if resource == "oauth2_providers":
+        ids = row.get("property_mappings")
+        if isinstance(ids, list):
+            item["property_mapping_ids"] = [v for x in ids[:100] if (v := _mapping_id(x))]
+            item["mappings_truncated_or_unrecognized"] = len(item["property_mapping_ids"]) != len(ids)
+        redirects = row.get("redirect_uris")
+        if isinstance(redirects, list):
+            item["redirect_uris"] = [v for x in redirects[:50] if (v := _redirect(x))]
+            item["redirects_truncated_or_unrecognized"] = len(item["redirect_uris"]) != len(redirects)
+    elif resource == "scope_mappings":
+        expression = row.get("expression")
+        if isinstance(expression, str):
+            normalize = lambda x: "\n".join(line.strip() for line in x.splitlines() if line.strip())
+            item["matches_reviewed_email_expression"] = normalize(expression) == normalize(_EMAIL_MAPPING)
+    elif resource == "user_verification":
+        email = row.get("email")
+        attrs = row.get("attributes")
+        item["email_present"] = bool(email) if isinstance(email, str) else None
+        if isinstance(attrs, dict) and isinstance(email, str):
+            verified = attrs.get("email_verified_address")
+            item["verification_attribute_present"] = "email_verified_address" in attrs
+            item["verified_address_matches"] = bool(email and isinstance(verified, str) and verified == email)
+        else:
+            item["verification_attribute_present"] = None
+            item["verified_address_matches"] = None
+
+
 def project(resource, raw, page, limit):
     validate_page(page, limit)
     if resource not in RESOURCES:
@@ -67,9 +137,11 @@ def project(resource, raw, page, limit):
     for row in rows[:limit]:
         if not isinstance(row, dict):
             raise RuntimeError("Unexpected Authentik object.")
-        items.append({k: (v[:256] if isinstance(v, str) else v)
-                      for k in fields if k in row and
-                      ((v := row[k]) is None or type(v) in (str, int, bool))})
+        item = {k: (v[:256] if isinstance(v, str) else v)
+                for k in fields if k in row and
+                ((v := row[k]) is None or type(v) in (str, int, bool))}
+        _diagnostic_fields(resource, row, item)
+        items.append(item)
     count = raw["pagination"].get("count")
     next_page = raw["pagination"].get("next")
     return {"resource": resource, "items": items, "page": page, "returned": len(items),
@@ -102,3 +174,23 @@ def register(mcp, get=fetch):
     async def authentik_flows(page: int = 1, limit: int = 50) -> dict:
         """List flow metadata without stages, bindings, expressions or exports."""
         return await read("flows", page, limit)
+
+    @mcp.tool
+    async def authentik_oauth2_providers(page: int = 1, limit: int = 50) -> dict:
+        """Read OAuth2 provider scope references, safe strict redirect URLs and claim options; no client credentials."""
+        return await read("oauth2_providers", page, limit)
+
+    @mcp.tool
+    async def authentik_scope_mappings(page: int = 1, limit: int = 50) -> dict:
+        """Read scope mapping names and whether the expression matches the reviewed email mapping; no raw expressions."""
+        return await read("scope_mappings", page, limit)
+
+    @mcp.tool
+    async def authentik_user_verification(page: int = 1, limit: int = 50) -> dict:
+        """Read username, account state and email verification match booleans; no email addresses or raw attributes."""
+        return await read("user_verification", page, limit)
+
+    @mcp.tool
+    async def authentik_events(page: int = 1, limit: int = 50) -> dict:
+        """Read bounded event action and creation timestamps only; no raw event context, user details, IPs or tokens."""
+        return await read("events", page, limit)
