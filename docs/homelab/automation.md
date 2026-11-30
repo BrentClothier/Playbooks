@@ -420,3 +420,10 @@ actions, PostgreSQL 18 and a generated private DB password. It intentionally
 does not publish a web port until restore and identity verification. Creation,
 PostgreSQL restore, OIDC reconnection, login, and recurring backups remain
 separate gates. No changes to RomM: owner deferred cross-engine conversion.
+
+
+### Authentik OIDC diagnostic extension (November 29, 2026)
+
+Owner authorized additional read permissions for the existing service account to troubleshoot Mealie OIDC. Proposed fixed GET tools read OAuth2 provider scope references and strict redirect URI summaries, scope mapping names and a comparison against the reviewed address-specific email mapping, user verification-match booleans, and event action/timestamp summaries. No raw email addresses, arbitrary attributes, expressions, client credentials, tokens, raw event context, or writes. Global view permissions are broader than per-object grants; use object-scoped grants when feasible. Do not grant add/change/delete, superuser, impersonation, or expression execution. Policy bindings and entitlements are not used by this extension; remove unnecessary grants. Verify API authorization after image deployment and Action control refresh; matching an expression or stored address does not prove the address was independently verified or that a token actually contains the claim.
+
+Mealie native catalog installation succeeded and the owner verified the PostgreSQL restore counts (66 recipes, six users, six groups). Owner accepted the temporary Tailscale Serve all-interface override and confirmed HTTPS connectivity from Mealie with certificate verification; a persistent local DNS record was configured and observed. The owner added the private redirect URI and restored OIDC configuration; Mealie login rejected the email_verified claim. The owner created and assigned an address-specific scope mapping, but login still failed. SSO, production backup restore testing and security review remain pending. Keep source and recovery archives. No private URLs, addresses or user data in this document.
