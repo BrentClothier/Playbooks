@@ -109,3 +109,8 @@ original integration to refresh a skill. Private plugin visibility does not mean
 personal-account isolation; workspace administration still applies. Keep workspace,
 plugin, connection and tunnel identifiers, secrets, and private network details
 out of this public KB.
+
+
+## Identity diagnostics and migration writes (November 29, 2026)
+
+PR #51 adds bounded read-only OAuth2 provider, scope mapping, user verification boolean and event summaries. Owner reports redeploy/action refresh; new actions were not visible in the existing chat. Verify discovery in a fresh chat first; if absent, inspect production image publication and workspace Action control rather than blindly redeploying. Existing provider metadata access works. Do not report new reads as tested until called. TrueNAS has fixed opt-in catalog/custom creates and narrow dataset/snapshot/lifecycle operations; consult automation.md, README-admin.md and live tool schemas. No general update, delete, arbitrary RPC, shell or credential exposure. An enabled profile is not permission to execute it.
