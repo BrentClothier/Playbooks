@@ -31,7 +31,7 @@ Portainer server and active agents were subsequently updated to 2.45.1 and the g
 
 ## Current transition goal
 
-The HomeLab is actively moving from manually configured workloads toward a reproducible Git/IaC model. ChatGPT, Semaphore, MCP, and future Codex jobs are intended to accelerate that migration.
+The HomeLab is consolidating onto native TrueNAS Apps with Git-backed definitions and bounded MCP/Semaphore automation where useful. The owner no longer intends to maintain HomeLab OpenTofu or a long-term Proxmox cluster.
 
 The practical target is:
 
@@ -45,10 +45,7 @@ Replace legacy Portainer stacks with reproducible TrueNAS Apps incrementally. Se
 
 ## Confirmed intentional service exceptions (November 21, 2026)
 
-- Mealie was deliberately turned off by the owner. A stopped Mealie guest,
-  container, or disconnected legacy Portainer endpoint is **not an unexpected
-  outage**. Do not restart it or recommend incident response without a later
-  instruction changing this intent. Recheck when explicitly requested.
+- Legacy Mealie source LXC is intentionally stopped following native TrueNAS installation and verified data restore. The replacement is running; SSO still requires troubleshooting. Do not restart the source or delete recovery data.
 
 ## Current known issues / cleanup candidates
 
@@ -144,88 +141,24 @@ restart, or configuration change during this review.
 RomM and MariaDB now run as a native TrueNAS custom app (PR #35), pinned to the observed source digests. The incomplete MariaDB system-schema upgrade was repaired in an isolated copy, never the source; a fresh logical restore passed. Owner reported application looks good and Tailscale access configured; full playback/save round trip not independently verified. The old source VM is stopped, not deleted. Do not restart it while the replacement writes the shared library. Do not repeat physical recovery or deploy a second instance. Next: verify recurring logical backups and replication, then follow the revised consolidation roadmap below; retain control plane until replacement connectivity is validated.
 
 
-## Revised consolidation roadmap (owner decision, November 28, 2026)
+## Current consolidation roadmap (owner decision, November 29, 2026)
 
-This section supersedes earlier migration ordering, not recovery or safety rules.
-TrueNAS is the independent always-on storage, applications and management host.
-Free the gaming Proxmox host for bare-metal Linux Mint, on-demand GPU workloads
-and Wake-on-LAN. The NAS must remain operational while the workstation is off.
-Prioritize this objective over optional application development.
+This supersedes earlier ordering and HomeLab MinIO/OpenTofu preservation requirements, not recovery safeguards. TrueNAS is the independent always-on storage, application and management host. Convert the gaming host to bare-metal Linux Mint for on-demand GPU workloads and Wake-on-LAN. Keep the NAS operational when the workstation is off.
 
-1. Recover and migrate Authentik.
-2. Recover and migrate Mealie.
-3. Migrate the authoritative Home Assistant OS instance if needed for host
-   retirement; otherwise defer until after the critical path. Never start
-   obsolete or competing instances.
-4. Migrate the HomeLab MCP service to pinned Git-backed native TrueNAS Compose.
-5. Migrate the outbound secure tunnel, preserving connection identity and an
-   independent recovery path. Validate from the client before retiring either
-   source component; never self-redeploy the active MCP.
-6. Resolve legacy proxy, Portainer, Ansible and management-VM dependencies;
-   preserve MinIO objects, configuration and IAM privately in a recoverable
-   format. Do not deploy another MinIO instance. Preserve personal workstation
-   data and all necessary stopped-guest recovery sources.
-7. Retire the gaming Proxmox host only after dependency tests, independent
-   backups, disk identification and safe cluster membership/quorum resolution.
-   Explicit owner authorization is required before destructive operations.
-8. Install bare-metal Linux Mint, configure GPU drivers and Wake-on-LAN, and
-   verify shutdown/wake behavior. Consider bounded wake, availability, GPU
-   telemetry and graceful shutdown actions.
-9. Evaluate native TrueNAS S3 when mature; verify Community Edition
-   availability, licensing, compatibility, durability and restore behavior.
-   Do not upgrade production to an unsuitable prerelease for S3 or WebShare.
-10. Resume Humboldt Intelligence Platform after consolidation and the S3
-    decision. Preserve project code, schemas, configuration, isolated IaC
-    state and irreplaceable derived data; reingest reproducible public data
-    when appropriate. Active development is paused.
+1. Finish Mealie: native installation and SQLite-to-PostgreSQL restore passed; verify SSO, account identity and administrator access, media, password fallback, logical backups and isolated restore. The email_verified claim is the current blocker.
+2. Authentik native catalog migration and isolated PostgreSQL 18 restore passed; owner login works. Verify scheduled backups, independent replication and each OIDC client. Retain the stopped predecessor at least seven days and until all recovery gates pass.
+3. Verify recurring backups, actual playback/transcode, library and save round trips for the migrated applications. Defer RomM MariaDB-to-PostgreSQL conversion until a supported migration strategy exists; the existing service is valuable and must not be disrupted.
+4. Identify authoritative Home Assistant and legacy proxy dependencies. Do not start obsolete instances. Migrate only necessary workloads; the owner may defer a Home Assistant rebuild.
+5. Move MCP and the outbound tunnel to TrueNAS with pinned definitions, private configuration, verified client access and independent recovery. Never self-redeploy the active MCP/tunnel. Keep the old management VM and necessary legacy services until replacement access is proven.
+6. Resolve Portainer, Ansible, NFS and proxy dependencies. Owner does not require HomeLab MinIO objects or OpenTofu state preservation, and does not plan to retain Proxmox1 after retiring the gaming host. This is a planning decision, not permission to erase disks or delete data. Keep Humboldt project data, configuration and isolated state separate; development remains paused.
+7. Transfer and verify Linux Mint personal files, game libraries/saves, configuration and separately attached physical storage (not covered by VM backup). Verify disk identities, source dependencies, independent copies and temporary quorum while retiring hosts. Explicit authorization for destructive operations; securely erase any hardware before transfer to another person.
+8. After data transfer, update gaming motherboard BIOS using verified vendor guidance, Intel defaults and recovery precautions; configure Wake-on-LAN and install bare-metal Linux Mint. Verify stability, GPU drivers and shutdown/wake behavior. Consider bounded wake and graceful shutdown tools only after testing.
+9. Revisit Humboldt and native S3 separately when consolidation is finished. Verify compatibility and recovery before choosing a replacement; no production prerelease upgrade just for S3.
 
-### Authentik recovery gate
+### Current identity and network exception
 
-The existing Git-backed Authentik definition uses PostgreSQL 16 and Redis 7
-with named volumes; the application tag is supplied privately at deployment.
-Shared media/templates do not contain the authoritative database. A dated
-November 28 inspection found the stack inactive and no Authentik containers
-on its management host, while MCP and its tunnel were running. This is
-historical evidence; verify live state before any change. Preserve the source
-VM, original volumes, private environment and proxy configuration. Exact
-source image digest and database integrity remain unverified.
+Owner accepted the temporary Tailscale Serve all-interface override, with verified TLS connectivity from Mealie and a persistent UniFi local DNS record. It weakens the interface-level network boundary for every Serve listener; no public Funnel was shown in the inspected Serve status, but WAN forwarding, LAN/VLAN isolation and non-tailnet reachability remain unaudited. Review these before treating the exception as a permanent security baseline. Revert the override or use a narrowly scoped internal relay if required. Do not disable TLS or email verification to troubleshoot OIDC. Preserve provider credentials and existing users; use bounded diagnostics and compare actual claims, not guessed settings.
 
-Recover the database volume and private configuration without exposing
-secrets. Inspect installed/cached image metadata and PostgreSQL major version,
-create an independent physical archive from the quiescent source, and produce
-a logical PostgreSQL dump from an isolated matching copy. Test restore and
-validate identity objects, local emergency access, MFA and signing material.
-Inventory existing OIDC/SAML/proxy clients and their issuer/redirect URLs;
-legacy Mealie and RomM stack definitions contain OIDC settings but actual
-active dependencies require verification. Keep native clients and API access
-working. Keep the MCP independent of Authentik.
+### Remaining protection and retirement gates
 
-The native Community catalog is a candidate only after compatibility checks.
-Authentik 2025.10 removed Redis, and upgrades must follow sequential supported
-release steps. Avoid combining source recovery, application upgrade and
-PostgreSQL upgrade. Use exact tested images and dedicated POSIX datasets;
-prefer a reviewed custom Compose recovery deployment if catalog versions
-cannot match. Protect private environment, media/templates, logical archives
-and database restore procedures. Use private Tailscale Serve, not Funnel.
-Retain original sources until replacement login, dependent apps, backup and
-restore tests pass. Existing fixed deployment actions do not authorize
-arbitrary Compose or access to named volumes; use reviewed fixed-purpose
-recovery tooling and independently controlled deployment.
-
-### Remaining protection and control-plane gates
-
-The six migrated applications are not to be migrated again. Verify recurring
-RomM logical dumps and first replication of RomM child datasets; scheduled
-cron configuration alone is not evidence. Add bounded backup archive checks,
-retention and tested production dump restores as needed. Consider offsite
-protection and private control-plane recovery. Disable one-time create flags
-after use without losing ordinary management. Preserve the authoritative legacy
-dataset and independent recovery archives. Retire NFS only after client audit.
-Continue six-hour read-only Health Watch with intentional outage exceptions.
-
-Before retiring the gaming host, resolve remaining cluster membership: the
-former NAS Proxmox member was still registered offline at the dated inspection.
-Do not assume the remaining host will retain quorum. Unknown guest records
-must be reconciled with ownership and backing storage, not deleted on status
-alone. Confirm Home Assistant authority separately; absence from the TrueNAS VM
-inventory does not establish where the authoritative instance runs.
+Retain original sources and independent archives until replacement function and recovery pass. Disable one-time create opt-ins after use; preserve normal read access. Preserve authoritative legacy dataset and audit clients before retiring NFS. Maintain six-hour read-only Health Watch, distinguish intentional stops from outages, and verify live quorum before changes. Unknown guest records are not confirmed stale. Neither owner abandonment of HomeLab OpenTofu nor eventual Proxmox retirement authorizes unreviewed deletion.
