@@ -192,3 +192,269 @@ def register(mcp, get=fetch):
         if not isinstance(entity_id, str) or not ENTITY_ID.fullmatch(entity_id) or entity_id not in allowed_sensors():
             raise ValueError("Sensor is not in the configured exact allowlist.")
         return sensor_summary(entity_id, await get("state", entity_id))
+
+
+# Fixed diagnostics: no generic URLs, RPCs, raw configuration or log text.
+DIAG_LOGS = {
+    "core": "/api/hassio/core/logs",
+    "matter": "/api/hassio/addons/core_matter_server/logs",
+    "thread": "/api/hassio/addons/core_openthread_border_router/logs",
+    "supervisor": "/api/hassio/supervisor/logs",
+}
+DIAG_APPS = {
+    "matter": "/addons/core_matter_server/info",
+    "thread": "/addons/core_openthread_border_router/info",
+}
+DIAG_SIGNATURES = {
+    "commissioning": r"commission(?:ing|er|ed)",
+    "commissioning_failed": r"commission(?:ing|er).{0,120}(?:fail|error|timeout)|failed to commission",
+    "no_route": r"no route to host|network is unreachable|network unreachable|host unreachable",
+    "timeout": r"timed?\s*out|timeout|deadline exceeded",
+    "mdns": r"\bmdns\b|dns.sd|_matterc?\._tcp|service discovery",
+    "ipv6": r"\bipv6\b|ip6\b",
+    "thread": r"\bthread\b|otbr|openthread",
+    "thread_detached": r"role.{0,30}detached|detached.{0,30}role|attach failed|failed to attach",
+    "thread_attached": r"role.{0,30}(?:leader|router|child)|attached to thread",
+    "ble": r"\bble\b|bluetooth",
+    "pase": r"\bpase\b|password authenticated session",
+    "case": r"\bcase session\b|case establishment",
+    "fabric": r"\bfabric\b",
+    "secure_session": r"secure session|session establishment",
+    "authentication": r"unauthori[sz]ed|authentication failed|invalid credentials",
+    "radio": r"\brcp\b|spinel|radio.*(?:error|reset)|serial port",
+    "border_routing": r"border rout|route advertisement|router advertisement|on.link prefix",
+    "network_data": r"network data|prefix registration",
+    "address_resolution": r"address resolution|resolve.*address|dns resolution",
+    "connection": r"connection refused|connection lost|connection reset|disconnected|failed to connect",
+    "error": r"\berror\b|\bfatal\b|\bcritical\b|\bexception\b",
+    "warning": r"\bwarn(?:ing)?\b",
+}
+DIAG_MAX_LOG = 512 * 1024
+
+
+def diagnostic_token():
+    token = os.getenv("HOME_ASSISTANT_DIAGNOSTICS_TOKEN", "")
+    if not token:
+        raise RuntimeError("Privileged Home Assistant diagnostics are not configured.")
+    if any(ord(c) < 33 or ord(c) > 126 for c in token):
+        raise RuntimeError("Invalid Home Assistant diagnostics token.")
+    return token
+
+
+def log_summary(source, raw, lines):
+    # Never return free-form log text: Thread datasets, setup codes, addresses,
+    # tokens and user-defined text may occur in arbitrary formats.
+    scanned = raw.splitlines()[-lines:]
+    events = []
+    for i, line in enumerate(scanned):
+        tags = [key for key, pattern in DIAG_SIGNATURES.items()
+                if re.search(pattern, line, re.IGNORECASE)]
+        if not tags:
+            continue
+        event = {"line": i + 1, "signals": tags}
+        stamp = re.match(r"^\s*\[?(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d{1,6})?)", line)
+        if stamp:
+            event["timestamp"] = stamp.group(1)
+        code = re.search(r"\bCHIP Error (0x[0-9A-Fa-f]{1,8})\b", line, re.IGNORECASE)
+        if code:
+            event["chip_error"] = code.group(1)
+        events.append(event)
+    return {"source": source, "lines_scanned": len(scanned), "events": events,
+            "coverage": "Classified recent log signals, not raw logs. Unmatched text omitted; "
+                        "absence of a signal does not prove health."}
+
+
+async def fetch_diagnostic_log(source, lines):
+    if source not in DIAG_LOGS or type(lines) is not int or not 2 <= lines <= 200:
+        raise ValueError("Choose core, matter, thread or supervisor; lines must be 2-200.")
+    origin, _ = configuration()
+    token = diagnostic_token()
+    try:
+        async with httpx.AsyncClient(verify=True, trust_env=False, follow_redirects=False,
+                                     timeout=10.0) as client:
+            async with client.stream("GET", origin + DIAG_LOGS[source],
+                                     params={"lines": lines, "no_colors": ""},
+                                     headers={"Authorization": "Bearer " + token,
+                                              "Accept": "text/plain"}) as response:
+                if response.status_code != 200:
+                    raise RuntimeError("Home Assistant diagnostics HTTP " + str(response.status_code) + ".")
+                body = bytearray()
+                async with asyncio.timeout(15):
+                    async for chunk in response.aiter_bytes():
+                        if len(body) + len(chunk) > DIAG_MAX_LOG:
+                            raise RuntimeError("Diagnostic log exceeded size limit; request fewer lines.")
+                        body.extend(chunk)
+                return log_summary(source, body.decode("utf-8", errors="replace"), lines)
+    except (httpx.HTTPError, TimeoutError):
+        raise RuntimeError("Home Assistant diagnostics connection failed.") from None
+
+
+def _enum(value, choices):
+    return value if isinstance(value, str) and value in choices else None
+
+
+def _bool(value):
+    return value if type(value) is bool else None
+
+
+def _version(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9][0-9A-Za-z.+_-]{0,63}", value) else None
+
+
+def _domain(value):
+    return value if isinstance(value, str) and len(value) <= 80 and re.fullmatch(r"[a-z0-9_]+", value) else None
+
+
+def diagnostic_command(target):
+    if target == "integrations":
+        return {"type": "config_entries/get"}, False
+    if target == "repairs":
+        return {"type": "repairs/list_issues"}, False
+    if target in DIAG_APPS:
+        return {"type": "supervisor/api", "endpoint": DIAG_APPS[target], "method": "get"}, False
+    if target in {"supervisor", "network"}:
+        return {"type": "supervisor/api", "endpoint": "/" + target + "/info", "method": "get"}, True
+    raise ValueError("Unsupported diagnostics target.")
+
+
+async def fetch_diagnostic_state(target):
+    command, privileged = diagnostic_command(target)
+    origin, token = configuration()
+    if privileged:
+        token = diagnostic_token()
+    # Import lazily; ordinary REST monitoring does not depend on WS diagnostics.
+    from websockets.asyncio.client import connect
+    class NoRedirectConnect(connect):
+        def process_redirect(self, exc):
+            return exc
+    async def read(ws):
+        raw = await ws.recv()
+        if not isinstance(raw, str):
+            raise RuntimeError("Unexpected Home Assistant WebSocket response.")
+        result = json.loads(raw)
+        if not isinstance(result, dict):
+            raise RuntimeError("Unexpected Home Assistant WebSocket response.")
+        return result
+    try:
+        async with asyncio.timeout(20):
+            async with NoRedirectConnect("wss://" + origin[len("https://"):] + "/api/websocket",
+                                         proxy=None, open_timeout=8, close_timeout=2,
+                                         max_size=MAX_RESPONSE) as ws:
+                if (await read(ws)).get("type") != "auth_required":
+                    raise RuntimeError("Unexpected Home Assistant authentication handshake.")
+                await ws.send(json.dumps({"type": "auth", "access_token": token}))
+                if (await read(ws)).get("type") != "auth_ok":
+                    raise RuntimeError("Home Assistant diagnostics authentication failed.")
+                await ws.send(json.dumps({"id": 1, **command}))
+                result = await read(ws)
+                if result.get("type") != "result" or result.get("id") != 1 or result.get("success") is not True:
+                    raise RuntimeError("Home Assistant diagnostic read rejected or unavailable.")
+                return project_diagnostic_state(target, result.get("result"))
+    except Exception:
+        # Never propagate upstream URLs, authorization headers, error messages or raw JSON.
+        raise RuntimeError("Home Assistant diagnostic read failed; check access and connectivity.") from None
+
+
+def project_diagnostic_state(target, raw):
+    if target == "integrations":
+        if not isinstance(raw, list):
+            raise RuntimeError("Unexpected integration inventory.")
+        items = []
+        for entry in raw:
+            if not isinstance(entry, dict) or not _domain(entry.get("domain")):
+                continue
+            items.append({"domain": _domain(entry.get("domain")),
+                          "state": _enum(entry.get("state"), {"loaded", "not_loaded", "setup_error",
+                                         "setup_retry", "migration_error", "failed_unload",
+                                         "setup_in_progress", "unload_in_progress"}),
+                          "disabled": entry.get("disabled_by") is not None})
+        return {"items": items[:200], "total": len(items), "truncated": len(items) > 200,
+                "coverage": "Config-entry reported states; not per-device functional tests."}
+    if not isinstance(raw, dict):
+        raise RuntimeError("Unexpected diagnostics response.")
+    if target in DIAG_APPS:
+        return {"app": target, "state": _enum(raw.get("state"), {"started", "stopped", "error", "unknown"}),
+                "version": _version(raw.get("version")), "update_available": _bool(raw.get("update_available")),
+                "coverage": "Reported app state, not commissioning or radio connectivity proof."}
+    if target == "supervisor":
+        return {"version": _version(raw.get("version")), "healthy": _bool(raw.get("healthy")),
+                "supported": _bool(raw.get("supported")), "update_available": _bool(raw.get("update_available")),
+                "coverage": "Supervisor-reported status, not full system health."}
+    if target == "repairs":
+        issues = raw.get("issues")
+        if not isinstance(issues, list):
+            raise RuntimeError("Unexpected repairs inventory.")
+        items = [{"domain": _domain(x.get("domain")), "severity": _enum(x.get("severity"), {"warning", "error", "critical"}),
+                  "ignored": _bool(x.get("ignored")), "fixable": _bool(x.get("is_fixable"))}
+                 for x in issues if isinstance(x, dict)]
+        return {"items": items[:100], "total": len(items), "truncated": len(items) > 100,
+                "coverage": "Issue metadata only; descriptions, identifiers and placeholders withheld."}
+    if target == "network":
+        import ipaddress
+        interfaces = raw.get("interfaces")
+        if not isinstance(interfaces, list):
+            raise RuntimeError("Unexpected network inventory.")
+        items = []
+        for item in interfaces[:32]:
+            if not isinstance(item, dict):
+                continue
+            v6 = item.get("ipv6")
+            v6 = v6 if isinstance(v6, dict) else {}
+            addresses = v6.get("address")
+            scopes = set()
+            if isinstance(addresses, list):
+                for address in addresses[:64]:
+                    try:
+                        ip = ipaddress.ip_interface(address).ip
+                        if ip.version == 6:
+                            scopes.add("link_local" if ip.is_link_local else
+                                       "global" if ip.is_global else "other_local")
+                    except (ValueError, TypeError):
+                        pass
+            items.append({"type": _enum(item.get("type"), {"ethernet", "wireless", "vlan"}),
+                          "primary": _bool(item.get("primary")), "connected": _bool(item.get("connected")),
+                          "enabled": _bool(item.get("enabled")),
+                          "ipv6_method": _enum(v6.get("method"), {"auto", "static", "disabled"}),
+                          "ipv6_ready": _bool(v6.get("ready")), "ipv6_address_scopes": sorted(scopes),
+                          "ipv6_gateway_present": bool(v6.get("gateway")),
+                          "mdns": _enum(item.get("mdns"), {"default", "off", "resolve", "announce"})})
+        return {"interfaces": items, "host_internet": _bool(raw.get("host_internet")),
+                "supervisor_internet": _bool(raw.get("supervisor_internet")),
+                "coverage": "Interface metadata only; no IPs, MACs, DNS values or proof of multicast/Thread reachability."}
+    raise ValueError("Unsupported diagnostics target.")
+
+
+def register_diagnostics(mcp, state=fetch_diagnostic_state, logs=fetch_diagnostic_log):
+    @mcp.tool
+    async def homeassistant_logs(source: str, lines: int = 100) -> dict:
+        """Read classified recent Core, Matter, Thread or Supervisor log signals (no raw secrets)."""
+        if source not in DIAG_LOGS or type(lines) is not int or not 2 <= lines <= 200:
+            raise ValueError("Choose core, matter, thread or supervisor; lines must be 2-200.")
+        return await logs(source, lines)
+
+    @mcp.tool
+    async def homeassistant_app_health(app: str) -> dict:
+        """Read reported Matter Server or OpenThread Border Router app state."""
+        if app not in DIAG_APPS:
+            raise ValueError("Choose matter or thread.")
+        return await state(app)
+
+    @mcp.tool
+    async def homeassistant_integration_health() -> dict:
+        """Read integration config-entry reported states; no credentials or names."""
+        return await state("integrations")
+
+    @mcp.tool
+    async def homeassistant_repairs() -> dict:
+        """Read bounded repair issue metadata, not issue text or secrets."""
+        return await state("repairs")
+
+    @mcp.tool
+    async def homeassistant_supervisor_health() -> dict:
+        """Read Supervisor version and reported healthy/supported flags; requires diagnostic credential."""
+        return await state("supervisor")
+
+    @mcp.tool
+    async def homeassistant_network_diagnostics() -> dict:
+        """Read IPv6 and mDNS interface summaries; requires diagnostic credential."""
+        return await state("network")
