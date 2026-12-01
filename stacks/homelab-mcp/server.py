@@ -3272,6 +3272,8 @@ register_authentik(mcp)
 
 from homeassistant_read import register as register_homeassistant
 register_homeassistant(mcp)
+from homeassistant_read import register_diagnostics as register_homeassistant_diagnostics
+register_homeassistant_diagnostics(mcp)
 
 
 if __name__ == "__main__":

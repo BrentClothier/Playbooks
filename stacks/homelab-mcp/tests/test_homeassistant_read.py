@@ -149,5 +149,162 @@ class HomeAssistantReadTests(unittest.IsolatedAsyncioTestCase):
                     await ha.fetch("config")
 
 
+
+class HomeAssistantDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {
+            "HOME_ASSISTANT_URL": "https://ha.example.test",
+            "HOME_ASSISTANT_TOKEN": "ordinary-test-token",
+            "HOME_ASSISTANT_DIAGNOSTICS_TOKEN": "admin-test-token",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_log_projection(self):
+        raw = ("2026-12-01 00:00:00 WARNING commissioning failed CHIP Error 0x00000032 "
+               "secret=NEVER_RETURN_THIS 192.0.2.44\n"
+               "Thread operational dataset 00112233445566778899\n"
+               "ERROR No route to host\nprivate message\n")
+        result = ha.log_summary("matter", raw, 100)
+        self.assertEqual(result["lines_scanned"], 4)
+        self.assertIn("commissioning_failed", result["events"][0]["signals"])
+        self.assertEqual(result["events"][0]["chip_error"], "0x00000032")
+        self.assertTrue(any("no_route" in e["signals"] for e in result["events"]))
+        for secret in ("NEVER_RETURN_THIS", "192.0.2.44", "00112233445566778899", "private message"):
+            self.assertNotIn(secret, str(result))
+        self.assertEqual(ha.log_summary("matter", raw, 2)["lines_scanned"], 2)
+
+    async def test_log_transport(self):
+        actual = httpx.AsyncClient
+        calls = []
+        status = 200
+        async def handler(request):
+            calls.append(request)
+            return httpx.Response(status, text="ERROR No route to host",
+                                  headers={"Location": "https://elsewhere.example.test"})
+        def client(**kwargs):
+            self.assertTrue(kwargs["verify"])
+            self.assertFalse(kwargs["trust_env"])
+            self.assertFalse(kwargs["follow_redirects"])
+            return actual(transport=httpx.MockTransport(handler), **kwargs)
+        with patch.object(ha.httpx, "AsyncClient", client):
+            result = await ha.fetch_diagnostic_log("matter", 50)
+            self.assertEqual(result["events"][0]["signals"], ["no_route", "error"])
+            self.assertEqual(calls[-1].method, "GET")
+            self.assertEqual(calls[-1].url.path, "/api/hassio/addons/core_matter_server/logs")
+            self.assertEqual(calls[-1].url.params["lines"], "50")
+            self.assertEqual(calls[-1].headers["Authorization"], "Bearer admin-test-token")
+            status = 302
+            with self.assertRaisesRegex(RuntimeError, "HTTP 302"):
+                await ha.fetch_diagnostic_log("thread", 10)
+            before = len(calls)
+            with patch.dict(os.environ, HOME_ASSISTANT_DIAGNOSTICS_TOKEN=""):
+                with self.assertRaisesRegex(RuntimeError, "not configured"):
+                    await ha.fetch_diagnostic_log("core", 10)
+            for source, lines in [("../config", 10), ("matter", 201), ("thread", True)]:
+                with self.assertRaises(ValueError):
+                    await ha.fetch_diagnostic_log(source, lines)
+            self.assertEqual(len(calls), before)
+
+    def test_state_projection(self):
+        self.assertEqual(ha.diagnostic_command("matter"), (
+            {"type": "supervisor/api", "endpoint": "/addons/core_matter_server/info", "method": "get"}, False))
+        self.assertTrue(ha.diagnostic_command("network")[1])
+        self.assertFalse(ha.diagnostic_command("repairs")[1])
+        with self.assertRaises(ValueError):
+            ha.diagnostic_command("/addons/core_matter_server/restart")
+        raw = {"interfaces": [{"type": "ethernet", "primary": True, "connected": True,
+                "mdns": "default", "mac": "SECRET", "ipv6": {"method": "auto", "ready": True,
+                "address": ["fe80::1/64", "fd00::1234/64"], "gateway": "fe80::2"}}]}
+        network = ha.project_diagnostic_state("network", raw)
+        self.assertEqual(network["interfaces"][0]["ipv6_address_scopes"], ["link_local", "other_local"])
+        self.assertNotIn("fe80", str(network))
+        self.assertNotIn("SECRET", str(network))
+        integrations = ha.project_diagnostic_state("integrations", [
+            {"domain": "matter", "state": "loaded", "title": "SECRET", "data": {"token": "SECRET"}}])
+        self.assertEqual(integrations["items"][0]["state"], "loaded")
+        self.assertNotIn("SECRET", str(integrations))
+        app = ha.project_diagnostic_state("matter", {"state": "started", "version": "9.3.0",
+                                                   "options": {"password": "SECRET"}})
+        self.assertEqual(app["state"], "started")
+        self.assertNotIn("SECRET", str(app))
+        issues = ha.project_diagnostic_state("repairs", {"issues": [
+            {"domain": "matter", "severity": "warning", "translation_placeholders": {"key": "SECRET"}}]})
+        self.assertEqual(issues["items"][0]["severity"], "warning")
+        self.assertNotIn("SECRET", str(issues))
+
+    async def test_registered_targets(self):
+        calls = []
+        async def state(target):
+            calls.append(target)
+            return {}
+        async def logs(source, lines):
+            calls.append((source, lines))
+            return {}
+        m = MCP()
+        ha.register_diagnostics(m, state, logs)
+        self.assertEqual(len(m.tools), 6)
+        await m.tools["homeassistant_logs"]("thread", 50)
+        await m.tools["homeassistant_app_health"]("matter")
+        await m.tools["homeassistant_integration_health"]()
+        await m.tools["homeassistant_repairs"]()
+        await m.tools["homeassistant_supervisor_health"]()
+        await m.tools["homeassistant_network_diagnostics"]()
+        self.assertEqual(calls, [("thread", 50), "matter", "integrations", "repairs", "supervisor", "network"])
+        with self.assertRaises(ValueError):
+            await m.tools["homeassistant_app_health"]("arbitrary")
+        with self.assertRaises(ValueError):
+            await m.tools["homeassistant_logs"]("matter", 1000)
+
+
+    async def test_websocket_transport(self):
+        import types
+        calls = []
+        sent = []
+        frames = [{"type": "auth_required"}, {"type": "auth_ok"},
+                  {"type": "result", "id": 1, "success": True,
+                   "result": {"state": "started", "version": "9.3.0", "options": {"secret": "PRIVATE"}}}]
+        class FakeConnect:
+            def __init__(self, url, **kwargs):
+                calls.append((url, kwargs))
+                self.redirect = RuntimeError("redirect")
+                if self.process_redirect(self.redirect) is not self.redirect:
+                    raise AssertionError("redirect was not refused")
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            async def recv(self):
+                return json.dumps(frames.pop(0))
+            async def send(self, message):
+                sent.append(json.loads(message))
+        module = types.ModuleType("websockets.asyncio.client")
+        module.connect = FakeConnect
+        with patch.dict(sys.modules, {"websockets.asyncio.client": module}):
+            result = await ha.fetch_diagnostic_state("matter")
+            self.assertEqual(result["state"], "started")
+            self.assertNotIn("PRIVATE", str(result))
+            self.assertEqual(calls[0][0], "wss://ha.example.test/api/websocket")
+            self.assertIsNone(calls[0][1]["proxy"])
+            self.assertEqual(calls[0][1]["max_size"], ha.MAX_RESPONSE)
+            self.assertEqual(sent[0], {"type": "auth", "access_token": "ordinary-test-token"})
+            self.assertEqual(sent[1], {"id": 1, "type": "supervisor/api",
+                                      "endpoint": "/addons/core_matter_server/info", "method": "get"})
+            frames.extend([{"type": "auth_required"}, {"type": "auth_ok"},
+                           {"type": "result", "id": 1, "success": True,
+                            "result": {"healthy": True, "supported": True, "version": "2026.11.0"}}])
+            result = await ha.fetch_diagnostic_state("supervisor")
+            self.assertTrue(result["healthy"])
+            self.assertEqual(sent[2]["access_token"], "admin-test-token")
+            self.assertEqual(sent[3]["endpoint"], "/supervisor/info")
+            before = len(calls)
+            with patch.dict(os.environ, HOME_ASSISTANT_DIAGNOSTICS_TOKEN=""):
+                with self.assertRaisesRegex(RuntimeError, "not configured"):
+                    await ha.fetch_diagnostic_state("network")
+            with self.assertRaises(ValueError):
+                await ha.fetch_diagnostic_state("/supervisor/restart")
+            self.assertEqual(len(calls), before)
+
+
 if __name__ == "__main__":
     unittest.main()
