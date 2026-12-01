@@ -10,17 +10,17 @@ The HomeLab is optimized for:
 4. controlled ChatGPT-assisted operations;
 5. preserving clear human control over state-changing actions.
 
-## Current architecture (November 29, 2026)
+## Current architecture (December 1, 2026)
 
 Bare-metal TrueNAS 25.10.7 is the primary always-on storage and application host. The former proxmox2 system has been converted; its four-SSD RAIDZ1 pool was imported intact. Hardware selection is complete: Intel Core i5-14400, ASRock B760M Pro-A/D4, 32 GB DDR4, boot NVMe and four 2 TB SATA SSDs. The independent USB SSD is now the Backup pool. No additional hardware is required for current migration work.
 
-Proxmox1 and Proxmox3 are transitional hosts; verify guests and quorum before retirement. Preserve the existing management host and tunnel until replacement access is tested. Proxmox3 is intended to become bare-metal Linux Mint for gaming and on-demand compute. Fixed guest RAM allocation is not itself evidence of pressure.
+Proxmox1 and Proxmox3 are transitional hosts; verify guests and quorum before retirement. Native MCP/tunnel cutover and independent TrueNAS API access have been verified; preserve recovery and legacy hosts until remaining dependency gates pass. Proxmox3 is intended to become bare-metal Linux Mint for gaming and on-demand compute. Fixed guest RAM allocation is not itself evidence of pressure.
 
 ## Application architecture
 
 TrueNAS native catalog Apps and custom Compose replace Portainer-managed workloads incrementally. Git is the nonsecret declarative source; TrueNAS is the runtime controller and does not automatically synchronize Git changes. Pin tested versions, keep databases in persistent datasets, use separate secret storage, and verify backups and runtime health before retiring old services.
 
-Semaphore, Plex, qBittorrent, Audiobookshelf, RomM, Authentik and Mealie have been migrated or installed on TrueNAS alongside Tailscale. Mealie data restore passed; SSO and backups remain open. Home Assistant OS remains a candidate VM for Supervisor, Matter and Thread; identify the authoritative instance first. Family Archive was deleted by the owner. HomeLab MinIO and OpenTofu are no longer required; Humboldt is separate and paused. See operations.md for current retirement gates.
+Semaphore, Plex, qBittorrent, Audiobookshelf, RomM, Authentik and Mealie have been migrated or installed on TrueNAS alongside Tailscale. Mealie data restore and owner OIDC login passed; scheduled backup and restore verification remain separate. Home Assistant OS is the authoritative always-on TrueNAS VM with native Supervisor apps, ZBT-2 Thread radio via USB passthrough, Matter, Enphase and UniFi Protect. Legacy Proxmox HA guests are intentionally stopped. Thread commissioning remains under investigation; see operations.md. Family Archive was deleted by the owner. HomeLab MinIO and OpenTofu are no longer required; Humboldt is separate and paused. See operations.md for current retirement gates.
 
 Tailscale is installed and trusted HTTPS through Serve was owner-verified; retain Nginx Proxy Manager/DuckDNS for local non-tailnet devices while evaluating dependencies. No Funnel for administration. Verify policies, key expiration, restart persistence and exposure separately.
 
@@ -39,6 +39,7 @@ HomeLab MCP
    +--> Proxmox (transitional read-only)
    +--> Portainer (guarded operations)
    +--> UniFi (visibility/telemetry)
+   +--> Home Assistant (bounded monitoring and diagnostics)
    +--> Semaphore (approved automation)
                          |
                          +--> Ansible / operational playbooks
