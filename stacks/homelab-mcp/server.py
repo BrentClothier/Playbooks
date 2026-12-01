@@ -3270,6 +3270,9 @@ register_semaphore_bootstrap(mcp)
 from authentik_read import register as register_authentik
 register_authentik(mcp)
 
+from homeassistant_read import register as register_homeassistant
+register_homeassistant(mcp)
+
 
 if __name__ == "__main__":
     start_unifi_syslog_receiver()
