@@ -257,5 +257,54 @@ class HomeAssistantDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             await m.tools["homeassistant_logs"]("matter", 1000)
 
 
+    async def test_websocket_transport(self):
+        import types
+        calls = []
+        sent = []
+        frames = [{"type": "auth_required"}, {"type": "auth_ok"},
+                  {"type": "result", "id": 1, "success": True,
+                   "result": {"state": "started", "version": "9.3.0", "options": {"secret": "PRIVATE"}}}]
+        class FakeConnect:
+            def __init__(self, url, **kwargs):
+                calls.append((url, kwargs))
+                self.redirect = RuntimeError("redirect")
+                if self.process_redirect(self.redirect) is not self.redirect:
+                    raise AssertionError("redirect was not refused")
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            async def recv(self):
+                return json.dumps(frames.pop(0))
+            async def send(self, message):
+                sent.append(json.loads(message))
+        module = types.ModuleType("websockets.asyncio.client")
+        module.connect = FakeConnect
+        with patch.dict(sys.modules, {"websockets.asyncio.client": module}):
+            result = await ha.fetch_diagnostic_state("matter")
+            self.assertEqual(result["state"], "started")
+            self.assertNotIn("PRIVATE", str(result))
+            self.assertEqual(calls[0][0], "wss://ha.example.test/api/websocket")
+            self.assertIsNone(calls[0][1]["proxy"])
+            self.assertEqual(calls[0][1]["max_size"], ha.MAX_RESPONSE)
+            self.assertEqual(sent[0], {"type": "auth", "access_token": "ordinary-test-token"})
+            self.assertEqual(sent[1], {"id": 1, "type": "supervisor/api",
+                                      "endpoint": "/addons/core_matter_server/info", "method": "get"})
+            frames.extend([{"type": "auth_required"}, {"type": "auth_ok"},
+                           {"type": "result", "id": 1, "success": True,
+                            "result": {"healthy": True, "supported": True, "version": "2026.11.0"}}])
+            result = await ha.fetch_diagnostic_state("supervisor")
+            self.assertTrue(result["healthy"])
+            self.assertEqual(sent[2]["access_token"], "admin-test-token")
+            self.assertEqual(sent[3]["endpoint"], "/supervisor/info")
+            before = len(calls)
+            with patch.dict(os.environ, HOME_ASSISTANT_DIAGNOSTICS_TOKEN=""):
+                with self.assertRaisesRegex(RuntimeError, "not configured"):
+                    await ha.fetch_diagnostic_state("network")
+            with self.assertRaises(ValueError):
+                await ha.fetch_diagnostic_state("/supervisor/restart")
+            self.assertEqual(len(calls), before)
+
+
 if __name__ == "__main__":
     unittest.main()
