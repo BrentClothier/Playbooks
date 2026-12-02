@@ -324,6 +324,9 @@ def _domain(value):
 
 
 def diagnostic_command(target):
+    if target in {"thread_datasets", "otbr_info", "core_adapters"}:
+        return {"type": {"thread_datasets": "thread/list_datasets",
+                         "otbr_info": "otbr/info", "core_adapters": "network"}[target]}, True
     if target == "integrations":
         return {"type": "config_entries/get"}, False
     if target == "repairs":
@@ -373,6 +376,74 @@ async def fetch_diagnostic_state(target):
         raise RuntimeError("Home Assistant diagnostic read failed; check access and connectivity.") from None
 
 
+
+def _thread_pan(value):
+    return value.lower() if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{16}", value) else None
+
+
+def _thread_channel(value):
+    return value if type(value) is int and 11 <= value <= 26 else None
+
+
+def _thread_name(value):
+    if isinstance(value, str) and value.isprintable() and 1 <= len(value.encode("utf-8")) <= 16:
+        return value
+    return None
+
+
+def _adapter_projection(raw):
+    import ipaddress
+    adapters = raw.get("adapters")
+    if not isinstance(adapters, list):
+        raise RuntimeError("Unexpected Core adapter inventory.")
+    items = []
+    for adapter in adapters[:32]:
+        if not isinstance(adapter, dict):
+            continue
+        name = adapter.get("name")
+        name = name if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,32}", name) else None
+        item = {"name": name, "enabled": _bool(adapter.get("enabled")),
+                "default": _bool(adapter.get("default")), "auto": _bool(adapter.get("auto"))}
+        for version in (4, 6):
+            prefixes = set()
+            addresses = adapter.get("ipv" + str(version))
+            if isinstance(addresses, list):
+                for address in addresses[:64]:
+                    if not isinstance(address, dict) or type(address.get("network_prefix")) is not int:
+                        continue
+                    try:
+                        ip = ipaddress.ip_address(address.get("address"))
+                        if ip.version != version:
+                            continue
+                        prefix = ipaddress.ip_network((ip, address["network_prefix"]), strict=False)
+                        prefixes.add(str(prefix))
+                    except (ValueError, TypeError):
+                        continue
+            item["ipv" + str(version) + "_prefixes"] = sorted(prefixes)
+            item["ipv" + str(version) + "_reported"] = isinstance(addresses, list)
+        items.append(item)
+    return {"items": items, "truncated": len(adapters) > 32,
+            "coverage": "Core-selected adapters and address prefixes; not kernel route tables, RA capture or multicast delivery."}
+
+
+def _thread_network_summary(datasets, routers):
+    # PAN IDs are used for correlation only; neither IDs nor credential TLVs
+    # cross the tool boundary. A match is not proof of identical credentials.
+    rows = []
+    for dataset in datasets["items"]:
+        pan = dataset["pan"]
+        matches = [r for r in routers["items"] if pan is not None and r["pan"] == pan]
+        rows.append({"network_name": dataset["network_name"], "channel": dataset["channel"],
+                     "preferred": dataset["preferred"],
+                     "matching_local_otbr_count": len(matches),
+                     "matching_local_otbr_channels": sorted({r["channel"] for r in matches if r["channel"] is not None})})
+    return {"networks": rows, "local_otbr_count": len(routers["items"]),
+            "unmatched_local_otbr_count": sum(1 for r in routers["items"]
+                if r["pan"] is None or not any(d["pan"] == r["pan"] for d in datasets["items"])),
+            "truncated": datasets["truncated"] or routers["truncated"],
+            "coverage": "HA-stored dataset metadata and loaded local OTBR active PAN correlation only; not phone credentials, mesh neighbors, exact dataset equality or network reachability."}
+
+
 def project_diagnostic_state(target, raw):
     if target == "integrations":
         if not isinstance(raw, list):
@@ -390,6 +461,23 @@ def project_diagnostic_state(target, raw):
                 "coverage": "Config-entry reported states; not per-device functional tests."}
     if not isinstance(raw, dict):
         raise RuntimeError("Unexpected diagnostics response.")
+    if target == "core_adapters":
+        return _adapter_projection(raw)
+    if target == "thread_datasets":
+        datasets = raw.get("datasets")
+        if not isinstance(datasets, list):
+            raise RuntimeError("Unexpected Thread dataset inventory.")
+        return {"items": [{"network_name": _thread_name(d.get("network_name")),
+                           "channel": _thread_channel(d.get("channel")),
+                           "preferred": _bool(d.get("preferred")),
+                           "pan": _thread_pan(d.get("extended_pan_id"))}
+                          for d in datasets[:64] if isinstance(d, dict)],
+                "truncated": len(datasets) > 64}
+    if target == "otbr_info":
+        return {"items": [{"pan": _thread_pan(r.get("extended_pan_id")),
+                           "channel": _thread_channel(r.get("channel"))}
+                          for r in list(raw.values())[:32] if isinstance(r, dict)],
+                "truncated": len(raw) > 32}
     if target in DIAG_APPS:
         return {"app": target, "state": _enum(raw.get("state"), {"started", "stopped", "error", "unknown"}),
                 "version": _version(raw.get("version")), "update_available": _bool(raw.get("update_available")),
@@ -494,3 +582,15 @@ def register_diagnostics(mcp, state=fetch_diagnostic_state, logs=fetch_diagnosti
     async def homeassistant_network_diagnostics() -> dict:
         """Read IPv6 and mDNS interface summaries; requires diagnostic credential."""
         return await state("network")
+
+    @mcp.tool
+    async def homeassistant_core_adapters() -> dict:
+        """Read Core discovery adapter selections and IP prefixes, not host routes or packet captures."""
+        return await state("core_adapters")
+
+    @mcp.tool
+    async def homeassistant_thread_networks() -> dict:
+        """Read preferred Thread network and correlate loaded local OTBRs by PAN; no credentials or raw IDs."""
+        datasets = await state("thread_datasets")
+        routers = await state("otbr_info")
+        return _thread_network_summary(datasets, routers)
