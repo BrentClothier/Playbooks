@@ -37,6 +37,43 @@ def _ip(value, version=None):
         return None
 
 
+def _flag(value):
+    return value if type(value) is bool else None
+
+
+def _choice(value, choices):
+    return value if isinstance(value, str) and value in choices else None
+
+
+def _safe_uuid(value):
+    try:
+        return _uuid(value)
+    except ValueError:
+        return None
+
+
+def _wifi(row):
+    out = _fields(row, ("id", "name", "enabled", "type"))
+    network = _obj(row.get("network"))
+    out["network_id"] = _safe_uuid(network.get("networkId"))
+    out["network_type"] = _choice(network.get("type"), {"NATIVE", "SPECIFIC", "NETWORK", "DEFAULT", "VLAN"})
+    for key in ("clientIsolationEnabled", "multicastToUnicastConversionEnabled",
+                "channel2gLockedTo6", "dtimPeriod2gLockedTo3", "hideName", "uapsdEnabled"):
+        out[key] = _flag(row.get(key))
+    for key, field, values in (
+        ("mdnsProxyConfiguration", "mode", {"AUTO", "CUSTOM", "DISABLED", "OFF", "ALL"}),
+        ("multicastFilteringPolicy", "action", {"ALLOW", "BLOCK", "ALLOW_LIST", "BLOCK_ALL"}),
+    ):
+        cfg = row.get(key)
+        out[key] = {"reported": key in row,
+                    "configured": isinstance(cfg, dict) if key in row else None,
+                    field: _choice(_obj(cfg).get(field), values)}
+    bands = row.get("broadcastingFrequenciesGHz")
+    out["bands_ghz"] = [x for x in (2.4, 5, 6) if x in bands] if isinstance(bands, list) else None
+    # Never return security configuration, passphrases, RADIUS data, MAC filters or arbitrary nested objects.
+    return out
+
+
 def _network(row):
     out = _fields(row, ("id", "name", "enabled", "vlanId", "management", "default", "zoneId"))
     cfg = _obj(row.get("ipv4Configuration"))
@@ -61,6 +98,13 @@ def _network(row):
         "dns_override": [_ip(x) for x in dns[:4]] if isinstance(dns, list) else None,
         "lease_seconds": _fields(dhcp, ("leaseTimeSeconds",))["leaseTimeSeconds"],
         "conflict_detection": _fields(dhcp, ("pingConflictDetectionEnabled",))["pingConflictDetectionEnabled"]}
+    v6 = row.get("ipv6Configuration")
+    out["ipv6"] = {"reported": "ipv6Configuration" in row,
+                   "configured": isinstance(v6, dict) if "ipv6Configuration" in row else None,
+                   "mode": _choice(_obj(v6).get("mode"), {"STATIC", "DHCPV6", "PREFIX_DELEGATION", "SLAAC", "DISABLED", "NONE"}),
+                   "prefix_length": _obj(v6).get("prefixLength") if type(_obj(v6).get("prefixLength")) is int and 0 <= _obj(v6)["prefixLength"] <= 128 else None}
+    out["isolation_enabled"] = _flag(row.get("isolationEnabled"))
+    out["mdns_forwarding_enabled"] = _flag(row.get("mdnsForwardingEnabled"))
     return out
 
 
@@ -115,7 +159,31 @@ async def network(get, site, network_id):
     raw = await _get(get, f"/v1/sites/{site}/networks/{network_id}")
     if not isinstance(raw, dict) or raw.get("id") != network_id:
         raise RuntimeError("Network identity not verified.")
-    return {**_network(raw), "coverage": "Configured IPv4/DHCP settings; not lease or reservation inventory."}
+    return {**_network(raw), "coverage": "Configured IPv4/DHCP and available IPv6, isolation and mDNS flags; not lease inventory, site-wide mDNS scope, router advertisements or reachability."}
+
+
+async def wifi_broadcasts(get, site, limit=100, offset=0):
+    return {**await _page(get, site, "wifi/broadcasts", _wifi, limit, offset),
+            "coverage": "Official WLAN configuration projection; absent fields are unknown, not disabled. No credentials or filter lists."}
+
+
+async def wifi_broadcast(get, site, broadcast_id):
+    site, broadcast_id = _uuid(site), _uuid(broadcast_id)
+    raw = await _get(get, f"/v1/sites/{site}/wifi/broadcasts/{broadcast_id}")
+    if not isinstance(raw, dict) or raw.get("id") != broadcast_id:
+        raise RuntimeError("WiFi broadcast identity not verified.")
+    return {**_wifi(raw), "coverage": "Configured WLAN settings only; no proof of multicast delivery or effective VLAN assignment."}
+
+
+async def acl_rules(get, site, limit=100, offset=0):
+    def project(row):
+        out = _fields(row, ("id", "name", "enabled", "type", "index", "action"))
+        out["network_id"] = _safe_uuid(row.get("networkId"))
+        for side in ("sourceFilter", "destinationFilter", "enforcingDeviceFilter"):
+            out[side + "_present"] = isinstance(row.get(side), dict) if side in row else None
+        return out
+    return {**await _page(get, site, "acl-rules", project, limit, offset),
+            "coverage": "ACL summaries, not filter contents or rule evaluation."}
 
 
 async def dns_policies(get, site, limit=100, offset=0):
@@ -158,6 +226,21 @@ def register(mcp, get):
     async def unifi_network(site_id: str, network_id: str):
         """Inspect one network's configured IPv4 subnet, DHCP range, gateway and DNS overrides."""
         return await network(get, site_id, network_id)
+
+    @mcp.tool
+    async def unifi_wifi_broadcasts(site_id: str, limit: int = 100, offset: int = 0):
+        """List WLANs, network references, isolation and multicast flags; no security credentials."""
+        return await wifi_broadcasts(get, site_id, limit, offset)
+
+    @mcp.tool
+    async def unifi_wifi_broadcast(site_id: str, broadcast_id: str):
+        """Inspect one WLAN's reported configuration without passwords or filter lists."""
+        return await wifi_broadcast(get, site_id, broadcast_id)
+
+    @mcp.tool
+    async def unifi_acl_rules(site_id: str, limit: int = 100, offset: int = 0):
+        """Read bounded official ACL summaries, not effective reachability."""
+        return await acl_rules(get, site_id, limit, offset)
 
     @mcp.tool
     async def unifi_dns_policies(site_id: str, limit: int = 100, offset: int = 0):
