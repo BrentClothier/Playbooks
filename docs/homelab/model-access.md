@@ -133,3 +133,36 @@ New fixed reads: `homeassistant_logs` (source core, matter, thread, supervisor; 
 Separate optional `HOME_ASSISTANT_DIAGNOSTICS_TOKEN` is stored in the existing private environment file; owner created a dedicated administrator account and token for privileged log, Supervisor and network reads. The upstream credential is administrator-level, NOT intrinsically read-only; the backend constrains its use to reviewed read targets. Retain the existing non-admin monitoring credential for ordinary reads, keep secrets out of chat/Git, and independently revoke diagnostic access if no longer needed. No new tunnel or generic API proxy. Do not promote monitoring account or bypass denied operations.
 
 Live check: Matter Server 9.3.0 and OpenThread Border Router 3.4.0 started, Supervisor 2026.11.0 healthy/supported, all 18 config entries loaded, no repair issues reported, primary Ethernet IPv6 ready with link-local and other-local addresses, no reported IPv6 gateway, mDNS default. All four log sources returned classified results. This is a historical snapshot, not proof of current mesh, LAN multicast or device connectivity.
+
+
+## Matter and local-network diagnostic extension (proposed December 1, 2026)
+
+The read-only extension adds Core configured HTTP port/SSL and Docker IPv6
+option projections via fixed Supervisor GET targets, and expands classified
+logs with Thread role transitions, multiple infrastructure links, operational
+discovery, missing addresses and commissioning stage signals. A success status
+of zero or a configured timeout is not a failure. A discovery event is not
+proof of a completed or failed session. No raw logs, datasets, keys, device
+setup codes, registry configuration or arbitrary API calls are exposed.
+
+The official UniFi WLAN list/detail and ACL list reads return bounded
+network references, available multicast/mDNS and isolation flags, and ACL
+summaries; existing network detail also projects reported IPv6 configuration
+and isolation/mDNS flags. Unknown fields remain unknown. Site-wide mDNS
+service scope, actual RA delivery, client-side permissions, packet forwarding
+and effective policy evaluation are not established by these APIs.
+Do not use undocumented legacy endpoints or request broader credentials.
+Existing client uplink/IP observations are not full path tracing.
+
+Incident lessons: Android local-network permission denial can mimic a LAN
+outage; verify browser navigation rather than search results, application
+permissions and the actual configured HTTP port before changing networking.
+OTBR may report multiple infrastructure links when border routers reside
+on distinct VLANs; router role alone does not establish infrastructure-side
+reachability. Preserve Thread credentials and working private HTTPS access.
+The owner confirmed local browser access after permission changes; successful
+Matter commissioning has not yet been demonstrated.
+
+This section describes candidate source changes only. Verify CI, image
+publication, owner-controlled deployment and Action control refresh separately.
+Do not self-redeploy the active tunnel or publish private incident logs.
