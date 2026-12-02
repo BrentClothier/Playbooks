@@ -174,6 +174,44 @@ class HomeAssistantDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(secret, str(result))
         self.assertEqual(ha.log_summary("matter", raw, 2)["lines_scanned"], 2)
 
+    def test_phase_and_role_signals(self):
+        raw = ("Commissioning ArmFailsafe errorCode: 0, timeout: 60\n"
+               "AddNOC statusCode: 0\n"
+               "IpServiceStatus Resolving (no address known)\n"
+               "Role detached -> router\n"
+               "Role router -> detached\n"
+               "MultiAilDetect: BRs on multi AIL detected - BRs are likely connected to different infra-links\n"
+               "Commissioning failed: request timed out\n")
+        events = ha.log_summary("matter", raw, 100)["events"]
+        self.assertEqual(len(events), 7)
+        self.assertIn("success_status", events[0]["signals"])
+        for tag in ("error", "timeout", "commissioning_failed"):
+            self.assertNotIn(tag, events[0]["signals"])
+        self.assertIn("add_noc", events[1]["signals"])
+        self.assertIn("operational_address_missing", events[2]["signals"])
+        self.assertIn("operational_discovery", events[2]["signals"])
+        self.assertEqual(events[3]["thread_role_to"], "router")
+        self.assertNotIn("thread_detached", events[3]["signals"])
+        self.assertEqual(events[4]["thread_role_to"], "detached")
+        self.assertNotIn("thread_attached", events[4]["signals"])
+        self.assertIn("multiple_infrastructure_links", events[5]["signals"])
+        self.assertIn("commissioning_failed", events[6]["signals"])
+        self.assertIn("timeout", events[6]["signals"])
+
+    def test_core_and_docker_settings(self):
+        for target in ("core", "docker"):
+            command, privileged = ha.diagnostic_command(target)
+            self.assertTrue(privileged)
+            self.assertEqual(command["endpoint"], "/" + target + "/info")
+            self.assertEqual(command["method"], "get")
+        core = ha.project_diagnostic_state("core", {"port": 80, "ssl": False, "ip_address": "SECRET"})
+        self.assertEqual(core["configured_port"], 80)
+        self.assertFalse(core["ssl"])
+        self.assertNotIn("SECRET", str(core))
+        self.assertIsNone(ha.project_diagnostic_state("core", {"port": True})["configured_port"])
+        self.assertIsNone(ha.project_diagnostic_state("docker", {"enable_ipv6": None})["enable_ipv6"])
+        self.assertTrue(ha.project_diagnostic_state("docker", {"enable_ipv6": True})["enable_ipv6"])
+
     async def test_log_transport(self):
         actual = httpx.AsyncClient
         calls = []
@@ -243,14 +281,16 @@ class HomeAssistantDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             return {}
         m = MCP()
         ha.register_diagnostics(m, state, logs)
-        self.assertEqual(len(m.tools), 6)
+        self.assertEqual(len(m.tools), 8)
         await m.tools["homeassistant_logs"]("thread", 50)
         await m.tools["homeassistant_app_health"]("matter")
         await m.tools["homeassistant_integration_health"]()
         await m.tools["homeassistant_repairs"]()
         await m.tools["homeassistant_supervisor_health"]()
         await m.tools["homeassistant_network_diagnostics"]()
-        self.assertEqual(calls, [("thread", 50), "matter", "integrations", "repairs", "supervisor", "network"])
+        await m.tools["homeassistant_core_network_settings"]()
+        await m.tools["homeassistant_docker_network_settings"]()
+        self.assertEqual(calls, [("thread", 50), "matter", "integrations", "repairs", "supervisor", "network", "core", "docker"])
         with self.assertRaises(ValueError):
             await m.tools["homeassistant_app_health"]("arbitrary")
         with self.assertRaises(ValueError):
