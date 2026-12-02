@@ -166,3 +166,36 @@ Matter commissioning has not yet been demonstrated.
 This section describes candidate source changes only. Verify CI, image
 publication, owner-controlled deployment and Action control refresh separately.
 Do not self-redeploy the active tunnel or publish private incident logs.
+
+
+## Read-only diagnostic coverage policy (December 2, 2026)
+
+Owner requests comprehensive routine read-only operational visibility by
+default, with less repeated case-by-case approval. Prefer reviewed fixed reads
+and least-privilege upstream roles; cover all nonsecret operational data that
+the supported APIs can safely return. Enable new reviewed read-only actions
+in the existing app's Action control after deployment. This is not a grant of
+arbitrary RPC, shell, credential access, raw configuration exports, private
+key material, Thread dataset TLVs or write privileges. Some upstream admin
+credentials remain write-capable; MCP must enforce bounded read targets.
+Distinguish a missing server implementation, missing approved tool schema,
+missing upstream authorization and an API that simply lacks a capability.
+
+PR #61 was owner-deployed and all five new configuration reads verified live
+on December 1. Earlier candidate-only language above is superseded for that
+release. New candidate reads: TrueNAS VM device type and safe NIC/USB
+configuration via existing vm.query; HA Core-selected network adapters and
+address prefixes via network WebSocket; HA stored preferred Thread network
+metadata and active local OTBR PAN correlation via fixed thread/list_datasets
+and otbr/info commands. The last upstream response contains credential TLVs:
+project only the reviewed metadata, never return or persist TLVs or raw
+identifiers. PAN match does not establish exact credential equality or reachability.
+No new credentials should be needed if existing diagnostic grants are intact.
+Actual HAOS kernel routes, neighbor tables, RA delivery, packet captures,
+mesh topology and gateway-wide mDNS configuration remain coverage gaps;
+evaluate a dedicated fixed-function diagnostic agent if supported APIs do
+not provide these. Do not install a privileged generic shell endpoint.
+TrueNAS host routes are already readable, and a macvtap interface was observed
+consistent with the HA guest NIC. Host routes do not prove guest routes or
+multicast behavior. Use local recovery access before any network changes.
+Source/CI/deployment/action-refresh/live validation remain distinct.
