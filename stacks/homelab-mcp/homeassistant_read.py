@@ -209,7 +209,7 @@ DIAG_SIGNATURES = {
     "commissioning": r"commission(?:ing|er|ed)",
     "commissioning_failed": r"\bcommissioning (?:has )?failed\b|failed to commission|commissioning (?:timed out|aborted)\b",
     "no_route": r"no route to host|network is unreachable|network unreachable|host unreachable",
-    "timeout": r"\btimed?\s*out\b|\bdeadline exceeded\b|\b(?:discovery|connection|request|response|session|retransmission|commissioning) timeout (?:expired|occurred|reached)\b",
+    "timeout": r"\btimed?\s+out\b|\bdeadline exceeded\b|\b(?:discovery|connection|request|response|session|retransmission|commissioning) timeout (?:expired|occurred|reached)\b",
     "mdns": r"\bmdns\b|dns.sd|_matter(?:c|d)?\._(?:tcp|udp)|_meshcop\._udp|service discovery",
     "multiple_infrastructure_links": r"\bMultiAilDetect\b.*(?:multi AIL detected|different infra-links)",
     "operational_discovery": r"\bIpServiceStatus\b.*Resolving|operational discovery|FindOperational",
