@@ -212,6 +212,47 @@ class HomeAssistantDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(ha.project_diagnostic_state("docker", {"enable_ipv6": None})["enable_ipv6"])
         self.assertTrue(ha.project_diagnostic_state("docker", {"enable_ipv6": True})["enable_ipv6"])
 
+    async def test_thread_network_and_adapter_tools(self):
+        pan = "0011223344556677"
+        for target, command in (("thread_datasets", "thread/list_datasets"), ("otbr_info", "otbr/info"), ("core_adapters", "network")):
+            self.assertEqual(ha.diagnostic_command(target), ({"type": command}, True))
+        dataset = ha.project_diagnostic_state("thread_datasets", {"datasets": [
+            {"network_name": "TestMesh", "channel": 20, "preferred": True,
+             "extended_pan_id": pan, "tlv": "PRIVATE", "dataset_id": "PRIVATE"},
+            {"network_name": "OldMesh", "channel": 25, "preferred": False,
+             "extended_pan_id": "aabbccddeeff0011"}]})
+        routers = ha.project_diagnostic_state("otbr_info", {"PRIVATE": {
+            "active_dataset_tlvs": "PRIVATE", "url": "PRIVATE", "extended_pan_id": pan.upper(),
+            "channel": 20}})
+        adapters = ha.project_diagnostic_state("core_adapters", {"adapters": [
+            {"name": "eth0", "enabled": True, "default": True,
+             "ipv4": [{"address": "192.0.2.123", "network_prefix": 24}],
+             "ipv6": [{"address": "fd00::1234", "network_prefix": 64},
+                      {"address": "fe80::1", "network_prefix": 64},
+                      {"address": "fd00::2", "network_prefix": True},
+                      {"address": "PRIVATE", "network_prefix": 64}]}]})
+        self.assertEqual(adapters["items"][0]["ipv4_prefixes"], ["192.0.2.0/24"])
+        self.assertEqual(adapters["items"][0]["ipv6_prefixes"], ["fd00::/64", "fe80::/64"])
+        self.assertNotIn("PRIVATE", str(adapters))
+        self.assertNotIn("1234", str(adapters))
+        calls = []
+        async def state(target):
+            calls.append(target)
+            return {"thread_datasets": dataset, "otbr_info": routers, "core_adapters": adapters}[target]
+        m = MCP()
+        ha.register_diagnostics(m, state)
+        result = await m.tools["homeassistant_thread_networks"]()
+        self.assertEqual(result["networks"][0]["matching_local_otbr_count"], 1)
+        self.assertEqual(result["networks"][1]["matching_local_otbr_count"], 0)
+        self.assertEqual(result["unmatched_local_otbr_count"], 0)
+        self.assertNotIn("PRIVATE", str(result))
+        self.assertNotIn(pan, str(result))
+        self.assertEqual(await m.tools["homeassistant_core_adapters"](), adapters)
+        self.assertEqual(calls, ["thread_datasets", "otbr_info", "core_adapters"])
+        for target in ("thread/get_dataset_tlv", "otbr/set_network", "network/configure"):
+            with self.assertRaises(ValueError):
+                ha.diagnostic_command(target)
+
     async def test_log_transport(self):
         actual = httpx.AsyncClient
         calls = []
@@ -281,7 +322,7 @@ class HomeAssistantDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             return {}
         m = MCP()
         ha.register_diagnostics(m, state, logs)
-        self.assertEqual(len(m.tools), 8)
+        self.assertEqual(len(m.tools), 10)
         await m.tools["homeassistant_logs"]("thread", 50)
         await m.tools["homeassistant_app_health"]("matter")
         await m.tools["homeassistant_integration_health"]()
