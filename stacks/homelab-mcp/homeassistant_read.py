@@ -207,14 +207,22 @@ DIAG_APPS = {
 }
 DIAG_SIGNATURES = {
     "commissioning": r"commission(?:ing|er|ed)",
-    "commissioning_failed": r"commission(?:ing|er).{0,120}(?:fail|error|timeout)|failed to commission",
+    "commissioning_failed": r"\bcommissioning (?:has )?failed\b|failed to commission|commissioning (?:timed out|aborted)\b",
     "no_route": r"no route to host|network is unreachable|network unreachable|host unreachable",
-    "timeout": r"timed?\s*out|timeout|deadline exceeded",
-    "mdns": r"\bmdns\b|dns.sd|_matterc?\._tcp|service discovery",
+    "timeout": r"\btimed?\s*out\b|\bdeadline exceeded\b|\b(?:discovery|connection|request|response|session|retransmission|commissioning) timeout (?:expired|occurred|reached)\b",
+    "mdns": r"\bmdns\b|dns.sd|_matter(?:c|d)?\._(?:tcp|udp)|_meshcop\._udp|service discovery",
+    "multiple_infrastructure_links": r"\bMultiAilDetect\b.*(?:multi AIL detected|different infra-links)",
+    "operational_discovery": r"\bIpServiceStatus\b.*Resolving|operational discovery|FindOperational",
+    "operational_address_missing": r"\bno address known\b",
+    "pase_established": r"\bPASE\b.{0,80}(?:successfully (?:established|paired)|establishment succeeded|paired successfully)",
+    "network_commissioning_skipped": r"skipp(?:ed|ing) network commissioning",
+    "add_noc": r"\bAddNOC\b",
+    "reconnect": r"\bReconnect\b",
+    "thread_security_warning": r"Failed to process Link Accept - Security",
     "ipv6": r"\bipv6\b|ip6\b",
     "thread": r"\bthread\b|otbr|openthread",
-    "thread_detached": r"role.{0,30}detached|detached.{0,30}role|attach failed|failed to attach",
-    "thread_attached": r"role.{0,30}(?:leader|router|child)|attached to thread",
+    "thread_detached": r"\brole\s+(?:disabled|detached|child|router|leader)\s*->\s*(?:disabled|detached)\b|attach failed|failed to attach",
+    "thread_attached": r"\brole\s+(?:disabled|detached|child|router|leader)\s*->\s*(?:leader|router|child)\b|attached to thread",
     "ble": r"\bble\b|bluetooth",
     "pase": r"\bpase\b|password authenticated session",
     "case": r"\bcase session\b|case establishment",
@@ -249,9 +257,19 @@ def log_summary(source, raw, lines):
     for i, line in enumerate(scanned):
         tags = [key for key, pattern in DIAG_SIGNATURES.items()
                 if re.search(pattern, line, re.IGNORECASE)]
-        if not tags:
+        # Status zero is success, not an error. Do not let broad keywords
+        # turn routine commissioning responses into failure events.
+        success = re.search(r"\b(?:errorCode|statusCode)\s*[:=]\s*(?:0x0+|0)\b", line, re.IGNORECASE)
+        if success:
+            tags = [tag for tag in tags if tag not in {"error", "commissioning_failed"}]
+            tags.append("success_status")
+        role = re.search(r"\bRole\s+(disabled|detached|child|router|leader)\s*->\s*(disabled|detached|child|router|leader)\b", line, re.IGNORECASE)
+        if not tags and not role:
             continue
         event = {"line": i + 1, "signals": tags}
+        if role:
+            event["thread_role_from"] = role.group(1).lower()
+            event["thread_role_to"] = role.group(2).lower()
         stamp = re.match(r"^\s*\[?(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d{1,6})?)", line)
         if stamp:
             event["timestamp"] = stamp.group(1)
@@ -312,7 +330,7 @@ def diagnostic_command(target):
         return {"type": "repairs/list_issues"}, False
     if target in DIAG_APPS:
         return {"type": "supervisor/api", "endpoint": DIAG_APPS[target], "method": "get"}, False
-    if target in {"supervisor", "network"}:
+    if target in {"supervisor", "network", "core", "docker"}:
         return {"type": "supervisor/api", "endpoint": "/" + target + "/info", "method": "get"}, True
     raise ValueError("Unsupported diagnostics target.")
 
@@ -376,6 +394,14 @@ def project_diagnostic_state(target, raw):
         return {"app": target, "state": _enum(raw.get("state"), {"started", "stopped", "error", "unknown"}),
                 "version": _version(raw.get("version")), "update_available": _bool(raw.get("update_available")),
                 "coverage": "Reported app state, not commissioning or radio connectivity proof."}
+    if target == "core":
+        port = raw.get("port")
+        return {"configured_port": port if type(port) is int and 1 <= port <= 65535 else None,
+                "ssl": _bool(raw.get("ssl")),
+                "coverage": "Supervisor-reported Core configuration; not actual socket binding or LAN reachability."}
+    if target == "docker":
+        return {"enable_ipv6": _bool(raw.get("enable_ipv6")),
+                "coverage": "Configured Docker IPv6 option; null means unspecified, not necessarily disabled."}
     if target == "supervisor":
         return {"version": _version(raw.get("version")), "healthy": _bool(raw.get("healthy")),
                 "supported": _bool(raw.get("supported")), "update_available": _bool(raw.get("update_available")),
@@ -453,6 +479,16 @@ def register_diagnostics(mcp, state=fetch_diagnostic_state, logs=fetch_diagnosti
     async def homeassistant_supervisor_health() -> dict:
         """Read Supervisor version and reported healthy/supported flags; requires diagnostic credential."""
         return await state("supervisor")
+
+    @mcp.tool
+    async def homeassistant_core_network_settings() -> dict:
+        """Read configured Core HTTP port and SSL; requires diagnostic credential."""
+        return await state("core")
+
+    @mcp.tool
+    async def homeassistant_docker_network_settings() -> dict:
+        """Read configured HAOS Docker IPv6 option; requires diagnostic credential."""
+        return await state("docker")
 
     @mcp.tool
     async def homeassistant_network_diagnostics() -> dict:
