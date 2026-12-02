@@ -1964,6 +1964,38 @@ async def _db_archive_evidence(app):
 
 
 
+def _vm_device_projection(raw, vm_id):
+    if not isinstance(raw, list) or len(raw) != 1 or not isinstance(raw[0], dict) or raw[0].get("id") != vm_id:
+        raise RuntimeError("VM not found or unexpected inventory.")
+    devices = raw[0].get("devices")
+    if not isinstance(devices, list):
+        raise RuntimeError("VM device inventory not reported.")
+    items = []
+    for dev in devices[:128]:
+        if not isinstance(dev, dict) or not isinstance(dev.get("attributes"), dict):
+            continue
+        attrs = dev["attributes"]
+        kind = attrs.get("dtype")
+        if kind not in ("NIC", "USB", "DISK", "RAW", "CDROM", "DISPLAY", "PCI"):
+            kind = "UNKNOWN"
+        item = {"type": kind}
+        if kind == "NIC":
+            attach = attrs.get("nic_attach")
+            item.update({"model": attrs.get("type") if attrs.get("type") in ("E1000", "VIRTIO") else None,
+                         "host_interface": attach if isinstance(attach, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,32}", attach) else None,
+                         "trust_guest_rx_filters": attrs.get("trust_guest_rx_filters") if type(attrs.get("trust_guest_rx_filters")) is bool else None})
+        if kind == "USB":
+            controller = attrs.get("controller_type")
+            item["controller_type"] = controller if controller in ("piix3-uhci", "piix4-uhci", "ehci", "ich9-ehci1", "pci-ohci", "nec-xhci", "qemu-xhci") else None
+            usb = attrs.get("usb")
+            for key in ("vendor_id", "product_id"):
+                value = usb.get(key) if isinstance(usb, dict) else None
+                item[key] = value if isinstance(value, str) and re.fullmatch(r"0x[0-9a-fA-F]{4}", value) else None
+        items.append(item)
+    return {"vm_id": vm_id, "items": items, "truncated": len(devices) > 128,
+            "coverage": "Configured device types and selected NIC/USB attributes; not runtime libvirt XML or packet delivery. No paths, MACs or display credentials."}
+
+
 def register(mcp):
     @mcp.tool
     async def truenas_system_info():
@@ -2111,6 +2143,15 @@ def register(mcp):
         result = await _metric_graphs([{"name": name, "identifier": None}
                                       for name in ("upscharge", "upsruntime", "upsload")], hours)
         return {"service": service, "reporting": result}
+
+    @mcp.tool
+    async def truenas_vm_devices(vm_id: int):
+        """Read one VM's configured device types and safe NIC/USB attributes; no passwords or paths."""
+        if type(vm_id) is not int or vm_id < 1:
+            raise ValueError("Positive VM ID required.")
+        # vm.query already includes devices; reuse the existing read method and role.
+        result = await _read("vm.query", [[["id", "=", vm_id]], {"limit": 1}])
+        return _vm_device_projection(result, vm_id)
 
     @mcp.tool
     async def truenas_vm_status(vm_id: int):
