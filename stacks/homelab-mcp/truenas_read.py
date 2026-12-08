@@ -207,7 +207,7 @@ async def _read(method, params=None):
 # Stage 3: dedicated credentials, exact server-configured targets, no generic
 # tool accepting RPC names or payloads. No destructive storage methods.
 _WRITE_METHODS = frozenset({"pool.dataset.create", "pool.snapshot.create",
-                            "app.start", "app.stop", "cronjob.run", "app.update"})
+                            "app.start", "app.stop"})
 _PROTECTED_APPS = frozenset({"homelab-mcp", "tailscale", "semaphore",
                             "nginx", "nginx-proxy-manager", "authentik",
                             "portainer", "secure-mcp-tunnel", "mcp-tunnel"})
@@ -2194,7 +2194,10 @@ async def _maintenance_submit(operation, record, params):
     _maint_save(operation, record)
     # Only fixed call sites invoke this function. No generic job submission
     # is exposed; neither ambiguous network errors nor failures are replayed.
-    result = await _admin_rpc(record["method"], params)
+    method = {"backup": "cronjob.run", "update": "app.update"}[operation]
+    if record.get("method") != method or record.get("profile") != "romm":
+        raise ValueError("Unexpected reviewed maintenance operation.")
+    result = await _admin_exchange(method, params)
     if type(result) is not int or result < 1:
         raise RuntimeError("Unexpected maintenance job response; inspect receipt before retry.")
     record["job_id"] = result
