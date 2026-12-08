@@ -199,3 +199,22 @@ TrueNAS host routes are already readable, and a macvtap interface was observed
 consistent with the HA guest NIC. Host routes do not prove guest routes or
 multicast behavior. Use local recovery access before any network changes.
 Source/CI/deployment/action-refresh/live validation remain distinct.
+
+
+## Reviewed maintenance extension (candidate, December 7, 2026)
+
+Owner requested reusable controlled-write maintenance to reduce routine
+manual backup and application update work. The RomM profile is the first
+candidate: read-only profile, backup and update preflights and tracked job
+status; fixed existing backup invocation, exact current Compose/image/mount
+comparison, fresh tracked backup requirement, five verified recovery
+snapshots, and pinned RomM 5.4.1 to 5.5.1 application-only image change.
+MariaDB remains on 13.0.2. Explicit private profile opt-in, current request
+authorization, exact confirmation, and separate existing admin credential
+required; no arbitrary command, configuration, job, target, rollback,
+secret output or self-redeployment. See README-admin.md. Verify CI, image
+publication, owner deployment, Action control refresh and live preflight
+separately. Installed script integrity, release configuration compatibility,
+archive restore and application function are not established by metadata.
+No production update or backup invocation has been performed by this source
+change. Extend reviewed profiles rather than expose generic admin execution.
