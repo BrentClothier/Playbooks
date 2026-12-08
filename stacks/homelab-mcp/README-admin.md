@@ -172,7 +172,7 @@ No automatic upgrade or additional administrative scope outside this profile.
 
 1. List profiles and inspect `truenas_maintenance_backup_preflight` for romm.
    The existing owner-installed cron must be enabled, run as root and have
-   exact syntax `/usr/bin/python3 -I /mnt/Backup/<protected-path>/romm_db_backup.py backup`.
+   exact original installed command `/usr/bin/python3 /mnt/USB_Storage_Space/appdata/backup-runner/romm_db_backup.py backup` (or the same command with `-I` immediately after `python3`). The preflight reports fixed diagnostic codes when the command or protected metadata cannot be verified.
    The script and all ancestors must have canonical paths, root ownership,
    no extended ACL or group/other write permission. Check actual installed
    bytes against the previously reviewed helper separately; metadata is
