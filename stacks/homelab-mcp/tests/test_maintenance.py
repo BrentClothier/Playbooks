@@ -1,0 +1,158 @@
+import asyncio
+import copy
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import truenas_read as tn
+
+
+class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {
+            "TRUENAS_URL": "https://nas.example.test",
+            "TRUENAS_API_KEY": "read-test",
+            "TRUENAS_ADMIN_ENABLED": "true",
+            "TRUENAS_ADMIN_USERNAME": "test-admin",
+            "TRUENAS_ADMIN_API_KEY": "write-test",
+            "TRUENAS_MAINTENANCE_PROFILES": "romm",
+            "TRUENAS_CATALOG_BIND_ADDRESS": "192.0.2.1",
+        }, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        state = patch.object(tn, "_MAINT_DIR", Path(temp.name))
+        state.start()
+        self.addCleanup(state.stop)
+        lock = patch.object(tn, "_MAINT_LOCK", asyncio.Lock())
+        lock.start()
+        self.addCleanup(lock.stop)
+
+    async def test_write_gates(self):
+        with patch.object(tn, "_admin_exchange", new_callable=AsyncMock) as write:
+            with self.assertRaises(ValueError):
+                await tn._maintenance_run_backup("other", "backup:romm")
+            with self.assertRaises(ValueError):
+                await tn._maintenance_run_backup("romm", "wrong")
+            with self.assertRaises(ValueError):
+                await tn._maintenance_update("romm", "update:romm:5.4.1:5.5.1")
+            with patch.dict(os.environ, TRUENAS_MAINTENANCE_PROFILES=""):
+                with self.assertRaises(ValueError):
+                    await tn._maintenance_run_backup("romm", "backup:romm")
+            for method in ("cronjob.run", "app.update"):
+                with self.assertRaises(ValueError):
+                    await tn._admin_rpc(method, [])
+                with self.assertRaises(ValueError):
+                    await tn._read(method, [])
+            write.assert_not_awaited()
+
+    async def test_backup_helper_identity(self):
+        command = "/usr/bin/python3 -I /mnt/Backup/system/bin/romm_db_backup.py backup"
+        row = {"id": 3, "enabled": True, "user": "root", "command": command}
+        async def read(method, params):
+            if method == "cronjob.query":
+                return [row]
+            path = params[0]
+            return {"realpath": path, "uid": 0, "acl": False,
+                    "mode": 0o100600 if path.endswith(".py") else 0o40755,
+                    "type": "FILE" if path.endswith(".py") else "DIRECTORY",
+                    "size": 100, "is_mountpoint": False}
+        with patch.object(tn, "_read", side_effect=read):
+            self.assertEqual((await tn._safe_romm_backup_job())[0], 3)
+            for bad in (command + "; id", command.replace("/mnt/Backup/", "/tmp/"),
+                        command.replace("/bin/", "/../"), command.replace(" backup", " restore")):
+                row["command"] = bad
+                with self.assertRaises(RuntimeError):
+                    await tn._safe_romm_backup_job()
+            row["command"] = command
+            row["user"] = "other"
+            with self.assertRaises(RuntimeError):
+                await tn._safe_romm_backup_job()
+
+    async def test_backup_submission_and_unknown_fence(self):
+        with patch.object(tn, "_maintenance_backup_preflight", new=AsyncMock(
+                    return_value={"preflight_passed": True, "cron_id": 3})), \
+                patch.object(tn, "_safe_romm_backup_job", new=AsyncMock(return_value=(3, "PRIVATE"))), \
+                patch.object(tn, "_admin_exchange", new=AsyncMock(side_effect=RuntimeError("unknown"))) as write:
+            with self.assertRaises(RuntimeError):
+                await tn._maintenance_run_backup("romm", "backup:romm")
+            self.assertIsNone(tn._maint_record("backup")["job_id"])
+            self.assertEqual((await tn._maintenance_job(tn._maint_record("backup")))["state"], "SUBMISSION_UNKNOWN")
+            write.assert_awaited_once_with("cronjob.run", [3, True])
+            self.assertNotIn("PRIVATE", tn._maint_path("backup").read_text())
+        with patch.object(tn, "_safe_romm_backup_job", new=AsyncMock(return_value=(3, "PRIVATE"))), \
+                patch.object(tn, "_installed_app", new=AsyncMock(return_value={"active_workloads": {
+                    "container_details": [{"service_name": "romm-db", "image": tn._ROMM_DB_IMAGE, "state": "running"}]}})), \
+                patch.object(tn, "_admin_exchange", new_callable=AsyncMock) as write:
+            preflight = await tn._maintenance_backup_preflight("romm")
+            self.assertFalse(preflight["preflight_passed"])
+            with self.assertRaises(ValueError):
+                await tn._maintenance_run_backup("romm", "backup:romm")
+            write.assert_not_awaited()
+
+    async def test_exact_compose_diff(self):
+        template = (Path(__file__).resolve().parents[2] / "romm-truenas" / "docker-compose.yml").read_text()
+        # The migration source is pinned independently; this test fixture is
+        # the existing baseline definition (not a floating latest image).
+        expected = yaml.safe_load(tn._render_romm(template, "192.168.1.10"))
+        app = {"id": "romm", "custom_app": True, "state": "RUNNING",
+               "config": copy.deepcopy(expected),
+               "active_workloads": {"container_details": []}}
+        for service, definition in expected["services"].items():
+            app["active_workloads"]["container_details"].append({
+                "service_name": service, "image": definition["image"], "state": "running",
+                "volume_mounts": [{"type": "bind", "source": v["source"], "destination": v["target"]}
+                                  for v in definition["volumes"]]})
+        with patch.object(tn, "_read", new=AsyncMock(return_value=[app])), \
+                patch.object(tn, "_pinned_compose", new=AsyncMock(return_value=template)), \
+                patch.object(tn, "_catalog_bind", return_value="192.168.1.10"):
+            actual = await tn._romm_update_config()
+            updated = copy.deepcopy(expected)
+            updated["services"]["romm"]["image"] = tn._ROMM_NEW_IMAGE
+            self.assertEqual(actual, updated)
+            self.assertEqual(app["config"], expected)
+            app["config"]["services"]["romm"]["environment"]["PRIVATE"] = "SECRET"
+            with self.assertRaisesRegex(ValueError, "differs from reviewed source") as e:
+                await tn._romm_update_config()
+            self.assertNotIn("SECRET", str(e.exception))
+            app["config"] = copy.deepcopy(expected)
+            app["active_workloads"]["container_details"][0]["image"] = "unexpected"
+            with self.assertRaises(ValueError):
+                await tn._romm_update_config()
+
+    async def test_update_snapshots_and_job_receipt(self):
+        config = {"services": {"romm": {"image": tn._ROMM_NEW_IMAGE},
+                               "romm-db": {"image": tn._ROMM_DB_IMAGE}}}
+        with patch.object(tn, "_maintenance_update_preflight", new=AsyncMock(return_value={"preflight_passed": True})), \
+                patch.object(tn, "_maintenance_snapshot", new=AsyncMock(side_effect=lambda d, n: d + "@" + n)) as snapshots, \
+                patch.object(tn, "_romm_update_config", new=AsyncMock(return_value=config)), \
+                patch.object(tn, "_maintenance_backup_evidence", new=AsyncMock(return_value={"new_archive_within_2h": True})), \
+                patch.object(tn, "_admin_exchange", new=AsyncMock(return_value=123)) as write:
+            result = await tn._maintenance_update("romm", "update:romm:5.4.1:5.5.1", True)
+            self.assertEqual(result["job_id"], 123)
+            self.assertEqual(snapshots.await_count, 5)
+            self.assertEqual(len(tn._maint_record("update")["snapshots"]), 5)
+            self.assertEqual(tn._maint_record("update")["job_id"], 123)
+            write.assert_awaited_once_with("app.update", ["romm", {"custom_compose_config": config}])
+
+    async def test_archive_requires_tracked_success_and_new_timestamp(self):
+        from datetime import timedelta
+        now = tn._utc_now()
+        record = {"submitted_at": (now - timedelta(minutes=5)).isoformat()}
+        evidence = {"archive_metadata_verified": True, "latest_archive_utc": now.isoformat()}
+        with patch.object(tn, "_db_archive_evidence", new=AsyncMock(return_value=evidence)):
+            self.assertTrue((await tn._maintenance_backup_evidence(record, {"state": "SUCCESS"}))["new_archive_within_2h"])
+            self.assertFalse((await tn._maintenance_backup_evidence(record, {"state": "RUNNING"}))["new_archive_within_2h"])
+            evidence["latest_archive_utc"] = (now - timedelta(hours=3)).isoformat()
+            self.assertFalse((await tn._maintenance_backup_evidence(record, {"state": "SUCCESS"}))["new_archive_within_2h"])
+
+
+if __name__ == "__main__":
+    unittest.main()
