@@ -2124,42 +2124,47 @@ async def _maintenance_job(record):
             "percent": percent if type(percent) in (int, float) and 0 <= percent <= 100 else None}
 
 
+class _BackupPreflightError(RuntimeError):
+    """Fixed diagnostic code; never contains upstream data."""
+
+
+# The existing production helper was installed here during migration.
+# Accept its original command and an isolated-Python variant only.
+_ROMM_BACKUP_HELPER = "/mnt/USB_Storage_Space/appdata/backup-runner/romm_db_backup.py"
+
+
 async def _safe_romm_backup_job():
-    # Identify the existing reviewed owner-installed root helper by exact
-    # command grammar and canonical protected path. Never accept a cron ID
-    # or command from the caller, and never print the live command.
     rows = await _read("cronjob.query", [[], {"limit": 101}])
     if not isinstance(rows, list) or len(rows) >= 101:
-        raise RuntimeError("Cron inventory incomplete.")
-    matches = []
-    for row in rows:
-        if not isinstance(row, dict) or row.get("user") != "root" or row.get("enabled") is not True:
-            continue
-        command = row.get("command")
-        if not isinstance(command, str) or len(command) > 512:
-            continue
-        match = re.fullmatch(r"/usr/bin/python3 -I (/mnt/Backup/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*romm_db_backup\.py) backup", command)
-        if not match or type(row.get("id")) is not int or row["id"] < 1:
-            continue
-        path = Path(match[1])
-        # Verify script and every ancestor on the NAS. A root-owned file in
-        # a writable directory is not trusted. Do not follow links.
-        safe = True
-        for item in (path, *path.parents):
-            info = await _read("filesystem.stat", [str(item)])
-            if (not isinstance(info, dict) or info.get("realpath") != str(item)
-                    or info.get("uid") != 0 or info.get("acl") is not False
-                    or type(info.get("mode")) is not int or info["mode"] & 0o022
-                    or info.get("type") != ("FILE" if item == path else "DIRECTORY")
-                    or (item == path and (info.get("is_mountpoint") is not False
-                        or type(info.get("size")) is not int or info["size"] <= 0))):
-                safe = False
-                break
-        if safe:
-            matches.append((row["id"], command))
+        raise _BackupPreflightError("CRON_INVENTORY_INCOMPLETE")
+    commands = {"/usr/bin/python3 " + _ROMM_BACKUP_HELPER + " backup",
+                "/usr/bin/python3 -I " + _ROMM_BACKUP_HELPER + " backup"}
+    matches = [row for row in rows if isinstance(row, dict)
+               and row.get("user") == "root" and row.get("enabled") is True
+               and isinstance(row.get("command"), str) and row["command"] in commands
+               and type(row.get("id")) is int and row["id"] > 0]
+    if not matches:
+        raise _BackupPreflightError("REVIEWED_ENABLED_ROOT_CRON_NOT_FOUND")
     if len(matches) != 1:
-        raise RuntimeError("Exactly one protected reviewed RomM backup cron job required.")
-    return matches[0]
+        raise _BackupPreflightError("MULTIPLE_MATCHING_CRON_JOBS")
+    path = Path(_ROMM_BACKUP_HELPER)
+    # Verify every ancestor and the script itself; don't accept a script
+    # at arbitrary locations, links, writable ancestors or extended ACLs.
+    for item in (path, *path.parents):
+        try:
+            info = await _read("filesystem.stat", [str(item)])
+        except (RuntimeError, ValueError, OSError):
+            raise _BackupPreflightError("HELPER_METADATA_UNAVAILABLE" if item == path
+                                        else "ANCESTOR_METADATA_UNAVAILABLE") from None
+        if (not isinstance(info, dict) or info.get("realpath") != str(item)
+                or info.get("uid") != 0 or info.get("acl") is not False
+                or type(info.get("mode")) is not int or info["mode"] & 0o022
+                or info.get("type") != ("FILE" if item == path else "DIRECTORY")
+                or (item == path and (info.get("is_mountpoint") is not False
+                    or type(info.get("size")) is not int or info["size"] <= 0))):
+            raise _BackupPreflightError("UNSAFE_HELPER_METADATA" if item == path
+                                        else "UNSAFE_ANCESTOR_METADATA")
+    return matches[0]["id"], matches[0]["command"]
 
 
 async def _maintenance_backup_evidence(record, status=None):
@@ -2181,11 +2186,14 @@ async def _maintenance_backup_preflight(profile):
     checks = {"prior_attempt_clear": prior is None or status.get("state") == "SUCCESS",
               "reviewed_cron": False, "database_running": False}
     job_id = None
+    cron_diagnostic = "VERIFIED"
     try:
         job_id, _ = await _safe_romm_backup_job()
         checks["reviewed_cron"] = True
+    except _BackupPreflightError as exc:
+        cron_diagnostic = str(exc)
     except (ValueError, RuntimeError, OSError):
-        pass
+        cron_diagnostic = "CRON_QUERY_UNAVAILABLE"
     try:
         app = await _installed_app("romm")
         details = app.get("active_workloads", {}).get("container_details", [])
@@ -2196,6 +2204,7 @@ async def _maintenance_backup_preflight(profile):
         pass
     return {"profile": profile, "enabled": enabled, "checks": checks, "cron_id": job_id,
             "previous_job": status, "preflight_passed": all(checks.values()),
+            "cron_diagnostic": cron_diagnostic,
             "confirmation": "backup:romm",
             "coverage": "Protected existing helper command and image metadata, not installed script byte verification or restore test."}
 
