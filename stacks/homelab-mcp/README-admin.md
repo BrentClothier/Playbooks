@@ -156,3 +156,63 @@ procedure, verify identities, then configure private access and OIDC separately.
 The unpublished bootstrap uses a loopback base URL. Set the final private HTTPS URL separately before enabling access.
 No arbitrary app values, no update/delete, persistent attempt fence.
 Do not self-redeploy MCP. Disable the profile after creation.
+
+
+## Reviewed recurring maintenance (RomM first)
+
+Opt in once by adding `TRUENAS_MAINTENANCE_PROFILES=romm` to the
+existing private MCP env file. Native cutover Compose already reads that
+file; do not alter the existing separate admin credentials, connection or
+tunnel. For legacy Compose the variable is explicitly passed through.
+The upstream admin role must support SYSTEM_CRON_WRITE, APPS_WRITE and
+snapshot creation; no generic RPC, command, cron ID, path, YAML, app name,
+image tag, digest or job ID is accepted from the model. Existing read role
+must support cron/query, filesystem metadata and app/query with config.
+No automatic upgrade or additional administrative scope outside this profile.
+
+1. List profiles and inspect `truenas_maintenance_backup_preflight` for romm.
+   The existing owner-installed cron must be enabled, run as root and have
+   exact syntax `/usr/bin/python3 -I /mnt/Backup/<protected-path>/romm_db_backup.py backup`.
+   The script and all ancestors must have canonical paths, root ownership,
+   no extended ACL or group/other write permission. Check actual installed
+   bytes against the previously reviewed helper separately; metadata is
+   not source integrity. Do not rewrite cron or relax permissions just to
+   satisfy preflight. No command text returned.
+2. Run `truenas_maintenance_run_backup` with profile romm and confirmation
+   backup:romm. It submits cronjob.run with skip_disabled true. Inspect
+   `truenas_maintenance_status` for the tracked job and a newer nonempty
+   private archive; helper completion marker and dump exit status are
+   checked by the reviewed local helper. This is not a restore test.
+3. Read upstream 5.5.0 and 5.5.1 release notes; verify the private env/config
+   locally without printing secrets (especially empty OIDC_AUTH_PARAMS,
+   Demozoo, config block types, and save sync). Update only after confirming
+   release config review. Pin Docker Hub 5.5.1 index digest
+   sha256:9cf791699654b73f94de5bb4d2433561023f2038738e9b484fe531a54980264b.
+4. `truenas_maintenance_update_preflight` compares installed custom Compose
+   privately to the original immutable reviewed source, including env_file
+   paths, bind address, all runtime bind mounts, running 5.4.1 and MariaDB
+   13.0.2 exact pins. If drift, stop and review source; do not overwrite.
+   Requires a tracked successful backup with newer archive within two hours.
+5. `truenas_maintenance_update` requires confirmation
+   update:romm:5.4.1:5.5.1 and release_config_reviewed=true. It takes five
+   individually verified nonrecursive snapshots of the RomM parent, database,
+   resources, Redis and shared legacy dataset. These are crash-consistent
+   snapshots, not atomic across datasets, not independent backups. The
+   independent logical dump is required. Sends only the reviewed structured
+   Compose with the application image field changed to app.update. TrueNAS
+   may recreate the unchanged DB container; brief downtime expected. Do not
+   restart during migrations. Verify tracked job, runtime image, login, saves
+   and game scan/download. No automatic rollback: app image downgrade alone
+   is not DB rollback; shared legacy dataset rollback could destroy unrelated
+   newer writes.
+6. Persistent receipt files under /data record attempted jobs before submit
+   and job IDs after acceptance. Ambiguous or failed operations fail closed;
+   inspect live job/app state and snapshots before any owner-controlled
+   reset. No delete, rollback, raw logs, self-redeployment or arbitrary
+   shell access. Job IDs/metadata can expire. New release profiles require
+   a reviewed source change, not a generic latest/auto-update tool.
+
+Official references: https://api.truenas.com/v25.10/api_methods_cronjob.run.html
+and https://api.truenas.com/v25.10/api_methods_app.update.html ;
+https://github.com/rommapp/romm/releases/tag/5.5.1 and
+https://github.com/rommapp/romm/releases/tag/5.5.0 .
