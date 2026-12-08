@@ -207,7 +207,7 @@ async def _read(method, params=None):
 # Stage 3: dedicated credentials, exact server-configured targets, no generic
 # tool accepting RPC names or payloads. No destructive storage methods.
 _WRITE_METHODS = frozenset({"pool.dataset.create", "pool.snapshot.create",
-                            "app.start", "app.stop"})
+                            "app.start", "app.stop", "cronjob.run", "app.update"})
 _PROTECTED_APPS = frozenset({"homelab-mcp", "tailscale", "semaphore",
                             "nginx", "nginx-proxy-manager", "authentik",
                             "portainer", "secure-mcp-tunnel", "mcp-tunnel"})
@@ -1964,6 +1964,398 @@ async def _db_archive_evidence(app):
 
 
 
+
+# Reviewed maintenance profiles. No client-provided commands, cron IDs,
+# paths, Compose, versions or digests; extend the registry through review.
+_ROMM_OLD_IMAGE = "rommapp/romm:5.4.1@sha256:923a808be529a834a171b3e045821aeb7e2851f4b6fc9514076785b68a9142f6"
+_ROMM_NEW_IMAGE = "rommapp/romm:5.5.1@sha256:9cf791699654b73f94de5bb4d2433561023f2038738e9b484fe531a54980264b"
+_ROMM_DB_IMAGE = "mariadb:13.0.2@sha256:0231965d72f758adea93162ed7be119dfd49f14172c5754ed8c9d49b0f17bbc6"
+_MAINT_DIR = Path("/data")
+_MAINT_LOCK = asyncio.Lock()
+_MAINT_TERMINAL = {"SUCCESS", "FAILED", "ABORTED"}
+
+
+def _maintenance_enabled(profile):
+    if profile != "romm":
+        raise ValueError("Unknown reviewed maintenance profile.")
+    return (os.getenv("TRUENAS_ADMIN_ENABLED") == "true" and
+            profile in {x.strip() for x in os.getenv("TRUENAS_MAINTENANCE_PROFILES", "").split(",")})
+
+
+def _maintenance_gate(profile, confirmation, expected):
+    if not _maintenance_enabled(profile):
+        raise ValueError("Reviewed maintenance profile not enabled.")
+    _write_credentials()
+    if confirmation != expected:
+        raise ValueError("Exact maintenance confirmation required.")
+
+
+def _maintenance_profiles():
+    return {"items": [{"profile": "romm", "enabled": _maintenance_enabled("romm"),
+                       "source_image": _ROMM_OLD_IMAGE, "target_image": _ROMM_NEW_IMAGE,
+                       "database_image": _ROMM_DB_IMAGE,
+                       "backup_confirmation": "backup:romm",
+                       "update_confirmation": "update:romm:5.4.1:5.5.1"}],
+            "coverage": "Reviewed immutable maintenance targets; enabled is not execution readiness."}
+
+
+def _utc_now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc)
+
+
+def _utc_parse(value):
+    from datetime import datetime, timezone
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return stamp.astimezone(timezone.utc) if stamp.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _maint_path(operation):
+    if operation not in ("backup", "update"):
+        raise ValueError("Unknown maintenance operation.")
+    return _MAINT_DIR / ("romm-maintenance-" + operation + ".json")
+
+
+def _maint_record(operation):
+    path = _maint_path(operation)
+    if not path.exists():
+        return None
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 16384:
+            raise ValueError()
+        record = json.loads(path.read_text(encoding="utf-8"))
+        expected = "cronjob.run" if operation == "backup" else "app.update"
+        if (not isinstance(record, dict) or record.get("profile") != "romm"
+                or record.get("operation") != operation or record.get("method") != expected
+                or _utc_parse(record.get("submitted_at")) is None
+                or (operation == "backup" and (type(record.get("target")) is not int or record["target"] < 1))
+                or (operation == "update" and record.get("target") != "romm")
+                or (record.get("job_id") is not None and
+                    (type(record["job_id"]) is not int or record["job_id"] < 1))):
+            raise ValueError()
+        return record
+    except (OSError, ValueError, TypeError):
+        raise RuntimeError("Maintenance receipt invalid; inspect locally before retry.") from None
+
+
+def _maint_save(operation, record):
+    # Atomic durable receipt, written before submission and immediately
+    # after receiving the job ID. Unknown outcomes never automatically replay.
+    path = _maint_path(operation)
+    tmp = path.with_name(path.name + "." + secrets.token_hex(8) + ".tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(record, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise RuntimeError("Cannot persist maintenance receipt; inspect before retry.") from None
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+async def _maintenance_job(record):
+    if record is None:
+        return {"state": "NOT_STARTED"}
+    jid = record.get("job_id")
+    if jid is None:
+        return {"state": "SUBMISSION_UNKNOWN", "submitted_at": record["submitted_at"]}
+    # Job visibility can depend on credentials; use the same admin identity,
+    # never return raw job arguments, exception strings or result payloads.
+    try:
+        async with asyncio.timeout(20):
+            async with _ADMIN_SESSION.use(_write_credentials()) as session:
+                rows = await session.call("core.get_jobs", [[["id", "=", jid]], {"limit": 2}])
+    except (RuntimeError, ValueError, TimeoutError, OSError, WebSocketException):
+        return {"job_id": jid, "state": "UNAVAILABLE", "submitted_at": record["submitted_at"]}
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return {"job_id": jid, "state": "UNKNOWN", "submitted_at": record["submitted_at"]}
+    row = rows[0]
+    args = row.get("arguments")
+    if (row.get("id") != jid or row.get("method") != record["method"]
+            or not isinstance(args, list) or not args or args[0] != record["target"]):
+        return {"job_id": jid, "state": "IDENTITY_UNVERIFIED", "submitted_at": record["submitted_at"]}
+    # TrueNAS returns a serialized datetime or JSON extended $date object.
+    # Refuse to identify an older/reused job ID after a host restart.
+    def job_time(value):
+        from datetime import datetime, timezone
+        if isinstance(value, dict):
+            value = value.get("$date")
+            if type(value) in (int, float):
+                try:
+                    return datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+                except (ValueError, OverflowError, OSError):
+                    return None
+        return _utc_parse(value)
+    started = job_time(row.get("time_started"))
+    submitted = _utc_parse(record["submitted_at"])
+    if started is not None and (started - submitted).total_seconds() < -5:
+        return {"job_id": jid, "state": "IDENTITY_UNVERIFIED", "submitted_at": record["submitted_at"]}
+    state = row.get("state")
+    if state not in ("WAITING", "RUNNING", "SUCCESS", "FAILED", "ABORTED"):
+        state = "UNKNOWN"
+    if state in _MAINT_TERMINAL and started is None:
+        state = "IDENTITY_UNVERIFIED"
+    progress = row.get("progress")
+    percent = progress.get("percent") if isinstance(progress, dict) else None
+    return {"job_id": jid, "state": state, "submitted_at": record["submitted_at"],
+            "percent": percent if type(percent) in (int, float) and 0 <= percent <= 100 else None}
+
+
+async def _safe_romm_backup_job():
+    # Identify the existing reviewed owner-installed root helper by exact
+    # command grammar and canonical protected path. Never accept a cron ID
+    # or command from the caller, and never print the live command.
+    rows = await _read("cronjob.query", [[], {"limit": 101}])
+    if not isinstance(rows, list) or len(rows) >= 101:
+        raise RuntimeError("Cron inventory incomplete.")
+    matches = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("user") != "root" or row.get("enabled") is not True:
+            continue
+        command = row.get("command")
+        if not isinstance(command, str) or len(command) > 512:
+            continue
+        match = re.fullmatch(r"/usr/bin/python3 -I (/mnt/Backup/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*romm_db_backup\.py) backup", command)
+        if not match or type(row.get("id")) is not int or row["id"] < 1:
+            continue
+        path = Path(match[1])
+        # Verify script and every ancestor on the NAS. A root-owned file in
+        # a writable directory is not trusted. Do not follow links.
+        safe = True
+        for item in (path, *path.parents):
+            info = await _read("filesystem.stat", [str(item)])
+            if (not isinstance(info, dict) or info.get("realpath") != str(item)
+                    or info.get("uid") != 0 or info.get("acl") is not False
+                    or type(info.get("mode")) is not int or info["mode"] & 0o022
+                    or info.get("type") != ("FILE" if item == path else "DIRECTORY")
+                    or (item == path and (info.get("is_mountpoint") is not False
+                        or type(info.get("size")) is not int or info["size"] <= 0))):
+                safe = False
+                break
+        if safe:
+            matches.append((row["id"], command))
+    if len(matches) != 1:
+        raise RuntimeError("Exactly one protected reviewed RomM backup cron job required.")
+    return matches[0]
+
+
+async def _maintenance_backup_evidence(record, status=None):
+    status = status if status is not None else await _maintenance_job(record)
+    evidence = await _db_archive_evidence("romm")
+    stamp = _utc_parse(evidence.get("latest_archive_utc"))
+    submitted = _utc_parse(record.get("submitted_at")) if record else None
+    fresh = bool(status.get("state") == "SUCCESS" and evidence.get("archive_metadata_verified") is True
+                 and stamp is not None and submitted is not None
+                 and submitted <= stamp <= _utc_now()
+                 and (_utc_now() - stamp).total_seconds() <= 7200)
+    return {"job": status, "archive": evidence, "new_archive_within_2h": fresh}
+
+
+async def _maintenance_backup_preflight(profile):
+    enabled = _maintenance_enabled(profile)
+    prior = _maint_record("backup")
+    status = await _maintenance_job(prior)
+    checks = {"prior_attempt_clear": prior is None or status.get("state") == "SUCCESS",
+              "reviewed_cron": False, "database_running": False}
+    job_id = None
+    try:
+        job_id, _ = await _safe_romm_backup_job()
+        checks["reviewed_cron"] = True
+    except (ValueError, RuntimeError, OSError):
+        pass
+    try:
+        app = await _installed_app("romm")
+        details = app.get("active_workloads", {}).get("container_details", [])
+        db = [x for x in details if isinstance(x, dict) and x.get("service_name") == "romm-db"]
+        checks["database_running"] = (len(db) == 1 and db[0].get("image") == _ROMM_DB_IMAGE
+                                      and db[0].get("state") == "running")
+    except (ValueError, RuntimeError, OSError, AttributeError):
+        pass
+    return {"profile": profile, "enabled": enabled, "checks": checks, "cron_id": job_id,
+            "previous_job": status, "preflight_passed": all(checks.values()),
+            "confirmation": "backup:romm",
+            "coverage": "Protected existing helper command and image metadata, not installed script byte verification or restore test."}
+
+
+async def _maintenance_submit(operation, record, params):
+    _maint_save(operation, record)
+    # Only fixed call sites invoke this function. No generic job submission
+    # is exposed; neither ambiguous network errors nor failures are replayed.
+    result = await _admin_rpc(record["method"], params)
+    if type(result) is not int or result < 1:
+        raise RuntimeError("Unexpected maintenance job response; inspect receipt before retry.")
+    record["job_id"] = result
+    _maint_save(operation, record)
+    return {"profile": "romm", "operation": operation, "job_id": result,
+            "state": "SUBMITTED", "coverage": "Accepted job only; use maintenance status to verify completion."}
+
+
+async def _maintenance_run_backup(profile, confirmation):
+    _maintenance_gate(profile, confirmation, "backup:romm")
+    async with _MAINT_LOCK:
+        # Do not start a backup while a prior upgrade is unverified.
+        update = _maint_record("update")
+        if update is not None and (await _maintenance_job(update)).get("state") != "SUCCESS":
+            raise ValueError("Prior update unresolved; inspect before starting another backup.")
+        preflight = await _maintenance_backup_preflight(profile)
+        if not preflight["preflight_passed"]:
+            raise ValueError("Backup preflight incomplete.")
+        job_id, _ = await _safe_romm_backup_job()
+        if job_id != preflight["cron_id"]:
+            raise ValueError("Reviewed cron changed during preflight.")
+        record = {"profile": profile, "operation": "backup", "method": "cronjob.run",
+                  "target": job_id, "submitted_at": _utc_now().isoformat(), "job_id": None}
+        return await _maintenance_submit("backup", record, [job_id, True])
+
+
+async def _romm_update_config():
+    # Compare the full installed Compose privately against the original
+    # immutable reviewed definition. Refuse configuration drift rather than
+    # reconstruct a deployment from partial metadata or return its secrets.
+    import yaml
+    rows = await _read("app.query", [[["id", "=", "romm"]], {"limit": 2,
+        "extra": {"retrieve_config": True, "include_app_schema": False}}])
+    if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+            or rows[0].get("id") != "romm" or rows[0].get("custom_app") is not True
+            or rows[0].get("state") != "RUNNING"):
+        raise ValueError("Expected existing running custom RomM app.")
+    app = rows[0]
+    template = await _pinned_compose(_ROMM_REV, _ROMM_BLOB, "stacks/romm-truenas/docker-compose.yml")
+    try:
+        expected = yaml.safe_load(_render_romm(template, _catalog_bind()))
+    except (yaml.YAMLError, ValueError):
+        raise RuntimeError("Reviewed Compose could not be parsed.") from None
+    if (not isinstance(expected, dict) or app.get("config") != expected
+            or expected.get("services", {}).get("romm", {}).get("image") != _ROMM_OLD_IMAGE
+            or expected.get("services", {}).get("romm-db", {}).get("image") != _ROMM_DB_IMAGE):
+        raise ValueError("Installed Compose differs from reviewed source; no update submitted.")
+    details = app.get("active_workloads", {}).get("container_details")
+    if not isinstance(details, list) or len(details) != 2 or any(not isinstance(x, dict) for x in details):
+        raise ValueError("Unexpected runtime services.")
+    runtime = {x.get("service_name"): x for x in details}
+    if set(runtime) != {"romm", "romm-db"}:
+        raise ValueError("Unexpected runtime services.")
+    for service, image in (("romm", _ROMM_OLD_IMAGE), ("romm-db", _ROMM_DB_IMAGE)):
+        row = runtime[service]
+        if row.get("image") != image or row.get("state") != "running":
+            raise ValueError("Runtime image or state differs from reviewed source.")
+        mounts = row.get("volume_mounts")
+        if not isinstance(mounts, list) or any(not isinstance(x, dict) for x in mounts):
+            raise ValueError("Runtime mount inventory unavailable.")
+        actual = {(x.get("source"), x.get("destination")) for x in mounts if x.get("type") == "bind"}
+        intended = {(x["source"], x["target"]) for x in expected["services"][service]["volumes"]}
+        if actual != intended or any(x.get("type") not in ("bind", "volume")
+                or (x.get("type") == "volume" and (service != "romm" or x.get("destination") != "/romm"))
+                for x in mounts):
+            raise ValueError("Runtime mounts differ from reviewed source.")
+    # Construct the update from reviewed config, not arbitrary live config.
+    # Only the one pinned image field is changed; MariaDB and all host paths,
+    # bind address, env_file definitions and network settings are identical.
+    expected["services"]["romm"]["image"] = _ROMM_NEW_IMAGE
+    return expected
+
+
+def _romm_snapshot_datasets():
+    return (_ROMM_ROOT, *(_ROMM_ROOT + "/" + child for child in _ROMM_CHILDREN), _QBIT_ROOT)
+
+
+async def _maintenance_update_preflight(profile):
+    enabled = _maintenance_enabled(profile)
+    previous = _maint_record("update")
+    backup = await _maintenance_backup_evidence(_maint_record("backup"))
+    checks = {"no_prior_update": previous is None, "fresh_completed_backup": backup["new_archive_within_2h"],
+              "exact_compose_and_runtime": False, "snapshot_datasets_accessible": False}
+    try:
+        await _romm_update_config()
+        checks["exact_compose_and_runtime"] = True
+    except (ValueError, RuntimeError, OSError, AttributeError, KeyError, TypeError):
+        pass
+    try:
+        for dataset in _romm_snapshot_datasets():
+            await _exact_dataset(dataset)
+        checks["snapshot_datasets_accessible"] = True
+    except (ValueError, RuntimeError, OSError):
+        pass
+    return {"profile": profile, "enabled": enabled, "checks": checks,
+            "backup": backup, "source_image": _ROMM_OLD_IMAGE, "target_image": _ROMM_NEW_IMAGE,
+            "database_image": _ROMM_DB_IMAGE, "preflight_passed": all(checks.values()),
+            "confirmation": "update:romm:5.4.1:5.5.1",
+            "coverage": "Readiness only; private env/config migration compatibility and restore testing require separate verification. TrueNAS may recreate the unchanged database container."}
+
+
+async def _maintenance_snapshot(dataset, name):
+    if dataset not in _romm_snapshot_datasets() or not re.fullmatch(r"before-romm-551-[0-9]{8}T[0-9]{12}Z", name):
+        raise ValueError("Unreviewed maintenance snapshot target.")
+    await _exact_dataset(dataset)
+    ident = dataset + "@" + name
+    result = await _admin_rpc("pool.snapshot.create", [{"dataset": dataset, "name": name, "recursive": False}])
+    rows = await _read("pool.snapshot.query", [[["id", "=", ident]], {"limit": 2}])
+    if (not isinstance(result, dict) or result.get("id") != ident or not isinstance(rows, list)
+            or len(rows) != 1 or not isinstance(rows[0], dict) or rows[0].get("id") != ident):
+        raise RuntimeError("Pre-upgrade snapshot not verified.")
+    return ident
+
+
+async def _maintenance_update(profile, confirmation, release_config_reviewed=False):
+    _maintenance_gate(profile, confirmation, "update:romm:5.4.1:5.5.1")
+    if release_config_reviewed is not True:
+        raise ValueError("Review the upstream 5.5 private env/config changes before submitting.")
+    async with _MAINT_LOCK:
+        preflight = await _maintenance_update_preflight(profile)
+        if not preflight["preflight_passed"]:
+            raise ValueError("Update preflight incomplete.")
+        # Persistent fence covers snapshot preparation as well as submission.
+        stamp = _utc_now()
+        record = {"profile": profile, "operation": "update", "method": "app.update",
+                  "target": "romm", "submitted_at": stamp.isoformat(), "job_id": None,
+                  "snapshots": []}
+        _maint_save("update", record)
+        name = "before-romm-551-" + stamp.strftime("%Y%m%dT%H%M%S%fZ")
+        for dataset in _romm_snapshot_datasets():
+            record["snapshots"].append(await _maintenance_snapshot(dataset, name))
+            _maint_save("update", record)
+        config = await _romm_update_config()
+        if not (await _maintenance_backup_evidence(_maint_record("backup")))["new_archive_within_2h"]:
+            raise ValueError("Backup evidence changed before update.")
+        record["submitted_at"] = _utc_now().isoformat()
+        return await _maintenance_submit("update", record, ["romm", {"custom_compose_config": config}])
+
+
+async def _maintenance_status(profile):
+    _maintenance_enabled(profile)
+    backup = _maint_record("backup")
+    update = _maint_record("update")
+    result = {"profile": profile, "backup": await _maintenance_backup_evidence(backup),
+              "update": await _maintenance_job(update),
+              "snapshot_count": len(update.get("snapshots", [])) if update else 0,
+              "coverage": "Tracked jobs and runtime image evidence; no raw logs, restore or application functional proof."}
+    try:
+        runtime = await _app_containers("romm")
+        rows = runtime.get("items", [])
+        result["runtime"] = [{"service": x.get("service_name"), "image": x.get("image"),
+                              "state": x.get("state")} for x in rows if isinstance(x, dict)
+                             and x.get("service_name") in ("romm", "romm-db")]
+        result["target_running"] = (len(rows) == 2 and
+            {(x.get("service"), x.get("image"), x.get("state")) for x in result["runtime"]} ==
+            {("romm", _ROMM_NEW_IMAGE, "running"), ("romm-db", _ROMM_DB_IMAGE, "running")})
+    except (RuntimeError, ValueError, OSError):
+        result["target_running"] = None
+    return result
+
+
 def _vm_device_projection(raw, vm_id):
     if not isinstance(raw, list) or len(raw) != 1 or not isinstance(raw[0], dict) or raw[0].get("id") != vm_id:
         raise RuntimeError("VM not found or unexpected inventory.")
@@ -2336,3 +2728,33 @@ def register(mcp):
     async def truenas_database_archive_evidence(app: str):
         """Check latest production Semaphore or RomM dump metadata and filename freshness on independent backup dataset. No contents, checksum or restore proof."""
         return await _db_archive_evidence(app)
+
+    @mcp.tool
+    async def truenas_maintenance_profiles():
+        """List reviewed backup and pinned application update profiles and backend enablement."""
+        return _maintenance_profiles()
+
+    @mcp.tool
+    async def truenas_maintenance_backup_preflight(profile: str):
+        """Identify the existing protected reviewed backup helper, without exposing cron commands."""
+        return await _maintenance_backup_preflight(profile)
+
+    @mcp.tool
+    async def truenas_maintenance_run_backup(profile: str, confirmation: str):
+        """Run one enabled reviewed existing backup job; no caller-supplied commands or cron IDs."""
+        return await _maintenance_run_backup(profile, confirmation)
+
+    @mcp.tool
+    async def truenas_maintenance_update_preflight(profile: str):
+        """Verify exact current Compose, pinned images, fresh tracked backup and snapshot destinations."""
+        return await _maintenance_update_preflight(profile)
+
+    @mcp.tool
+    async def truenas_maintenance_update(profile: str, confirmation: str, release_config_reviewed: bool = False):
+        """Snapshot fixed datasets and update one reviewed pinned application image. Requires release configuration review; no arbitrary YAML or database upgrade."""
+        return await _maintenance_update(profile, confirmation, release_config_reviewed)
+
+    @mcp.tool
+    async def truenas_maintenance_status(profile: str):
+        """Check tracked maintenance job outcome, new archive evidence and running image versions."""
+        return await _maintenance_status(profile)
