@@ -218,3 +218,7 @@ separately. Installed script integrity, release configuration compatibility,
 archive restore and application function are not established by metadata.
 No production update or backup invocation has been performed by this source
 change. Extend reviewed profiles rather than expose generic admin execution.
+
+
+### RomM maintenance live preflight (December 7, 2026)
+Owner deployed PR #63 and refreshed the six maintenance actions. The profile was enabled; exact private Compose and runtime image/mount comparison and snapshot dataset accessibility passed. Backup cron identification failed, so no job or update was submitted. Historical installation used the appdata backup-runner helper and non-isolated Python command; PR #64 (6e66e8f139faa2da5a01443432799916c0873013) matches that fixed reviewed helper and its isolated variant, retains metadata checks, and returns bounded diagnostic codes. CI passed and PR merged. Verify new image publication, deployment and live preflight before executing; no release-specific private config review or fresh tracked backup yet. Existing scheduled backup metadata does not prove restore integrity.
