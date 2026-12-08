@@ -54,7 +54,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
             write.assert_not_awaited()
 
     async def test_backup_helper_identity(self):
-        command = "/usr/bin/python3 -I /mnt/Backup/system/bin/romm_db_backup.py backup"
+        command = "/usr/bin/python3 /mnt/USB_Storage_Space/appdata/backup-runner/romm_db_backup.py backup"
         row = {"id": 3, "enabled": True, "user": "root", "command": command}
         async def read(method, params):
             if method == "cronjob.query":
@@ -66,14 +66,17 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
                     "size": 100, "is_mountpoint": False}
         with patch.object(tn, "_read", side_effect=read):
             self.assertEqual((await tn._safe_romm_backup_job())[0], 3)
-            for bad in (command + "; id", command.replace("/mnt/Backup/", "/tmp/"),
-                        command.replace("/bin/", "/../"), command.replace(" backup", " restore")):
+            row["command"] = command.replace("/usr/bin/python3 ", "/usr/bin/python3 -I ")
+            self.assertEqual((await tn._safe_romm_backup_job())[0], 3)
+            row["command"] = command
+            for bad in (command + "; id", command.replace("/mnt/USB_Storage_Space/", "/tmp/"),
+                        command.replace("/backup-runner/", "/../"), command.replace(" backup", " restore")):
                 row["command"] = bad
                 with self.assertRaises(RuntimeError):
                     await tn._safe_romm_backup_job()
             row["command"] = command
             row["user"] = "other"
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "REVIEWED_ENABLED_ROOT_CRON_NOT_FOUND"):
                 await tn._safe_romm_backup_job()
 
     async def test_backup_submission_and_unknown_fence(self):
