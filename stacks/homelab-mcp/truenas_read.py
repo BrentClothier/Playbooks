@@ -2035,6 +2035,8 @@ def _maint_record(operation):
                 or _utc_parse(record.get("submitted_at")) is None
                 or (operation == "backup" and (type(record.get("target")) is not int or record["target"] < 1))
                 or (operation == "update" and record.get("target") != "romm")
+                or (record.get("terminal_state") is not None and record["terminal_state"] not in _MAINT_TERMINAL)
+                or (record.get("terminal_state") is not None and record.get("job_id") is None)
                 or (record.get("job_id") is not None and
                     (type(record["job_id"]) is not int or record["job_id"] < 1))):
             raise ValueError()
@@ -2072,6 +2074,9 @@ async def _maintenance_job(record):
     jid = record.get("job_id")
     if jid is None:
         return {"state": "SUBMISSION_UNKNOWN", "submitted_at": record["submitted_at"]}
+    if record.get("terminal_state") in _MAINT_TERMINAL:
+        return {"job_id": jid, "state": record["terminal_state"],
+                "submitted_at": record["submitted_at"], "recorded_terminal": True}
     # Job visibility can depend on credentials; use the same admin identity,
     # never return raw job arguments, exception strings or result payloads.
     try:
@@ -2108,6 +2113,11 @@ async def _maintenance_job(record):
         state = "UNKNOWN"
     if state in _MAINT_TERMINAL and started is None:
         state = "IDENTITY_UNVERIFIED"
+    if state in _MAINT_TERMINAL and record.get("operation") in ("backup", "update"):
+        operation = record["operation"]
+        current = _maint_record(operation)
+        if current == record:
+            _maint_save(operation, {**record, "terminal_state": state})
     progress = row.get("progress")
     percent = progress.get("percent") if isinstance(progress, dict) else None
     return {"job_id": jid, "state": state, "submitted_at": record["submitted_at"],
@@ -2740,7 +2750,8 @@ def register(mcp):
     @mcp.tool
     async def truenas_maintenance_backup_preflight(profile: str):
         """Identify the existing protected reviewed backup helper, without exposing cron commands."""
-        return await _maintenance_backup_preflight(profile)
+        async with _MAINT_LOCK:
+            return await _maintenance_backup_preflight(profile)
 
     @mcp.tool
     async def truenas_maintenance_run_backup(profile: str, confirmation: str):
@@ -2750,7 +2761,8 @@ def register(mcp):
     @mcp.tool
     async def truenas_maintenance_update_preflight(profile: str):
         """Verify exact current Compose, pinned images, fresh tracked backup and snapshot destinations."""
-        return await _maintenance_update_preflight(profile)
+        async with _MAINT_LOCK:
+            return await _maintenance_update_preflight(profile)
 
     @mcp.tool
     async def truenas_maintenance_update(profile: str, confirmation: str, release_config_reviewed: bool = False):
@@ -2760,4 +2772,5 @@ def register(mcp):
     @mcp.tool
     async def truenas_maintenance_status(profile: str):
         """Check tracked maintenance job outcome, new archive evidence and running image versions."""
-        return await _maintenance_status(profile)
+        async with _MAINT_LOCK:
+            return await _maintenance_status(profile)
