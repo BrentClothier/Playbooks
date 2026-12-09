@@ -135,5 +135,48 @@ class ArchiveTests(unittest.TestCase):
             self.assertEqual(list(dest.iterdir()), [])
 
 
+
+class CronNotificationTests(unittest.TestCase):
+    def test_backup_result_streams_and_exit_status(self):
+        import contextlib
+        import importlib
+        import io
+        import sys
+
+        for app in ("semaphore", "romm", "authentik", "mealie"):
+            helper = importlib.import_module(app + "_db_backup")
+            for failure in (False, True):
+                with self.subTest(app=app, failure=failure):
+                    out, err = io.StringIO(), io.StringIO()
+                    result = {"operation": app + "-db-backup", "passed": True, "bytes": 100}
+                    options = ({"side_effect": ValueError("PRIVATE DETAIL")}
+                               if failure else {"return_value": result})
+                    with patch.object(sys, "argv", ["helper", "backup"]), \
+                            patch.object(helper, "backup", **options), \
+                            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        status = helper.main()
+                    self.assertEqual(status, 1 if failure else 0)
+                    if failure:
+                        self.assertEqual(out.getvalue(), "")
+                        payload = json.loads(err.getvalue())
+                        self.assertFalse(payload["passed"])
+                        self.assertNotIn("PRIVATE DETAIL", err.getvalue())
+                    else:
+                        self.assertEqual(err.getvalue(), "")
+                        payload = json.loads(out.getvalue())
+                        self.assertEqual(payload, result)
+                    self.assertEqual(payload["operation"], app + "-db-backup")
+
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(app=app, invocation="invalid"), \
+                    patch.object(sys, "argv", ["helper", "invalid"]), \
+                    patch.object(helper, "backup") as backup, \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(helper.main(), 2)
+                backup.assert_not_called()
+                self.assertEqual(out.getvalue(), "")
+                self.assertFalse(json.loads(err.getvalue())["passed"])
+
+
 if __name__ == "__main__":
     unittest.main()
