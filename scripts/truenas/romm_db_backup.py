@@ -134,13 +134,17 @@ def backup():
 
 def main():
     if sys.argv[1:] != ["backup"]:
+        print(json.dumps({"operation": "romm-db-backup", "passed": False,
+                          "error": "Invalid backup invocation."}, sort_keys=True), file=sys.stderr)
         return 2
     try:
         result = backup()
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         result = {"operation": "romm-db-backup", "passed": False,
                   "error": "Local preflight, dump or dump validation failed."}
-    print(json.dumps(result, sort_keys=True))
+    # TrueNAS cron can suppress successful stdout while mailing failure stderr.
+    print(json.dumps(result, sort_keys=True),
+          file=sys.stdout if result["passed"] else sys.stderr)
     return 0 if result["passed"] else 1
 
 
