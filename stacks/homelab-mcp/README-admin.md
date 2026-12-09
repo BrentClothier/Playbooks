@@ -282,3 +282,27 @@ Install the updated weekly script and verify a manual run before deploying
 the MCP image and refreshing the new action. Do not change existing cron
 or automatically redeploy the active tunnel. Compare all four live results
 to the private owner-run output before updating Health Watch.
+
+### Reviewed RomM 5.5.1 to 5.5.2 maintenance (supersedes 5.5.1 profile above)
+
+The existing romm profile now targets only 5.5.1 to 5.5.2. Upstream
+https://github.com/rommapp/romm/releases/tag/5.5.2 includes migration
+collation, scan memory, firmware and metadata fixes. Docker Hub
+5.5.2 multi-platform index digest is
+sha256:2a25d29b01e74189b6d64565a9a71ca4c5bd578a2acf45abdc13477599da7076
+(also published in upstream GHCR). Keep MariaDB 13.0.2 exact pin.
+The current Compose must match the original immutable source with only
+the previously reviewed 5.5.1 application image substitution, including
+runtime mounts and service state. Review private env/config locally; no
+secrets returned. Confirm backup:romm:5.5.2 for a new tracked backup,
+then update:romm:5.5.1:5.5.2 with release_config_reviewed=true after fresh
+backup and preflight. Five fixed snapshots use before-romm-552 names.
+Separate release-specific receipt files preserve the prior release's
+receipts; any present prior receipt must be valid and terminal SUCCESS.
+Never reset ambiguous receipts or reuse an older backup authorization.
+No broadened credentials or write methods. Source review, CI, owner
+deployment, live backup and update job status and functional checks are
+separate gates. Application downgrade alone is not DB rollback; never
+automatically roll back shared datasets. The backup helper continues to
+require the same MariaDB version and mounts. See storage_backups KB
+for isolated restore evidence, which is not full app recovery.
