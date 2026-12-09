@@ -131,7 +131,7 @@ No arbitrary YAML, path, revision, upgrade or overwrite is accepted. Do not
 enable create flags for already installed applications. New applications require
 reviewed code, a pinned Compose definition and application-specific preflight.
 
-The database archive evidence action checks only fixed Semaphore/RomM backup
+The database archive evidence action checks only fixed Semaphore, RomM, Authentik and Mealie backup
 directories under the independent Backup/system dataset. It returns bounded
 latest archive filename timestamp, size, privacy metadata and freshness, with
 no contents or raw paths. The 36-hour threshold is a daily-backup monitoring
