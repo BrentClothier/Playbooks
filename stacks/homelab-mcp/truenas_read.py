@@ -2110,6 +2110,117 @@ async def _db_archive_evidence(app):
 
 
 
+
+_RESTORE_ROOT = "/mnt/Backup/system/database-restore-evidence"
+_RESTORE_STAMP = r"[0-9]{8}T[0-9]{12}Z"
+_RESTORE_STATES = ("RESTORE_VERIFIED", "MEMORY_PREFLIGHT_BLOCKED", "RESTORE_FAILED",
+                   "HELPER_FAILED", "INVALID_RESULT", "SCRATCH_PRESENT")
+_RESTORE_MARKER = re.compile(
+    r"(semaphore|romm|authentik|mealie)--(latest|last-success)--("
+    + "|".join(_RESTORE_STATES) + r")--(" + _RESTORE_STAMP
+    + r")--(" + _RESTORE_STAMP + r"|none)\.evidence")
+
+
+def _restore_marker_parse(name, now):
+    from datetime import datetime, timezone
+    match = _RESTORE_MARKER.fullmatch(name) if isinstance(name, str) else None
+    if not match:
+        raise ValueError("Unrecognized restore evidence marker.")
+    app, slot, state, checked, archive = match.groups()
+    def parse(value):
+        return datetime.strptime(value, "%Y%m%dT%H%M%S%fZ").replace(tzinfo=timezone.utc)
+    checked = parse(checked)
+    archive = None if archive == "none" else parse(archive)
+    if (checked > now or (state == "RESTORE_VERIFIED") != (archive is not None)
+            or (archive is not None and archive > checked)
+            or (slot == "last-success" and state != "RESTORE_VERIFIED")):
+        raise ValueError("Inconsistent restore marker.")
+    return app, slot, {"state": state, "checked_at_utc": checked.isoformat(),
+                       "archive_utc": archive.isoformat() if archive else None,
+                       "age_hours": round((now - checked).total_seconds() / 3600, 2)}
+
+
+def _restore_private_stat(row, path, mount_id, kind, size=None):
+    if (not isinstance(row, dict) or row.get("realpath") != path
+            or row.get("type") != kind or row.get("is_mountpoint") is not False
+            or row.get("uid") != 0 or row.get("acl") is not False
+            or row.get("mount_id") != mount_id or type(row.get("mode")) is not int
+            or row["mode"] & 0o077 or row["mode"] & (0o700 if kind == "DIRECTORY" else 0o600)
+            != (0o700 if kind == "DIRECTORY" else 0o600)):
+        raise ValueError("Private restore evidence metadata not verified.")
+    if kind == "FILE" and (row.get("nlink") != 1 or type(row.get("size")) is not int
+            or not 0 < row["size"] <= 16384 or (size is not None and row["size"] != size)
+            or type(row.get("mtime")) not in (int, float) or not math.isfinite(row["mtime"])):
+        raise ValueError("Invalid restore evidence file metadata.")
+    return row
+
+
+async def _db_restore_evidence(app):
+    from datetime import datetime, timezone
+    if not isinstance(app, str) or app not in _DB_ARCHIVES:
+        raise ValueError("Expected semaphore, romm, authentik or mealie.")
+    now = datetime.now(timezone.utc)
+    base = {"app": app, "observed_at": now.isoformat(), "evidence_metadata_verified": False,
+            "latest_attempt": None, "last_success": None, "last_success_within_8d": None,
+            "scheduled_execution_verified": False, "application_tested": False,
+            "grants_tested": False,
+            "coverage": "Owner-run restore result markers and matching private report metadata only; no file contents or independently executed restore."}
+    try:
+        async with asyncio.timeout(45):
+            await _dataset_root_stat("Backup/system")
+            root = await _read("filesystem.stat", ["/mnt/Backup/system"])
+            if (not isinstance(root, dict) or root.get("realpath") != "/mnt/Backup/system"
+                    or root.get("is_mountpoint") is not True
+                    or type(root.get("mount_id")) is not int):
+                raise ValueError("Backup mount not verified.")
+            mount_id = root["mount_id"]
+            markers = _RESTORE_ROOT + "/markers"
+            for path in (_RESTORE_ROOT, markers):
+                _restore_private_stat(await _read("filesystem.stat", [path]), path, mount_id, "DIRECTORY")
+            async def listing():
+                rows = await _read("filesystem.listdir", [markers, [], {"limit": 17, "select": ["name", "type"]}])
+                if not isinstance(rows, list) or len(rows) >= 17:
+                    raise ValueError("Marker inventory incomplete.")
+                names = {}
+                for row in rows:
+                    if not isinstance(row, dict) or row.get("type") != "FILE":
+                        raise ValueError("Unexpected marker entry.")
+                    name = row.get("name")
+                    owner, slot, record = _restore_marker_parse(name, now)
+                    key = owner, slot
+                    if key in names:
+                        raise ValueError("Duplicate evidence slot.")
+                    names[key] = (name, record)
+                return names
+            before = await listing()
+            found = {}
+            for slot in ("latest", "last-success"):
+                pair = before.get((app, slot))
+                if pair is None:
+                    continue
+                name, record = pair
+                path = markers + "/" + name
+                mark = _restore_private_stat(await _read("filesystem.stat", [path]), path, mount_id, "FILE", 2)
+                report = _RESTORE_ROOT + "/" + app + "-" + slot + ".json"
+                info = _restore_private_stat(await _read("filesystem.stat", [report]), report, mount_id, "FILE")
+                if mark["mtime"] != info["mtime"]:
+                    raise ValueError("Marker/report publication mismatch.")
+                found[slot] = record
+            if await listing() != before:
+                raise ValueError("Marker inventory changed during observation.")
+            latest, success = found.get("latest"), found.get("last-success")
+            if not latest:
+                return {**base, "state": "NO_LATEST_EVIDENCE"}
+            if (latest["state"] == "RESTORE_VERIFIED" and latest != success
+                    or success and success["checked_at_utc"] > latest["checked_at_utc"]):
+                raise ValueError("Latest and last success inconsistent.")
+            return {**base, "state": "METADATA_VERIFIED", "evidence_metadata_verified": True,
+                    "latest_attempt": latest, "last_success": success,
+                    "last_success_within_8d": success["age_hours"] <= 192 if success else None}
+    except (RuntimeError, ValueError, OSError, TimeoutError, WebSocketException):
+        return {**base, "state": "UNAVAILABLE_OR_INCONSISTENT"}
+
+
 # Reviewed maintenance profiles. No client-provided commands, cron IDs,
 # paths, Compose, versions or digests; extend the registry through review.
 _ROMM_OLD_IMAGE = "rommapp/romm:5.4.1@sha256:923a808be529a834a171b3e045821aeb7e2851f4b6fc9514076785b68a9142f6"
@@ -2900,6 +3011,11 @@ def register(mcp):
     async def truenas_database_archive_evidence(app: str):
         """Check latest production Semaphore, RomM, Authentik or Mealie dump metadata and filename freshness on independent backup dataset. No contents, checksum or restore proof."""
         return await _db_archive_evidence(app)
+
+    @mcp.tool
+    async def truenas_database_restore_evidence(app: str):
+        """Read fixed restore outcome and last success marker metadata for one supported app. No file contents or restore execution."""
+        return await _db_restore_evidence(app)
 
     @mcp.tool
     async def truenas_maintenance_profiles():
