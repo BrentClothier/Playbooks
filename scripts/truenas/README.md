@@ -80,3 +80,38 @@ whole-host disaster recovery. Unit tests cover selection, isolation guards,
 and failure handling; real image entrypoint compatibility and production
 archive restore success require live owner-run tests. Do not authorize
 pruning or migration from CI success alone.
+
+
+## Weekly restore verification runner
+
+After all four isolated manual restores pass, install reviewed
+database_restore_weekly.py beside the exact reviewed restore verifier in
+/mnt/Backup/system. Run as root using isolated Python:
+
+```sh
+/usr/bin/python3 -I /mnt/Backup/system/database_restore_weekly.py weekly
+```
+
+The wrapper checks the installed verifier's reviewed Git blob identity,
+serializes weekly runs, keeps the existing 4 GiB memory safeguard, and
+retries only memory preflight blocks, after 60 and 180 seconds. It checks for
+leftover labeled scratch containers before and after tests, blocks further
+restore attempts if one remains, and never automatically removes an
+unknown container. It continues independent app checks after ordinary
+failures. Only reviewed sanitized result fields are persisted atomically
+in private database-restore-evidence/{app}-latest.json and
+{app}-last-success.json. A failed attempt does not overwrite last-success.
+These are separate files, not a single transactional record; a crash may
+leave latest and last-success from different attempts. No archive deletion,
+production modification, or independent recovery proof is implied.
+The runner uses the verifier's internal timeouts rather than killing its
+parent mid-cleanup. Review the pinned helper identity when updating it.
+
+After a successful manual wrapper test, owner may configure one native
+TrueNAS cron job for Sunday 07:00 local, root, command as above, hide
+successful stdout and expose failure stderr. Verify actual schedule,
+time zone, no duplicate, first scheduled execution, email delivery and
+evidence independently. Health Watch can verify schedule metadata now;
+it cannot yet read these fixed evidence files or prove weekly execution.
+A follow-up bounded read-only evidence action is required before claiming
+that coverage. No generic file reads or new write grant.
