@@ -724,9 +724,11 @@ def _snapshot(row):
 
 
 
-# A single bounded inventory avoids offset drift and thousands of MCP records.
-# The existing read session imposes a 30-second deadline and 8 MiB frame cap.
+# TrueNAS QueryOptions.limit is at most 10,000. Use smaller ordered
+# pages and independent count checks, never an unbounded result frame.
 _SNAPSHOT_SUMMARY_LIMIT = 20000
+_SNAPSHOT_SUMMARY_PAGE = 5000
+_SNAPSHOT_SUMMARY_TIMEOUT = 90
 
 
 def _snapshot_number(row, key):
@@ -804,14 +806,53 @@ def _snapshot_summary_rows(rows, now, limit):
                         "or dataset usedbysnapshots. Age does not establish expiration policy."}
 
 
+async def _snapshot_inventory_count():
+    result = await _read("pool.snapshot.query", [[], {
+        "count": True, "extra": {"properties": []},
+    }])
+    if type(result) is not int or result < 0:
+        raise RuntimeError("Unexpected snapshot count response.")
+    return result
+
+
+async def _snapshot_summary_inventory():
+    before = await _snapshot_inventory_count()
+    target = min(before, _SNAPSHOT_SUMMARY_LIMIT)
+    rows = []
+    last_id = None
+    while len(rows) < target:
+        size = min(_SNAPSHOT_SUMMARY_PAGE, target - len(rows))
+        page = await _read("pool.snapshot.query", [[], {
+            "limit": size, "offset": len(rows), "order_by": ["id"],
+            "extra": {"properties": ["creation", "used"]},
+        }])
+        if not isinstance(page, list) or len(page) != size:
+            raise RuntimeError("Snapshot inventory changed or page incomplete; no total verified.")
+        for row in page:
+            ident = row.get("id") if isinstance(row, dict) else None
+            if not isinstance(ident, str) or (last_id is not None and ident <= last_id):
+                raise RuntimeError("Snapshot inventory order or uniqueness changed; no total verified.")
+            last_id = ident
+        rows.extend(page)
+    after = await _snapshot_inventory_count()
+    if after != before:
+        raise RuntimeError("Snapshot count changed during scan; no total verified.")
+    return rows, before
+
+
 async def _snapshot_summary():
     now = time.time()
-    rows = await _read("pool.snapshot.query", [[], {
-        "limit": _SNAPSHOT_SUMMARY_LIMIT + 1,
-        "select": ["id", "properties"],
-        "extra": {"properties": ["creation", "used"]},
-    }])
+    try:
+        async with asyncio.timeout(_SNAPSHOT_SUMMARY_TIMEOUT):
+            rows, reported_count = await _snapshot_summary_inventory()
+    except TimeoutError:
+        raise RuntimeError("Snapshot inventory scan exceeded its time budget.") from None
     out = _snapshot_summary_rows(rows, now, _SNAPSHOT_SUMMARY_LIMIT)
+    out["inventory_complete"] = reported_count <= _SNAPSHOT_SUMMARY_LIMIT
+    out["total_snapshot_count"] = reported_count if out["inventory_complete"] else None
+    out["api_count_before_and_after"] = reported_count
+    out["coverage"] += (" Ordered paginated scan with matching counts before and after; "
+                        "not an atomic ZFS inventory. Equal-count concurrent changes may escape detection.")
     out["observed_at_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
     try:
         alerts = await _read("alert.list")
