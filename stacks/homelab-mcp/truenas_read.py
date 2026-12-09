@@ -2223,8 +2223,9 @@ async def _db_restore_evidence(app):
 
 # Reviewed maintenance profiles. No client-provided commands, cron IDs,
 # paths, Compose, versions or digests; extend the registry through review.
-_ROMM_OLD_IMAGE = "rommapp/romm:5.4.1@sha256:923a808be529a834a171b3e045821aeb7e2851f4b6fc9514076785b68a9142f6"
-_ROMM_NEW_IMAGE = "rommapp/romm:5.5.1@sha256:9cf791699654b73f94de5bb4d2433561023f2038738e9b484fe531a54980264b"
+_ROMM_ORIGINAL_IMAGE = "rommapp/romm:5.4.1@sha256:923a808be529a834a171b3e045821aeb7e2851f4b6fc9514076785b68a9142f6"
+_ROMM_OLD_IMAGE = "rommapp/romm:5.5.1@sha256:9cf791699654b73f94de5bb4d2433561023f2038738e9b484fe531a54980264b"
+_ROMM_NEW_IMAGE = "rommapp/romm:5.5.2@sha256:2a25d29b01e74189b6d64565a9a71ca4c5bd578a2acf45abdc13477599da7076"
 _ROMM_DB_IMAGE = "mariadb:13.0.2@sha256:0231965d72f758adea93162ed7be119dfd49f14172c5754ed8c9d49b0f17bbc6"
 _MAINT_DIR = Path("/data")
 _MAINT_LOCK = asyncio.Lock()
@@ -2250,8 +2251,8 @@ def _maintenance_profiles():
     return {"items": [{"profile": "romm", "enabled": _maintenance_enabled("romm"),
                        "source_image": _ROMM_OLD_IMAGE, "target_image": _ROMM_NEW_IMAGE,
                        "database_image": _ROMM_DB_IMAGE,
-                       "backup_confirmation": "backup:romm",
-                       "update_confirmation": "update:romm:5.4.1:5.5.1"}],
+                       "backup_confirmation": "backup:romm:5.5.2",
+                       "update_confirmation": "update:romm:5.5.1:5.5.2"}],
             "coverage": "Reviewed immutable maintenance targets; enabled is not execution readiness."}
 
 
@@ -2274,12 +2275,12 @@ def _utc_parse(value):
 def _maint_path(operation):
     if operation not in ("backup", "update"):
         raise ValueError("Unknown maintenance operation.")
-    return _MAINT_DIR / ("romm-maintenance-" + operation + ".json")
+    return _MAINT_DIR / ("romm-maintenance-552-" + operation + ".json")
 
 
-def _maint_record(operation):
-    path = _maint_path(operation)
-    if not path.exists():
+def _maint_record(operation, *, legacy=False):
+    path = (_MAINT_DIR / ("romm-maintenance-" + operation + ".json")) if legacy else _maint_path(operation)
+    if not path.exists() and not path.is_symlink():
         return None
     try:
         if path.is_symlink() or not path.is_file() or path.stat().st_size > 16384:
@@ -2299,6 +2300,20 @@ def _maint_record(operation):
         return record
     except (OSError, ValueError, TypeError):
         raise RuntimeError("Maintenance receipt invalid; inspect locally before retry.") from None
+
+
+
+def _prior_romm_release_clear():
+    # Preserve previous release receipts; never ignore an ambiguous or failed
+    # operation just because a new release has a different receipt filename.
+    try:
+        for operation in ("backup", "update"):
+            record = _maint_record(operation, legacy=True)
+            if record is not None and record.get("terminal_state") != "SUCCESS":
+                return False
+        return True
+    except (RuntimeError, ValueError, OSError):
+        return False
 
 
 def _maint_save(operation, record):
@@ -2439,7 +2454,8 @@ async def _maintenance_backup_preflight(profile):
     enabled = _maintenance_enabled(profile)
     prior = _maint_record("backup")
     status = await _maintenance_job(prior)
-    checks = {"prior_attempt_clear": prior is None or status.get("state") == "SUCCESS",
+    checks = {"prior_release_clear": _prior_romm_release_clear(),
+              "prior_attempt_clear": prior is None or status.get("state") == "SUCCESS",
               "reviewed_cron": False, "database_running": False}
     job_id = None
     cron_diagnostic = "VERIFIED"
@@ -2461,7 +2477,7 @@ async def _maintenance_backup_preflight(profile):
     return {"profile": profile, "enabled": enabled, "checks": checks, "cron_id": job_id,
             "previous_job": status, "preflight_passed": all(checks.values()),
             "cron_diagnostic": cron_diagnostic,
-            "confirmation": "backup:romm",
+            "confirmation": "backup:romm:5.5.2",
             "coverage": "Protected existing helper command and image metadata, not installed script byte verification or restore test."}
 
 
@@ -2482,7 +2498,7 @@ async def _maintenance_submit(operation, record, params):
 
 
 async def _maintenance_run_backup(profile, confirmation):
-    _maintenance_gate(profile, confirmation, "backup:romm")
+    _maintenance_gate(profile, confirmation, "backup:romm:5.5.2")
     async with _MAINT_LOCK:
         # Do not start a backup while a prior upgrade is unverified.
         update = _maint_record("update")
@@ -2516,9 +2532,13 @@ async def _romm_update_config():
         expected = yaml.safe_load(_render_romm(template, _catalog_bind()))
     except (yaml.YAMLError, ValueError):
         raise RuntimeError("Reviewed Compose could not be parsed.") from None
-    if (not isinstance(expected, dict) or app.get("config") != expected
-            or expected.get("services", {}).get("romm", {}).get("image") != _ROMM_OLD_IMAGE
+    if (not isinstance(expected, dict)
+            or expected.get("services", {}).get("romm", {}).get("image") != _ROMM_ORIGINAL_IMAGE
             or expected.get("services", {}).get("romm-db", {}).get("image") != _ROMM_DB_IMAGE):
+        raise ValueError("Original reviewed Compose differs from expected source; no update submitted.")
+    # The previous reviewed upgrade changed only this application image.
+    expected["services"]["romm"]["image"] = _ROMM_OLD_IMAGE
+    if app.get("config") != expected:
         raise ValueError("Installed Compose differs from reviewed source; no update submitted.")
     details = app.get("active_workloads", {}).get("container_details")
     if not isinstance(details, list) or len(details) != 2 or any(not isinstance(x, dict) for x in details):
@@ -2554,7 +2574,7 @@ async def _maintenance_update_preflight(profile):
     enabled = _maintenance_enabled(profile)
     previous = _maint_record("update")
     backup = await _maintenance_backup_evidence(_maint_record("backup"))
-    checks = {"no_prior_update": previous is None, "fresh_completed_backup": backup["new_archive_within_2h"],
+    checks = {"prior_release_clear": _prior_romm_release_clear(), "no_prior_update": previous is None, "fresh_completed_backup": backup["new_archive_within_2h"],
               "exact_compose_and_runtime": False, "snapshot_datasets_accessible": False}
     try:
         await _romm_update_config()
@@ -2570,12 +2590,12 @@ async def _maintenance_update_preflight(profile):
     return {"profile": profile, "enabled": enabled, "checks": checks,
             "backup": backup, "source_image": _ROMM_OLD_IMAGE, "target_image": _ROMM_NEW_IMAGE,
             "database_image": _ROMM_DB_IMAGE, "preflight_passed": all(checks.values()),
-            "confirmation": "update:romm:5.4.1:5.5.1",
+            "confirmation": "update:romm:5.5.1:5.5.2",
             "coverage": "Readiness only; private env/config migration compatibility and restore testing require separate verification. TrueNAS may recreate the unchanged database container."}
 
 
 async def _maintenance_snapshot(dataset, name):
-    if dataset not in _romm_snapshot_datasets() or not re.fullmatch(r"before-romm-551-[0-9]{8}T[0-9]{12}Z", name):
+    if dataset not in _romm_snapshot_datasets() or not re.fullmatch(r"before-romm-552-[0-9]{8}T[0-9]{12}Z", name):
         raise ValueError("Unreviewed maintenance snapshot target.")
     await _exact_dataset(dataset)
     ident = dataset + "@" + name
@@ -2588,9 +2608,9 @@ async def _maintenance_snapshot(dataset, name):
 
 
 async def _maintenance_update(profile, confirmation, release_config_reviewed=False):
-    _maintenance_gate(profile, confirmation, "update:romm:5.4.1:5.5.1")
+    _maintenance_gate(profile, confirmation, "update:romm:5.5.1:5.5.2")
     if release_config_reviewed is not True:
-        raise ValueError("Review the upstream 5.5 private env/config changes before submitting.")
+        raise ValueError("Review upstream 5.5.2 release and private configuration before submitting.")
     async with _MAINT_LOCK:
         preflight = await _maintenance_update_preflight(profile)
         if not preflight["preflight_passed"]:
@@ -2601,7 +2621,7 @@ async def _maintenance_update(profile, confirmation, release_config_reviewed=Fal
                   "target": "romm", "submitted_at": stamp.isoformat(), "job_id": None,
                   "snapshots": []}
         _maint_save("update", record)
-        name = "before-romm-551-" + stamp.strftime("%Y%m%dT%H%M%S%fZ")
+        name = "before-romm-552-" + stamp.strftime("%Y%m%dT%H%M%S%fZ")
         for dataset in _romm_snapshot_datasets():
             record["snapshots"].append(await _maintenance_snapshot(dataset, name))
             _maint_save("update", record)
