@@ -217,12 +217,15 @@ def publish_marker(app, slot, record, revalidate, device):
         revalidate()
         if directory(root, private=True) != identity:
             raise ValueError("Marker directory changed")
+        report = (EVIDENCE / (app + "-" + slot + ".json")).lstat()
+        private_file(report, device)
         if name not in old:
             out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                           0o600, dir_fd=fd)
             with os.fdopen(out, "wb") as stream:
                 stream.write(b"1\n")
                 stream.flush()
+                os.utime(stream.fileno(), ns=(report.st_atime_ns, report.st_mtime_ns))
                 os.fsync(stream.fileno())
         for previous in old:
             if previous != name:
