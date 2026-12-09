@@ -98,12 +98,25 @@ def decode_result(app, code, stdout, stderr):
     return {"app": app, "passed": False, "state": "INVALID_RESULT"}
 
 
+def scratch_clear():
+    # Never clean up an unknown or interrupted container automatically.
+    result = subprocess.run(
+        ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock", "ps", "-a",
+         "--filter", "label=homelab.logical-restore-test", "--format", "{{.ID}}"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env=ENV, check=True, timeout=30)
+    return not result.stdout.strip()
+
+
 def run_app(app, revalidate):
     attempts = 0
     for delay in (0, *RETRY_SECONDS):
         if delay:
             time.sleep(delay)
         revalidate()
+        if not scratch_clear():
+            return {"app": app, "passed": False, "state": "SCRATCH_PRESENT",
+                    "attempts": attempts, "checked_at_utc": now()}
         attempts += 1
         # The verifier has bounded internal operations and owns cleanup.
         # Do not impose an outer kill timeout that could orphan a database.
@@ -112,6 +125,8 @@ def run_app(app, revalidate):
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=ENV, check=False)
         out = decode_result(app, result.returncode, result.stdout, result.stderr)
+        if not scratch_clear():
+            out = {"app": app, "passed": False, "state": "SCRATCH_PRESENT"}
         if out["state"] != "MEMORY_PREFLIGHT_BLOCKED":
             break
     return {**out, "attempts": attempts, "checked_at_utc": now()}
