@@ -1899,6 +1899,8 @@ async def _custom_create(profile, confirmation):
 _DB_ARCHIVES = {
     "semaphore": ("semaphore-db", r"semaphore-([0-9]{8}T[0-9]{12}Z)\.dump"),
     "romm": ("romm-db", r"romm-([0-9]{8}T[0-9]{12}Z)\.sql"),
+    "authentik": ("authentik-db", r"authentik-pg18-([0-9]{8}T[0-9]{12}Z)\.dump"),
+    "mealie": ("mealie-db", r"mealie-pg18-([0-9]{8}T[0-9]{12}Z)\.dump"),
 }
 
 
@@ -1918,7 +1920,7 @@ def _archive_timestamp(name, pattern):
 async def _db_archive_evidence(app):
     from datetime import datetime, timezone
     if not isinstance(app, str) or app not in _DB_ARCHIVES:
-        raise ValueError("Expected semaphore or romm.")
+        raise ValueError("Expected semaphore, romm, authentik or mealie.")
     directory, pattern = _DB_ARCHIVES[app]
     base = "/mnt/Backup/system/" + directory
     now = datetime.now(timezone.utc)
@@ -2748,7 +2750,7 @@ def register(mcp):
 
     @mcp.tool
     async def truenas_database_archive_evidence(app: str):
-        """Check latest production Semaphore or RomM dump metadata and filename freshness on independent backup dataset. No contents, checksum or restore proof."""
+        """Check latest production Semaphore, RomM, Authentik or Mealie dump metadata and filename freshness on independent backup dataset. No contents, checksum or restore proof."""
         return await _db_archive_evidence(app)
 
     @mcp.tool
