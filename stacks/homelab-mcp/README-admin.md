@@ -223,15 +223,22 @@ https://github.com/rommapp/romm/releases/tag/5.5.0 .
 `truenas_snapshot_summary` is a read-only, no-argument diagnostic that
 uses the existing authenticated read session and fixed snapshot-query
 and alert-list methods. No credential, method allowlist or write gate
-changes are required. The snapshot query requests only the identifier
-and creation/used properties, with a 20,001-row sentinel limit; aggregate
-at most 20,000 rows. Existing 30-second RPC and 8 MiB WebSocket bounds
-remain in force. A response exceeding those transport bounds fails
-rather than relaxing them. No offset paging or snapshot names are
-returned to the caller.
+changes are required. TrueNAS 25.10 documents a maximum query limit of
+10,000 (https://api.truenas.com/v25.10/api_methods_pool.snapshot.query.html).
+Use up to four pages of 5,000 snapshots ordered by id, requesting
+creation/used properties, and a count-only query before and after.
+The existing 30-second RPC and 8 MiB WebSocket bounds remain in force;
+the inventory scan has a 90-second overall deadline. No snapshot
+identifiers are returned to the caller. Reject short pages, duplicate
+or non-increasing IDs, invalid count responses and changed counts.
+This is not an atomic inventory: equal-count concurrent changes can
+escape detection. Transport or consistency failure is unavailable
+telemetry, not zero snapshots; do not relax credentials or bounds.
 
-Report total counts only when inventory_complete is true, otherwise
-report observed_snapshot_count as a partial lower bound. Age buckets
+Report total_snapshot_count only when inventory_complete is true.
+For a capped inventory, api_count_before_and_after is the matching
+API-reported count, while observed_snapshot_count and age/usage/group
+aggregates cover at most 20,000 scanned records. Age buckets
 are elapsed time from ZFS creation, not scheduled expiry; missing or
 invalid properties remain unknown. The response includes up to 100
 pools, 15 top datasets and 30 top subtrees (pool and first-level dataset),

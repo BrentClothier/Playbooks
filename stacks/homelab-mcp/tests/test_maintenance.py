@@ -63,27 +63,87 @@ class SnapshotSummaryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 tn._snapshot_summary_rows(rows, now, 10)
 
+
     async def test_fixed_read_and_alert_projection(self):
         now = 1800000000
         rows = [self.row("pool/app@s1", str(now - 1))]
         alerts = [{"source": "SnapshotCount", "klass": "SnapshotTotalCount",
                    "level": "WARNING", "dismissed": True, "args": "PRIVATE"},
                   {"source": "Other", "klass": "Other"}]
-        with patch.object(tn, "_read", new=AsyncMock(side_effect=[rows, alerts])) as read, \
+        count_call = ("pool.snapshot.query", [[], {
+            "count": True, "extra": {"properties": []}}])
+        with patch.object(tn, "_read", new=AsyncMock(side_effect=[1, rows, 1, alerts])) as read, \
                 patch.object(tn.time, "time", return_value=now):
             out = await tn._snapshot_summary()
-            self.assertEqual(read.await_count, 2)
-            self.assertEqual(read.await_args_list[0].args, ("pool.snapshot.query", [[], {
-                "limit": 20001, "select": ["id", "properties"],
+            self.assertEqual(read.await_count, 4)
+            self.assertEqual(read.await_args_list[0].args, count_call)
+            self.assertEqual(read.await_args_list[1].args, ("pool.snapshot.query", [[], {
+                "limit": 1, "offset": 0, "order_by": ["id"],
                 "extra": {"properties": ["creation", "used"]}}]))
-            self.assertEqual(read.await_args_list[1].args, ("alert.list",))
+            self.assertEqual(read.await_args_list[2].args, count_call)
+            self.assertEqual(read.await_args_list[3].args, ("alert.list",))
             self.assertEqual(out["snapshot_alerts"]["count"], 1)
             self.assertTrue(out["snapshot_alerts"]["items"][0]["dismissed"])
             self.assertNotIn("PRIVATE", str(out))
-        with patch.object(tn, "_read", new=AsyncMock(side_effect=[rows, RuntimeError("failure")])):
+        with patch.object(tn, "_read", new=AsyncMock(
+                side_effect=[1, rows, 1, RuntimeError("failure")])):
             out = await tn._snapshot_summary()
             self.assertFalse(out["snapshot_alerts"]["available"])
             self.assertIsNone(out["snapshot_alerts"]["count"])
+
+    async def test_paginated_inventory_respects_query_schema(self):
+        now = 1800000000
+        for count in (0, 5000, 13661, 20000, 20001):
+            with self.subTest(count=count):
+                rows = [self.row(f"pool/app@s{i:05d}", str(now - 1))
+                        for i in range(count)]
+                offsets = []
+
+                async def read(method, params=None):
+                    if method == "alert.list":
+                        return []
+                    self.assertEqual(method, "pool.snapshot.query")
+                    filters, opts = params
+                    self.assertEqual(filters, [])
+                    if opts.get("count"):
+                        return count
+                    self.assertGreater(opts["limit"], 0)
+                    self.assertLessEqual(opts["limit"], 10000)
+                    self.assertEqual(opts["order_by"], ["id"])
+                    offsets.append(opts["offset"])
+                    return rows[opts["offset"]:opts["offset"] + opts["limit"]]
+
+                with patch.object(tn, "_read", side_effect=read), \
+                        patch.object(tn.time, "time", return_value=now):
+                    out = await tn._snapshot_summary()
+                self.assertEqual(out["api_count_before_and_after"], count)
+                self.assertEqual(out["inventory_complete"], count <= 20000)
+                self.assertEqual(out["total_snapshot_count"], count if count <= 20000 else None)
+                self.assertEqual(out["observed_snapshot_count"], min(count, 20000))
+                self.assertEqual(offsets, list(range(0, min(count, 20000), 5000)))
+
+    async def test_pagination_rejects_drift_or_invalid_pages(self):
+        now = 1800000000
+        a = self.row("pool/app@s1", str(now))
+        b = self.row("pool/app@s2", str(now))
+        for responses in ([True], [-1], [2, [a], 2],
+                          [2, [b, a], 2], [2, [a, a], 2], [2, [a, b], 3]):
+            with self.subTest(responses=responses), \
+                    patch.object(tn, "_read", new=AsyncMock(side_effect=responses)):
+                with self.assertRaises(RuntimeError):
+                    await tn._snapshot_summary()
+        with patch.object(tn, "_SNAPSHOT_SUMMARY_PAGE", 1), \
+                patch.object(tn, "_read", new=AsyncMock(side_effect=[2, [a], [a], 2])):
+            with self.assertRaises(RuntimeError):
+                await tn._snapshot_summary()
+
+    async def test_scan_timeout_fails_closed(self):
+        async def slow(*args):
+            await asyncio.sleep(1)
+        with patch.object(tn, "_SNAPSHOT_SUMMARY_TIMEOUT", 0.001), \
+                patch.object(tn, "_read", side_effect=slow):
+            with self.assertRaisesRegex(RuntimeError, "time budget"):
+                await tn._snapshot_summary()
 
 
 class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
