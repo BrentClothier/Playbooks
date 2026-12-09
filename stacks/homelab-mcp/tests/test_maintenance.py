@@ -171,14 +171,14 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
     async def test_write_gates(self):
         with patch.object(tn, "_admin_exchange", new_callable=AsyncMock) as write:
             with self.assertRaises(ValueError):
-                await tn._maintenance_run_backup("other", "backup:romm")
+                await tn._maintenance_run_backup("other", "backup:romm:5.5.2")
             with self.assertRaises(ValueError):
                 await tn._maintenance_run_backup("romm", "wrong")
             with self.assertRaises(ValueError):
-                await tn._maintenance_update("romm", "update:romm:5.4.1:5.5.1")
+                await tn._maintenance_update("romm", "update:romm:5.5.1:5.5.2")
             with patch.dict(os.environ, TRUENAS_MAINTENANCE_PROFILES=""):
                 with self.assertRaises(ValueError):
-                    await tn._maintenance_run_backup("romm", "backup:romm")
+                    await tn._maintenance_run_backup("romm", "backup:romm:5.5.2")
             for method in ("cronjob.run", "app.update"):
                 with self.assertRaises(ValueError):
                     await tn._admin_rpc(method, [])
@@ -218,7 +218,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(tn, "_safe_romm_backup_job", new=AsyncMock(return_value=(3, "PRIVATE"))), \
                 patch.object(tn, "_admin_exchange", new=AsyncMock(side_effect=RuntimeError("unknown"))) as write:
             with self.assertRaises(RuntimeError):
-                await tn._maintenance_run_backup("romm", "backup:romm")
+                await tn._maintenance_run_backup("romm", "backup:romm:5.5.2")
             self.assertIsNone(tn._maint_record("backup")["job_id"])
             self.assertEqual((await tn._maintenance_job(tn._maint_record("backup")))["state"], "SUBMISSION_UNKNOWN")
             write.assert_awaited_once_with("cronjob.run", [3, True])
@@ -230,7 +230,7 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
             preflight = await tn._maintenance_backup_preflight("romm")
             self.assertFalse(preflight["preflight_passed"])
             with self.assertRaises(ValueError):
-                await tn._maintenance_run_backup("romm", "backup:romm")
+                await tn._maintenance_run_backup("romm", "backup:romm:5.5.2")
             write.assert_not_awaited()
 
     async def test_exact_compose_diff(self):
@@ -238,6 +238,8 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         # The migration source is pinned independently; this test fixture is
         # the existing baseline definition (not a floating latest image).
         expected = yaml.safe_load(tn._render_romm(template, "192.168.1.10"))
+        self.assertEqual(expected["services"]["romm"]["image"], tn._ROMM_ORIGINAL_IMAGE)
+        expected["services"]["romm"]["image"] = tn._ROMM_OLD_IMAGE
         app = {"id": "romm", "custom_app": True, "state": "RUNNING",
                "config": copy.deepcopy(expected),
                "active_workloads": {"container_details": []}}
@@ -271,12 +273,37 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(tn, "_romm_update_config", new=AsyncMock(return_value=config)), \
                 patch.object(tn, "_maintenance_backup_evidence", new=AsyncMock(return_value={"new_archive_within_2h": True})), \
                 patch.object(tn, "_admin_exchange", new=AsyncMock(return_value=123)) as write:
-            result = await tn._maintenance_update("romm", "update:romm:5.4.1:5.5.1", True)
+            result = await tn._maintenance_update("romm", "update:romm:5.5.1:5.5.2", True)
             self.assertEqual(result["job_id"], 123)
             self.assertEqual(snapshots.await_count, 5)
             self.assertEqual(len(tn._maint_record("update")["snapshots"]), 5)
             self.assertEqual(tn._maint_record("update")["job_id"], 123)
             write.assert_awaited_once_with("app.update", ["romm", {"custom_compose_config": config}])
+
+
+    async def test_prior_release_receipts_are_preserved_and_block_ambiguous(self):
+        import json
+        legacy = tn._MAINT_DIR / "romm-maintenance-update.json"
+        record = {"profile": "romm", "operation": "update", "method": "app.update",
+                  "target": "romm", "submitted_at": tn._utc_now().isoformat(),
+                  "job_id": 33565, "terminal_state": "SUCCESS"}
+        legacy.write_text(json.dumps(record))
+        self.assertTrue(tn._prior_romm_release_clear())
+        self.assertIsNone(tn._maint_record("update"))
+        self.assertNotEqual(legacy, tn._maint_path("update"))
+        self.assertEqual(json.loads(legacy.read_text()), record)
+        for state in ("FAILED", "ABORTED", None):
+            record["terminal_state"] = state
+            legacy.write_text(json.dumps(record))
+            self.assertFalse(tn._prior_romm_release_clear())
+        legacy.write_text("bad json")
+        self.assertFalse(tn._prior_romm_release_clear())
+        with patch.object(tn, "_admin_exchange", new_callable=AsyncMock) as write:
+            with self.assertRaises(ValueError):
+                await tn._maintenance_update("romm", "update:romm:5.4.1:5.5.1", True)
+            with self.assertRaises(ValueError):
+                await tn._maintenance_run_backup("romm", "backup:romm")
+            write.assert_not_awaited()
 
     async def test_archive_requires_tracked_success_and_new_timestamp(self):
         from datetime import timedelta
