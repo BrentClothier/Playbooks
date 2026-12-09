@@ -19,7 +19,8 @@ SOURCE = Path("/mnt/USB_Storage_Space/appdata/authentik-catalog/database")
 BACKUP = Path("/mnt/Backup/system")
 DEST = BACKUP / "authentik-db"
 PROJECT = "ix-authentik-catalog"
-IMAGE = "postgres:18.7-trixie@sha256:eb63372c1e05c755f55fa30cbd07aecc443676fc6c0fa90b9002d01537841e1a"
+IMAGE_PATTERN = re.compile(r"(?:docker\.io/library/)?postgres:18\.[0-9]+-trixie@sha256:[0-9a-f]{64}")
+PG_MAJOR = 18
 DOCKER = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 
@@ -51,13 +52,13 @@ def private_dir(path):
 
 
 def container_id():
-    ids = capture(["ps", "--filter", "label=com.docker.compose.project=" + PROJECT,
+    ids = capture(["ps", "--no-trunc", "--filter", "label=com.docker.compose.project=" + PROJECT,
                    "--filter", "label=com.docker.compose.service=postgres",
                    "--format", "{{.ID}}"]).splitlines()
-    if len(ids) != 1 or not re.fullmatch(r"[0-9a-f]{12,64}", ids[0]):
+    if len(ids) != 1 or not re.fullmatch(r"[0-9a-f]{64}", ids[0]):
         raise ValueError("Expected one running PostgreSQL service")
     cid = ids[0]
-    if capture(["inspect", "--format", "{{.Config.Image}}", cid]) != IMAGE:
+    if not IMAGE_PATTERN.fullmatch(capture(["inspect", "--format", "{{.Config.Image}}", cid])):
         raise ValueError("Unexpected database image")
     mounts = json.loads(capture(["inspect", "--format", "{{json .Mounts}}", cid]))
     matches = [m for m in mounts if m.get("Destination") == "/var/lib/postgresql"]
@@ -65,6 +66,24 @@ def container_id():
             or matches[0].get("Source") != str(SOURCE) or matches[0].get("RW") is not True):
         raise ValueError("Unexpected database mount")
     return cid
+
+
+def verify_database(cid):
+    # Trust the owner-reviewed catalog image selection, not a fixed digest.
+    # Check both local client tools and the actual authenticated server major.
+    for tool in ("pg_dump", "pg_restore"):
+        version = capture(["exec", "--user", "999:999", cid, tool, "--version"])
+        if not re.fullmatch(re.escape(tool) + r" \(PostgreSQL\) 18(?:\.[0-9]+)?(?: [^\r\n]+)?", version):
+            raise ValueError("Unexpected PostgreSQL client major")
+    version = capture(["exec", "--user", "999:999", cid, "sh", "-c",
+        'test "$POSTGRES_USER" = authentik && test "$POSTGRES_DB" = authentik && '
+        'test -n "$POSTGRES_PASSWORD" && export PGPASSWORD="$POSTGRES_PASSWORD" && '
+        'exec psql --no-psqlrc --no-password --tuples-only --no-align '
+        '--host=127.0.0.1 --port="${PGPORT:-5432}" '
+        '--username="$POSTGRES_USER" --dbname="$POSTGRES_DB" '
+        '--command="SHOW server_version_num"'])
+    if not re.fullmatch(r"[0-9]{6}", version) or int(version) // 10000 != PG_MAJOR:
+        raise ValueError("Unexpected PostgreSQL server major")
 
 
 def create_archive(cid, dest, before_publish):
@@ -108,14 +127,18 @@ def backup():
     check_mount(SOURCE)
     check_mount(BACKUP)
     device = BACKUP.stat().st_dev
-    if SOURCE.stat().st_dev == device:
+    source_device = SOURCE.stat().st_dev
+    if source_device == device:
         raise ValueError("Backup must be on separate dataset")
     private_dir(DEST)
     if DEST.stat().st_dev != device:
         raise ValueError("Unexpected nested backup mount")
     def revalidate():
+        check_mount(SOURCE)
         check_mount(BACKUP)
-        if BACKUP.stat().st_dev != device or DEST.stat().st_dev != device:
+        private_dir(DEST)
+        if (SOURCE.stat().st_dev != source_device or BACKUP.stat().st_dev != device
+                or DEST.stat().st_dev != device or container_id() != cid):
             raise ValueError("Backup mount changed")
     fd = os.open(DEST / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
@@ -124,6 +147,7 @@ def backup():
             raise ValueError("Unsafe lock")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         cid = container_id()
+        verify_database(cid)
         size = create_archive(cid, DEST, revalidate)
         return {"operation": "authentik-db-backup", "passed": True,
                 "bytes": size, "catalog_validated": True, "restore_tested": False}

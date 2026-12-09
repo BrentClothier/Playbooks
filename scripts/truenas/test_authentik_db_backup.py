@@ -9,28 +9,71 @@ import authentik_db_backup as b
 
 
 class ContainerTests(unittest.TestCase):
+    CID = "a" * 64
+    IMAGE = "postgres:18.7-trixie@sha256:" + "a" * 64
+
     def test_exact_container(self):
         mounts = [{"Type": "bind", "Source": str(b.SOURCE),
                    "Destination": "/var/lib/postgresql", "RW": True}]
-        with patch.object(b, "capture", side_effect=["123456abcdef", b.IMAGE, json.dumps(mounts)]) as c:
-            self.assertEqual(b.container_id(), "123456abcdef")
-            self.assertIn("label=com.docker.compose.project=ix-authentik-catalog", c.call_args_list[0].args[0])
-            self.assertIn("label=com.docker.compose.service=postgres", c.call_args_list[0].args[0])
+        for image in (self.IMAGE, "postgres:18.8-trixie@sha256:" + "b" * 64,
+                      "docker.io/library/postgres:18.7-trixie@sha256:" + "c" * 64):
+            with self.subTest(image=image), patch.object(b, "capture", side_effect=[
+                    self.CID, image, json.dumps(mounts)]) as c:
+                self.assertEqual(b.container_id(), self.CID)
+                self.assertIn("--no-trunc", c.call_args_list[0].args[0])
+                self.assertIn("label=com.docker.compose.project=ix-authentik-catalog", c.call_args_list[0].args[0])
+                self.assertIn("label=com.docker.compose.service=postgres", c.call_args_list[0].args[0])
 
     def test_reject_multiple(self):
-        with patch.object(b, "capture", return_value="123456abcdef\nabcdef123456"):
-            with self.assertRaises(ValueError):
-                b.container_id()
+        for value in (self.CID + "\n" + "b" * 64, "123456abcdef", ""):
+            with patch.object(b, "capture", return_value=value):
+                with self.assertRaises(ValueError):
+                    b.container_id()
 
     def test_reject_wrong_image(self):
-        with patch.object(b, "capture", side_effect=["123456abcdef", "postgres:latest"]):
+        digest = "@sha256:" + "a" * 64
+        for image in ("postgres:latest", "postgres:18.7-trixie",
+                      "postgres:19.1-trixie" + digest,
+                      "postgres:18.7-alpine" + digest,
+                      "example.com/library/postgres:18.7-trixie" + digest,
+                      "postgres:18.7-trixie@sha256:invalid"):
+            with self.subTest(image=image), patch.object(b, "capture", side_effect=[self.CID, image]):
+                with self.assertRaises(ValueError):
+                    b.container_id()
+
+    def test_reject_wrong_mount(self):
+        with patch.object(b, "capture", side_effect=[self.CID, self.IMAGE, "[]"]):
             with self.assertRaises(ValueError):
                 b.container_id()
 
-    def test_reject_wrong_mount(self):
-        with patch.object(b, "capture", side_effect=["123456abcdef", b.IMAGE, "[]"]):
-            with self.assertRaises(ValueError):
-                b.container_id()
+    def test_database_major_and_identity(self):
+        with patch.object(b, "capture", side_effect=[
+                "pg_dump (PostgreSQL) 18.8 (Debian 18.8-1)",
+                "pg_restore (PostgreSQL) 18.8", "180008"]) as capture:
+            b.verify_database(self.CID)
+            args = capture.call_args_list[-1].args[0]
+            self.assertIn("999:999", args)
+            self.assertIn('test "$POSTGRES_USER" = authentik', args[-1])
+            self.assertIn('test "$POSTGRES_DB" = authentik', args[-1])
+            self.assertIn('SHOW server_version_num', args[-1])
+            self.assertIn('--no-password', args[-1])
+            self.assertIn('--no-psqlrc', args[-1])
+
+    def test_reject_wrong_server_and_client_versions(self):
+        good = ["pg_dump (PostgreSQL) 18.8", "pg_restore (PostgreSQL) 18.8", "180008"]
+        for index, bad in ((0, "pg_dump (PostgreSQL) 19.1"),
+                           (1, "pg_restore (PostgreSQL) 17.9"),
+                           (2, "190001"), (2, "170009"), (2, ""),
+                           (2, "180008\n190001")):
+            values = good.copy()
+            values[index] = bad
+            with self.subTest(index=index, bad=bad), patch.object(b, "capture", side_effect=values):
+                with self.assertRaises(ValueError):
+                    b.verify_database(self.CID)
+        with patch.object(b, "capture", side_effect=good[:2] + [
+                subprocess.CalledProcessError(1, ["psql"])]):
+            with self.assertRaises(subprocess.CalledProcessError):
+                b.verify_database(self.CID)
 
 
 class ArchiveTests(unittest.TestCase):
