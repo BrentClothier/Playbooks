@@ -723,6 +723,108 @@ def _snapshot(row):
     return out
 
 
+
+# A single bounded inventory avoids offset drift and thousands of MCP records.
+# The existing read session imposes a 30-second deadline and 8 MiB frame cap.
+_SNAPSHOT_SUMMARY_LIMIT = 20000
+
+
+def _snapshot_number(row, key):
+    props = row.get("properties")
+    prop = props.get(key) if isinstance(props, dict) else None
+    raw = prop.get("rawvalue") if isinstance(prop, dict) else None
+    if type(raw) is int and raw >= 0:
+        return raw
+    if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,20}", raw):
+        return int(raw)
+    return None
+
+
+def _snapshot_summary_rows(rows, now, limit):
+    if not isinstance(rows, list) or len(rows) > limit + 1:
+        raise RuntimeError("Unexpected TrueNAS snapshot summary response.")
+    complete = len(rows) <= limit
+    pools, datasets, subtrees = {}, {}, {}
+    seen = set()
+
+    def empty():
+        return {"count": 0, "age": {"under_14d": 0, "14_to_30d": 0,
+                "30d_or_more": 0, "unknown": 0},
+                "snapshot_used_bytes_sum": 0, "used_bytes_unknown": 0}
+
+    total = empty()
+    for row in rows[:limit]:
+        ident = row.get("id") if isinstance(row, dict) else None
+        if (not isinstance(ident, str) or len(ident) > 512
+                or ident.count("@") != 1 or ident in seen):
+            raise RuntimeError("Invalid or duplicate snapshot identifier.")
+        dataset, snap = ident.split("@")
+        parts = dataset.split("/")
+        if not snap or not all(parts):
+            raise RuntimeError("Invalid snapshot identifier.")
+        seen.add(ident)
+        creation = _snapshot_number(row, "creation")
+        used = _snapshot_number(row, "used")
+        if creation is None or creation <= 0 or creation > now:
+            age = "unknown"
+        elif now - creation < 14 * 86400:
+            age = "under_14d"
+        elif now - creation < 30 * 86400:
+            age = "14_to_30d"
+        else:
+            age = "30d_or_more"
+        for stats in (total, pools.setdefault(parts[0], empty()),
+                      datasets.setdefault(dataset, empty()),
+                      subtrees.setdefault("/".join(parts[:2]), empty())):
+            stats["count"] += 1
+            stats["age"][age] += 1
+            if used is None:
+                stats["used_bytes_unknown"] += 1
+            else:
+                stats["snapshot_used_bytes_sum"] += used
+
+    def ranked(groups, key, cap):
+        return [{key: name, **stats} for name, stats in
+                sorted(groups.items(), key=lambda item: (-item[1]["count"], item[0]))[:cap]]
+
+    return {"inventory_complete": complete, "scan_limit": limit,
+            "total_snapshot_count": total["count"] if complete else None,
+            "observed_snapshot_count": total["count"],
+            "age": total["age"],
+            "snapshot_used_bytes_sum": total["snapshot_used_bytes_sum"],
+            "used_bytes_unknown": total["used_bytes_unknown"],
+            "pool_count_observed": len(pools),
+            "pools": ranked(pools, "pool", 100),
+            "dataset_count_observed": len(datasets),
+            "top_datasets": ranked(datasets, "dataset", 15),
+            "subtree_count_observed": len(subtrees),
+            "top_subtrees": ranked(subtrees, "subtree", 30),
+            "coverage": "Observed snapshot properties only; a capped inventory is partial. "
+                        "Sum of individual snapshot used values is not total reclaimable space "
+                        "or dataset usedbysnapshots. Age does not establish expiration policy."}
+
+
+async def _snapshot_summary():
+    now = time.time()
+    rows = await _read("pool.snapshot.query", [[], {
+        "limit": _SNAPSHOT_SUMMARY_LIMIT + 1,
+        "select": ["id", "properties"],
+        "extra": {"properties": ["creation", "used"]},
+    }])
+    out = _snapshot_summary_rows(rows, now, _SNAPSHOT_SUMMARY_LIMIT)
+    out["observed_at_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    try:
+        alerts = await _read("alert.list")
+        if not isinstance(alerts, list) or any(not isinstance(a, dict) for a in alerts):
+            raise RuntimeError("Unexpected alert inventory.")
+        matching = [a for a in alerts if a.get("source") == "SnapshotCount"]
+        out["snapshot_alerts"] = {"available": True, "count": len(matching),
+            "items": [_fields(a, ("klass", "level", "dismissed")) for a in matching[:20]]}
+    except RuntimeError:
+        out["snapshot_alerts"] = {"available": False, "count": None, "items": []}
+    return out
+
+
 _APP_FIELDS = ("id", "name", "state", "version", "human_version", "upgrade_available",
                "image_updates_available", "custom_app")
 
@@ -2449,6 +2551,11 @@ def register(mcp):
         """Read snapshot inventory and selected properties; does not create or restore snapshots."""
         return await _query("pool.snapshot.query", (), limit, offset,
             extra={"properties": ["creation", "used", "referenced"]}, transform=_snapshot)
+
+    @mcp.tool
+    async def truenas_snapshot_summary():
+        """Summarize snapshot counts, ages, reported used bytes and count alerts; bounded read-only inventory, no deletions."""
+        return await _snapshot_summary()
 
     @mcp.tool
     async def truenas_shares(limit: int = 100, offset: int = 0):

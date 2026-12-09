@@ -216,3 +216,35 @@ Official references: https://api.truenas.com/v25.10/api_methods_cronjob.run.html
 and https://api.truenas.com/v25.10/api_methods_app.update.html ;
 https://github.com/rommapp/romm/releases/tag/5.5.1 and
 https://github.com/rommapp/romm/releases/tag/5.5.0 .
+
+
+### Aggregate snapshot monitoring
+
+`truenas_snapshot_summary` is a read-only, no-argument diagnostic that
+uses the existing authenticated read session and fixed snapshot-query
+and alert-list methods. No credential, method allowlist or write gate
+changes are required. The snapshot query requests only the identifier
+and creation/used properties, with a 20,001-row sentinel limit; aggregate
+at most 20,000 rows. Existing 30-second RPC and 8 MiB WebSocket bounds
+remain in force. A response exceeding those transport bounds fails
+rather than relaxing them. No offset paging or snapshot names are
+returned to the caller.
+
+Report total counts only when inventory_complete is true, otherwise
+report observed_snapshot_count as a partial lower bound. Age buckets
+are elapsed time from ZFS creation, not scheduled expiry; missing or
+invalid properties remain unknown. The response includes up to 100
+pools, 15 top datasets and 30 top subtrees (pool and first-level dataset),
+with observed group counts to disclose omitted groups. Individual
+snapshot used-byte sums are not the dataset usedbysnapshots property,
+total unique space, or an estimate of deletion savings; missing values
+are counted explicitly. SnapshotCount alert metadata includes dismissed
+state; alert read failure is unknown, not an empty healthy inventory.
+
+After CI, owner-controlled image deployment and Action control refresh,
+compare the aggregate count to an independent local ZFS inventory and
+check age buckets and alerts. Include the read in routine Health Watch
+assessments only after live verification. Do not infer retention failure
+from a high count alone, delete snapshots, or redeploy the active MCP
+tunnel. Track normal expiry across configured source and replica
+retention windows. No automatic snapshot deletion is implemented.
