@@ -13,6 +13,79 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import truenas_read as tn
 
 
+
+class SnapshotSummaryTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def row(ident, created, used="4096"):
+        return {"id": ident, "properties": {
+            "creation": {"rawvalue": created},
+            "used": {"rawvalue": used}}}
+
+    def test_age_boundaries_and_missing_properties(self):
+        now = 1800000000
+        rows = [
+            self.row("pool/app/a@s1", str(now - 1)),
+            self.row("pool/app/a@s2", str(now - 14 * 86400)),
+            self.row("backup/app/b@s1", str(now - 30 * 86400)),
+            self.row("backup/app/b@s2", str(now + 1), "bad"),
+            {"id": "boot-pool@s1"},
+        ]
+        out = tn._snapshot_summary_rows(rows, now, 10)
+        self.assertTrue(out["inventory_complete"])
+        self.assertEqual(out["total_snapshot_count"], 5)
+        self.assertEqual(out["age"], {"under_14d": 1, "14_to_30d": 1,
+                                      "30d_or_more": 1, "unknown": 2})
+        self.assertEqual(out["snapshot_used_bytes_sum"], 3 * 4096)
+        self.assertEqual(out["used_bytes_unknown"], 2)
+        self.assertEqual(out["pools"][0]["pool"], "backup")
+        self.assertEqual(out["top_subtrees"][0]["subtree"], "backup/app")
+        self.assertNotIn("@s1", str(out))
+
+    def test_large_inventory_and_truncation(self):
+        now = 1800000000
+        rows = [self.row(f"pool/app/d{i % 32}@s{i}", str(now - 1))
+                for i in range(13661)]
+        out = tn._snapshot_summary_rows(rows, now, 20000)
+        self.assertEqual(out["total_snapshot_count"], 13661)
+        self.assertEqual(out["pools"][0]["count"], 13661)
+        self.assertEqual(len(out["top_datasets"]), 15)
+        self.assertEqual(out["dataset_count_observed"], 32)
+        out = tn._snapshot_summary_rows(rows[:101], now, 100)
+        self.assertFalse(out["inventory_complete"])
+        self.assertIsNone(out["total_snapshot_count"])
+        self.assertEqual(out["observed_snapshot_count"], 100)
+        self.assertEqual(tn._snapshot_summary_rows([], now, 100)["total_snapshot_count"], 0)
+
+    def test_malformed_and_duplicate_inventory(self):
+        now = 1800000000
+        row = self.row("pool/app@s1", str(now))
+        for rows in (None, [row, row], [{"id": "bad"}], [{"id": "p//@s"}]):
+            with self.assertRaises(RuntimeError):
+                tn._snapshot_summary_rows(rows, now, 10)
+
+    async def test_fixed_read_and_alert_projection(self):
+        now = 1800000000
+        rows = [self.row("pool/app@s1", str(now - 1))]
+        alerts = [{"source": "SnapshotCount", "klass": "SnapshotTotalCount",
+                   "level": "WARNING", "dismissed": True, "args": "PRIVATE"},
+                  {"source": "Other", "klass": "Other"}]
+        with patch.object(tn, "_read", new=AsyncMock(side_effect=[rows, alerts])) as read, \
+                patch.object(tn.time, "time", return_value=now):
+            out = await tn._snapshot_summary()
+            self.assertEqual(read.await_count, 2)
+            self.assertEqual(read.await_args_list[0].args, ("pool.snapshot.query", [[], {
+                "limit": 20001, "select": ["id", "properties"],
+                "extra": {"properties": ["creation", "used"]}}]))
+            self.assertEqual(read.await_args_list[1].args, ("alert.list",))
+            self.assertEqual(out["snapshot_alerts"]["count"], 1)
+            self.assertTrue(out["snapshot_alerts"]["items"][0]["dismissed"])
+            self.assertNotIn("PRIVATE", str(out))
+        with patch.object(tn, "_read", new=AsyncMock(side_effect=[rows, RuntimeError("failure")])):
+            out = await tn._snapshot_summary()
+            self.assertFalse(out["snapshot_alerts"]["available"])
+            self.assertIsNone(out["snapshot_alerts"]["count"])
+
+
 class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         env = patch.dict(os.environ, {
