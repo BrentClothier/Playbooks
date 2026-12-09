@@ -157,5 +157,67 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((await tn._maintenance_backup_evidence(record, {"state": "SUCCESS"}))["new_archive_within_2h"])
 
 
+
+class ArchiveEvidenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fixed_profiles(self):
+        from datetime import datetime, timezone, timedelta
+        stamp = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y%m%dT%H%M%S%fZ")
+        for app, filename in (
+            ("semaphore", "semaphore-" + stamp + ".dump"),
+            ("romm", "romm-" + stamp + ".sql"),
+            ("authentik", "authentik-pg18-" + stamp + ".dump"),
+            ("mealie", "mealie-pg18-" + stamp + ".dump"),
+        ):
+            base = "/mnt/Backup/system/" + app + "-db"
+            async def read(method, params):
+                if method == "filesystem.listdir":
+                    self.assertEqual(params[0], base)
+                    return [{"name": filename, "type": "FILE"},
+                            {"name": ".partial-secret", "type": "FILE"}]
+                self.assertEqual(method, "filesystem.stat")
+                self.assertEqual(params, [base + "/" + filename])
+                return {"realpath": params[0], "type": "FILE", "uid": 0,
+                        "acl": False, "mode": 0o100600, "size": 123,
+                        "is_mountpoint": False}
+            with self.subTest(app=app), \
+                    patch.object(tn, "_dataset_root_stat", new=AsyncMock()) as root, \
+                    patch.object(tn, "_romm_stat", new=AsyncMock(return_value=True)) as directory, \
+                    patch.object(tn, "_read", side_effect=read):
+                result = await tn._db_archive_evidence(app)
+                root.assert_awaited_once_with("Backup/system")
+                directory.assert_awaited_once_with(base, "DIRECTORY", True)
+                self.assertTrue(result["archive_metadata_verified"])
+                self.assertTrue(result["fresh_within_36h"])
+                self.assertEqual(result["matching_archive_count"], 1)
+                self.assertEqual(result["latest_bytes"], 123)
+                self.assertFalse(result["checksum_verified"])
+                self.assertFalse(result["restore_tested"])
+                self.assertNotIn(base, str(result))
+
+    async def test_reject_unknown_and_unsafe_archive(self):
+        from datetime import datetime, timezone, timedelta
+        stamp = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y%m%dT%H%M%S%fZ")
+        name = "mealie-pg18-" + stamp + ".dump"
+        with patch.object(tn, "_read", new_callable=AsyncMock) as read:
+            for app in ("../mealie", "MEALIE", "unknown"):
+                with self.assertRaises(ValueError):
+                    await tn._db_archive_evidence(app)
+            read.assert_not_awaited()
+        with patch.object(tn, "_dataset_root_stat", new=AsyncMock()), \
+                patch.object(tn, "_romm_stat", new=AsyncMock(return_value=True)):
+            with patch.object(tn, "_read", new=AsyncMock(return_value=[
+                    {"name": name, "type": "SYMLINK"}])) as read:
+                result = await tn._db_archive_evidence("mealie")
+                self.assertEqual(result["state"], "LATEST_ARCHIVE_NOT_VERIFIED")
+                self.assertEqual(read.await_count, 1)
+            with patch.object(tn, "_read", new=AsyncMock(return_value=[
+                    {"name": "mealie-pg17-" + stamp + ".dump", "type": "FILE"}])):
+                result = await tn._db_archive_evidence("mealie")
+                self.assertEqual(result["state"], "NO_MATCHING_ARCHIVES")
+            with patch.object(tn, "_read", new=AsyncMock(return_value=[{}] * 501)):
+                result = await tn._db_archive_evidence("mealie")
+                self.assertEqual(result["state"], "INVENTORY_INCOMPLETE")
+
+
 if __name__ == "__main__":
     unittest.main()
