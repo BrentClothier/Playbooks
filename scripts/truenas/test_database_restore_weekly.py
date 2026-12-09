@@ -63,5 +63,44 @@ class WeeklyTests(unittest.TestCase):
             weekly.write_record("../production", {}, Mock(), 1)
 
 
+
+class MarkerTests(unittest.TestCase):
+    def test_marker_scope_and_format(self):
+        record = {"state": "RESTORE_VERIFIED", "checked_at_utc": "2026-12-09T22:34:33.010769+00:00",
+                  "archive_utc": "2026-12-09T21:10:36.340249+00:00"}
+        self.assertEqual(weekly.marker_name("mealie", "latest", record),
+                         "mealie--latest--RESTORE_VERIFIED--20261209T223433010769Z--20261209T211036340249Z.evidence")
+        with self.assertRaises(ValueError):
+            weekly.marker_name("../production", "latest", record)
+        blocked = {**record, "state": "MEMORY_PREFLIGHT_BLOCKED"}
+        self.assertTrue(weekly.marker_name("mealie", "latest", blocked).endswith("--none.evidence"))
+        with self.assertRaises(ValueError):
+            weekly.marker_name("mealie", "last-success", blocked)
+
+    def test_marker_publication_retires_only_old_slot(self):
+        import tempfile
+        from pathlib import Path
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / "mealie-latest.json"
+            report.write_text("{}")
+            report.chmod(0o600)
+            record = {"state": "RESTORE_FAILED", "checked_at_utc": "2026-12-09T22:34:33+00:00"}
+            # CI runs as a non-root account; stub only owner validation.
+            with patch.object(weekly, "EVIDENCE", root), \
+                    patch.object(weekly, "directory", side_effect=lambda p, **kw: (p.stat().st_dev, p.stat().st_ino)), \
+                    patch.object(weekly, "private_file"):
+                weekly.publish_marker("mealie", "latest", record, Mock(), root.stat().st_dev)
+                other = root / "markers" / weekly.marker_name("romm", "latest", record)
+                other.write_bytes(b"1\n")
+                record["checked_at_utc"] = "2026-12-09T22:35:33+00:00"
+                weekly.publish_marker("mealie", "latest", record, Mock(), root.stat().st_dev)
+            marker = root / "markers" / weekly.marker_name("mealie", "latest", record)
+            self.assertEqual(marker.stat().st_mtime_ns, report.stat().st_mtime_ns)
+            self.assertEqual(set(p.name for p in marker.parent.iterdir()), {marker.name, other.name})
+
+
 if __name__ == "__main__":
     unittest.main()
