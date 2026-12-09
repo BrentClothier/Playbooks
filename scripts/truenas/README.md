@@ -40,3 +40,43 @@ recovery points, verify independent backup coverage, review the live preview
 and obtain specific owner authorization. Logical candidate bytes are not
 reclaimable space, particularly with ZFS snapshots. Do not modify snapshot
 retention or expose archive contents through MCP.
+
+
+## Latest logical archive isolated restore verification
+
+Install the reviewed database_restore_verify.py as a root-owned private
+file at /mnt/Backup/system/database_restore_verify.py. Run one app at a
+time as root with isolated Python, for example:
+
+```sh
+/usr/bin/python3 -I /mnt/Backup/system/database_restore_verify.py restore-test semaphore
+```
+
+Allowed application names: semaphore, romm, authentik, mealie. The newest
+matching private archive must be fresh within 36 hours and at most 512 MiB.
+The existing backup lock is held shared during the test. The helper never
+reads production container configuration, binds production paths, publishes
+ports, pulls images, or uses production credentials. Fixed reviewed local
+database image references are resolved to cached image IDs; the Semaphore
+16.16 tag is not digest-pinned, whereas the MariaDB 13.0.2 and PostgreSQL
+18.7 references are digest-qualified. Re-review the profiles when versions
+change. Scratch containers have no network, read-only root filesystems,
+temporary RAM-backed database storage, a 3 GiB memory cap, one CPU and
+bounded process counts. The helper requires 4 GiB available host memory and
+serializes invocations of the installed script. No routine cron yet.
+PostgreSQL restores stop on error and skip original ownership and grants.
+MariaDB imports the reviewed SQL archive without forcing past errors and
+disables its event scheduler at startup. The helper counts rows of restored
+tables and compares the archive SHA-256 before and after (not against an
+independent known-good digest). It removes only its own verified scratch
+container on normal completion or handled failure. Forced interruption or
+Docker failure may leave a scratch container: inspect its unique label and
+identity before owner-approved cleanup, never use generic pruning.
+
+Output is sanitized counts, archive timestamp/bytes and pass/fail stage.
+Passing demonstrates a logical import and readable populated database, not
+application startup, original grants, semantic equality to live data, or
+whole-host disaster recovery. Unit tests cover selection, isolation guards,
+and failure handling; real image entrypoint compatibility and production
+archive restore success require live owner-run tests. Do not authorize
+pruning or migration from CI success alone.
