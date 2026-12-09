@@ -263,7 +263,10 @@ def inventory(cid, app):
     if not 0 < len(tables) <= MAX_TABLES or len(tables) != len(set(tables)):
         raise ValueError("Unexpected restored table inventory")
     total = 0
+    deadline = time.monotonic() + 180
     for name in tables:
+        if time.monotonic() > deadline:
+            raise ValueError("Table inventory time budget exceeded")
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
             raise ValueError("Unsupported table identifier")
         count = query(cid, app, "SELECT count(*) FROM " + prefix + quote + name + quote)
@@ -315,7 +318,19 @@ def main():
     except (OSError, ValueError, StopIteration):
         print(json.dumps({"passed": False, "error": "Host memory preflight failed."}), file=sys.stderr)
         return 1
-    result = verify(sys.argv[2])
+    # Lock the reviewed installed script inode, without creating any new files.
+    try:
+        fd = os.open(__file__, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            s = os.fstat(fd)
+            if not stat.S_ISREG(s.st_mode) or s.st_uid != 0 or s.st_mode & 0o022:
+                raise ValueError("Unsafe installed helper")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = verify(sys.argv[2])
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        result = {"passed": False, "error": "Restore runner busy or unsafe installation."}
     print(json.dumps(result, sort_keys=True), file=sys.stdout if result["passed"] else sys.stderr)
     return 0 if result["passed"] else 1
 
