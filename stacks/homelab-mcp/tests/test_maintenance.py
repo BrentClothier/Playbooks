@@ -352,5 +352,52 @@ class ArchiveEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["state"], "INVENTORY_INCOMPLETE")
 
 
+
+class RestoreEvidenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_metadata_only_and_consistency(self):
+        from datetime import datetime, timezone, timedelta
+        now = datetime.now(timezone.utc)
+        checked = (now - timedelta(minutes=1)).strftime("%Y%m%dT%H%M%S%fZ")
+        archive = (now - timedelta(hours=1)).strftime("%Y%m%dT%H%M%S%fZ")
+        names = ["mealie--" + slot + "--RESTORE_VERIFIED--" + checked + "--" + archive + ".evidence"
+                 for slot in ("latest", "last-success")]
+        calls = []
+        mismatch = False
+        async def read(method, args):
+            calls.append((method, args))
+            if method == "filesystem.listdir":
+                return [{"name": name, "type": "FILE"} for name in names]
+            self.assertEqual(method, "filesystem.stat")
+            path = args[0]
+            directory = not path.endswith((".json", ".evidence"))
+            return {"realpath": path, "type": "DIRECTORY" if directory else "FILE",
+                    "is_mountpoint": path == "/mnt/Backup/system", "uid": 0,
+                    "acl": False, "mount_id": 9, "mode": 0o700 if directory else 0o600,
+                    "nlink": 1, "size": 2 if path.endswith(".evidence") else 100,
+                    "mtime": 2.0 if mismatch and path.endswith(".json") else 1.0}
+        with patch.object(tn, "_dataset_root_stat", new=AsyncMock()), \
+                patch.object(tn, "_read", side_effect=read):
+            result = await tn._db_restore_evidence("mealie")
+            self.assertTrue(result["evidence_metadata_verified"])
+            self.assertTrue(result["last_success_within_8d"])
+            self.assertFalse(result["scheduled_execution_verified"])
+            mismatch = True
+            self.assertFalse((await tn._db_restore_evidence("mealie"))["evidence_metadata_verified"])
+            mismatch = False
+            names.append(names[0])
+            self.assertFalse((await tn._db_restore_evidence("mealie"))["evidence_metadata_verified"])
+            with self.assertRaises(ValueError):
+                await tn._db_restore_evidence("../private")
+        self.assertEqual({method for method, _ in calls}, {"filesystem.stat", "filesystem.listdir"})
+
+    def test_reject_invalid_marker(self):
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        for name in ("../secret", "mealie--last-success--RESTORE_FAILED--20200101T000000000000Z--none.evidence",
+                     "mealie--latest--RESTORE_VERIFIED--20200101T000000000000Z--none.evidence"):
+            with self.assertRaises(ValueError):
+                tn._restore_marker_parse(name, now)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -255,3 +255,30 @@ assessments only after live verification. Do not infer retention failure
 from a high count alone, delete snapshots, or redeploy the active MCP
 tunnel. Track normal expiry across configured source and replica
 retention windows. No automatic snapshot deletion is implemented.
+
+
+### Restore verification evidence
+
+truenas_database_restore_evidence accepts only semaphore, romm, authentik
+or mealie. The updated owner-installed weekly runner publishes private
+two-byte markers under Backup/system/database-restore-evidence/markers,
+encoding fixed outcome categories, check time and tested archive timestamp.
+The private JSON reports remain unchanged in format. Only the previous
+validated marker of the same app/slot is retired; no archive is deleted.
+Marker mtime matches the corresponding JSON report mtime. The MCP reader
+uses only existing dataset query, stat and listdir methods; validates
+canonical paths, mount IDs, private ownership/mode, ACL absence, file
+size, link count, UTC timestamp and duplicate/changed inventory; returns
+latest attempt and last-success age separately. No contents, arbitrary
+path, download job, new credential or write RPC is exposed. This is
+metadata of owner-run tests, not independent restore or scheduler proof.
+Publication is not transactional across files; a crash can leave mismatch
+or duplicate markers, which must be treated as unavailable, not success.
+It cannot establish that a tested backup still exists, original grants,
+full app recovery or that a new scheduled run rather than manual execution
+created a marker. Eight-day freshness is a reporting threshold for weekly
+tests; use the actual Sunday schedule and a bounded grace period too.
+Install the updated weekly script and verify a manual run before deploying
+the MCP image and refreshing the new action. Do not change existing cron
+or automatically redeploy the active tunnel. Compare all four live results
+to the private owner-run output before updating Health Watch.

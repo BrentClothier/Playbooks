@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
@@ -160,6 +161,82 @@ def write_record(name, record, revalidate, device):
             tmp.unlink(missing_ok=True)
 
 
+# Only nonsecret state and UTC timestamps appear in marker names. JSON stays
+# private. The reader can use filesystem.listdir/stat without downloading files.
+MARKER_STATES = ("RESTORE_VERIFIED", "MEMORY_PREFLIGHT_BLOCKED", "RESTORE_FAILED",
+                 "HELPER_FAILED", "INVALID_RESULT", "SCRATCH_PRESENT")
+STAMP = r"[0-9]{8}T[0-9]{12}Z"
+
+
+def marker_name(app, slot, record):
+    if app not in APPS or slot not in ("latest", "last-success"):
+        raise ValueError("Invalid marker slot")
+    state = record["state"]
+    if state not in MARKER_STATES or (slot == "last-success" and state != "RESTORE_VERIFIED"):
+        raise ValueError("Invalid marker state")
+    def stamp(value):
+        parsed = dt.datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            raise ValueError("Missing marker timezone")
+        return parsed.astimezone(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    checked = stamp(record["checked_at_utc"])
+    archive = stamp(record["archive_utc"]) if state == "RESTORE_VERIFIED" else "none"
+    return f"{app}--{slot}--{state}--{checked}--{archive}.evidence"
+
+
+def publish_marker(app, slot, record, revalidate, device):
+    # A new marker is created before retiring the old marker. A crash can
+    # leave duplicates; the MCP reader rejects them instead of guessing.
+    name = marker_name(app, slot, record)
+    prefix = app + "--" + slot + "--"
+    pattern = re.compile(re.escape(prefix) + r"(?:" + "|".join(MARKER_STATES)
+                         + r")--" + STAMP + r"--(?:" + STAMP + r"|none)\.evidence")
+    root = EVIDENCE / "markers"
+    revalidate()
+    root.mkdir(mode=0o700, exist_ok=True)
+    identity = directory(root, private=True)
+    if identity[0] != device:
+        raise ValueError("Unexpected marker mount")
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if (os.fstat(fd).st_dev, os.fstat(fd).st_ino) != identity:
+            raise ValueError("Marker directory changed")
+        old = []
+        with os.scandir(fd) as entries:
+            for i, entry in enumerate(entries, 1):
+                if i > 32:
+                    raise ValueError("Marker inventory limit")
+                if entry.name.startswith(prefix):
+                    if not pattern.fullmatch(entry.name):
+                        raise ValueError("Unexpected marker name")
+                    s = entry.stat(follow_symlinks=False)
+                    private_file(s, device)
+                    if s.st_size != 2:
+                        raise ValueError("Unexpected marker size")
+                    old.append(entry.name)
+        revalidate()
+        if directory(root, private=True) != identity:
+            raise ValueError("Marker directory changed")
+        report = (EVIDENCE / (app + "-" + slot + ".json")).lstat()
+        private_file(report, device)
+        if name not in old:
+            out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                          0o600, dir_fd=fd)
+            with os.fdopen(out, "wb") as stream:
+                stream.write(b"1\n")
+                stream.flush()
+                os.utime(stream.fileno(), ns=(report.st_atime_ns, report.st_mtime_ns))
+                os.fsync(stream.fileno())
+        for previous in old:
+            if previous != name:
+                # Retire only validated disposable telemetry markers.
+                private_file(os.stat(previous, dir_fd=fd, follow_symlinks=False), device)
+                os.unlink(previous, dir_fd=fd)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def weekly():
     for path in reversed((BACKUP, *BACKUP.parents)):
         directory(path)
@@ -186,7 +263,9 @@ def weekly():
             record = run_app(app, revalidate)
             if record["passed"]:
                 write_record(app + "-last-success.json", record, revalidate, base[0])
+                publish_marker(app, "last-success", record, revalidate, base[0])
             write_record(app + "-latest.json", record, revalidate, base[0])
+            publish_marker(app, "latest", record, revalidate, base[0])
             results.append(record)
         return {"operation": "weekly-database-restore", "passed": all(r["passed"] for r in results),
                 "apps": results, "completed_at_utc": now()}
