@@ -1,4 +1,3 @@
-import datetime as dt
 import json
 import subprocess
 import unittest
@@ -8,7 +7,7 @@ import database_restore_weekly as weekly
 
 def success(app="semaphore"):
     return {"app": app, "passed": True, "restore_tested": True,
-            "archive_stable_during_test": True, "archive_utc": "2026-12-09T10:00:00+00:00",
+            "archive_stable_during_test": True, "archive_utc": "2020-01-01T10:00:00+00:00",
             "archive_bytes": 12, "tables_read": 1, "rows_counted": 2,
             "application_tested": False, "grants_tested": False,
             "unreviewed": "never persist"}
@@ -21,11 +20,8 @@ def completed(code, stdout=None, stderr=None):
 
 class WeeklyTests(unittest.TestCase):
     def test_result_allowlist(self):
-        with patch.object(weekly.dt, "datetime", wraps=dt.datetime) as clock:
-            clock.fromisoformat.side_effect = dt.datetime.fromisoformat
-            clock.now.return_value = dt.datetime(2026, 12, 9, 12, tzinfo=dt.timezone.utc)
-            r = completed(0, success())
-            out = weekly.decode_result("semaphore", r.returncode, r.stdout, r.stderr)
+        r = completed(0, success())
+        out = weekly.decode_result("semaphore", r.returncode, r.stdout, r.stderr)
         self.assertTrue(out["passed"])
         self.assertNotIn("unreviewed", out)
 
