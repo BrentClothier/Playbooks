@@ -100,8 +100,18 @@ node is required.
 Shutdown is conservative: close Steam and other gaming clients, save work,
 stop AI jobs and containers before requesting it. It blocks known process
 prefixes, GPU compute processes and running containers on the default local
-Docker daemon; diagnostic failure blocks shutdown. It respects systemd
-inhibitors. This is not a complete proof of idleness: unknown CPU jobs,
+Docker daemon; diagnostic failure blocks shutdown. The only compute exception
+is a PID whose live executable matches the root-owned, non-writable native
+Sunshine binary at /usr/bin/sunshine or /usr/local/bin/sunshine, with protected
+ancestors. All reported NVIDIA hardware encoder session counts must be zero
+and the fixed loopback GameStream serverinfo endpoint on default port 47989
+must explicitly report FREE and currentgame 0. Unsupported paths, malformed
+status, active encoder sessions, busy status or unavailable telemetry block
+the exception. No credentials or remote endpoints are used. These observations
+are not a comprehensive or authenticated streaming-session inventory; software
+encoding, session races and local status spoofing remain limitations. The
+owner must disconnect active streaming sessions and save work before shutdown.
+It respects systemd inhibitors. This is not a complete proof of idleness: unknown CPU jobs,
 other container engines, active Sunshine desktop streams and unsaved GUI
 documents may escape detection, and a job can start after the check. Do not
 use autonomous or scheduled shutdown. Obtain owner confirmation before the
