@@ -44,7 +44,7 @@ ChatGPT reaches the HomeLab through an outbound-only secure MCP tunnel. The MCP 
 
 - **TrueNAS:** primary storage and application host; bounded diagnostics and backend-scoped dataset, snapshot, application lifecycle and reviewed application creation actions.
 - **Proxmox:** transitional read-only infrastructure visibility.
-- **Semaphore:** controlled execution of existing automation templates.
+- **Semaphore:** controlled execution of approved templates and fixed create-only provisioning actions.
 - **Portainer:** Docker visibility, selected container actions, and guarded Git-backed stack redeploys.
 - **UniFi:** network visibility and retained system-event telemetry.
 
@@ -71,4 +71,4 @@ Prefer small updates alongside infrastructure changes. Where practical, automati
 
 Current migration ordering and Authentik recovery gates: [operations.md](operations.md#revised-consolidation-roadmap-owner-decision-november-28-2026).
 
-Last structured review: 2026-11-28.
+Last structured review: 2026-12-10. See the dated current checkpoint in operations.md; earlier migration notes are history. The primary platform is TrueNAS 27, the gaming workstation is bare-metal Mint, and remote power provisioning is pending.
