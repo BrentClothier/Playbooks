@@ -185,6 +185,87 @@ async def prepare_backups(confirmation):
                     "coverage": "Template metadata only; owner-provisioned keys and host restrictions not verified. No tasks started."}
 
 
+
+GAMING_TEMPLATES = {"wake": "Gaming Rig - Power On", "shutdown": "Gaming Rig - Power Off"}
+
+
+async def gaming_templates(confirmation, create=False):
+    from semaphore_policy import native_endpoint, parse, template_safe
+    expected = "prepare:gaming-power-templates" if create else "inspect:gaming-power-templates"
+    if confirmation != expected:
+        raise ValueError("Exact gaming template confirmation required.")
+    if create and os.getenv("SEMAPHORE_GAMING_PREPARE_ENABLED") != "true":
+        raise PermissionError("Gaming template creation disabled.")
+    url = os.getenv("SEMAPHORE_URL", "").rstrip("/")
+    token = os.getenv("SEMAPHORE_API_TOKEN", "")
+    verify = os.getenv("SEMAPHORE_VERIFY_SSL", "true").lower() in {"true", "1", "yes", "on"}
+    all_allowed, pairs, scoped = parse(os.getenv("SEMAPHORE_ALLOWED_TEMPLATES", ""))
+    projects = scoped | {p for p, _ in pairs}
+    if not token or not native_endpoint(url, verify) or all_allowed or len(projects) != 1:
+        raise PermissionError("Expected one explicitly scoped native HomeLab project.")
+    pid = next(iter(projects))
+    prefix = f"/project/{pid}"
+    async with LOCK:
+        async with httpx.AsyncClient(base_url=url + "/api",
+                headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
+                verify=True, follow_redirects=False, trust_env=False, timeout=10) as client:
+            project = await _request(client, "GET", prefix + "/")
+            if not _matches(project, {"id": pid, "name": PROJECT}):
+                raise PermissionError("Unexpected project.")
+            repo = _find(_rows(await _request(client, "GET", prefix + "/repositories")), "HomeLab Playbooks")
+            key = _find(_rows(await _request(client, "GET", prefix + "/keys")), "Public Git - no credentials")
+            if not repo or not key or not _matches(repo, {"project_id": pid,
+                    "git_url": REPO, "git_branch": "main", "monorepo": False,
+                    "ssh_key_id": _id(key)}) or not _matches(key, {"type": "none", "project_id": pid}) or key.get("source_storage_type"):
+                raise PermissionError("Reviewed repository or no-auth key not verified.")
+            groups = _rows(await _request(client, "GET", prefix + "/environment"))
+            templates = _rows(await _request(client, "GET", prefix + "/templates"))
+            desired = {}
+            results = {}
+            for operation, name in GAMING_TEMPLATES.items():
+                group = _find(groups, name)
+                if not group or group.get("project_id") != pid:
+                    results[operation] = {"state": "PRIVATE_GROUP_REQUIRED"}
+                    continue
+                fields = {"project_id": pid, "repository_id": _id(repo),
+                          "environment_ids": [_id(group)], "app": "python",
+                          "playbook": "scripts/gaming/semaphore_power.py",
+                          "arguments": "[]", "git_branch": "main"}
+                desired[operation] = fields
+                row = _find(templates, name)
+                if row is None:
+                    results[operation] = {"state": "MISSING"}
+                else:
+                    if not gaming_template_matches(row, fields, pid):
+                        raise PermissionError("Existing gaming template differs; no overwrite.")
+                    results[operation] = {"state": "VERIFIED", "id": _id(row),
+                        "execution_allowlisted": pid in scoped or (pid, _id(row)) in pairs}
+            if len(desired) == 2 and desired["wake"]["environment_ids"] == desired["shutdown"]["environment_ids"]:
+                raise PermissionError("Distinct private variable groups required.")
+            if create:
+                if len(desired) != 2:
+                    raise ValueError("Owner must provision both private variable groups first.")
+                for operation, fields in desired.items():
+                    name = GAMING_TEMPLATES[operation]
+                    result = await _ensure(client, prefix + "/templates",
+                        {"name": name, **fields, "autorun": False,
+                         "allow_override_args_in_task": False,
+                         "allow_override_branch_in_task": False,
+                         "task_params": {}},
+                        lambda row: gaming_template_matches(row, fields, pid))
+                    results[operation] = {"state": "VERIFIED", **result,
+                        "execution_allowlisted": pid in scoped or (pid, result["id"]) in pairs}
+            return {"project_id": pid, "templates": results, "tasks_started": False,
+                    "coverage": "Metadata only; private key contents, host restrictions, workload state and actual power state not verified."}
+
+
+def gaming_template_matches(row, fields, pid):
+    from semaphore_policy import template_safe
+    template_safe(row, pid, _id(row))
+    return _matches(row, fields) and not any(row.get(k) for k in
+        ("inventory_id", "vaults", "runner_tag", "executor_image",
+         "working_directory", "build_template_id", "schedules"))
+
 def register(mcp):
     @mcp.tool
     async def semaphore_bootstrap_truenas(confirmation: str):
@@ -195,3 +276,14 @@ def register(mcp):
     async def semaphore_prepare_backup_templates(confirmation: str):
         """Create two fixed backup templates after owner installs restricted runner and private variable groups. Confirm prepare:homelab-backup-templates. No execution."""
         return await prepare_backups(confirmation)
+
+
+    @mcp.tool
+    async def semaphore_gaming_power_preflight():
+        """Inspect two fixed gaming power template definitions and execution eligibility. No credentials, writes or execution."""
+        return await gaming_templates("inspect:gaming-power-templates")
+
+    @mcp.tool
+    async def semaphore_prepare_gaming_power_templates(confirmation: str):
+        """Create only two fixed gaming power templates after owner installs restricted host helpers and separate private groups. Default disabled. Confirm prepare:gaming-power-templates. No execution or allowlist changes."""
+        return await gaming_templates(confirmation, create=True)
