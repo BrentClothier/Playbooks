@@ -1,38 +1,58 @@
-version: 2
-reviewed: 2026-11-27
+version: 3
+reviewed: 2026-12-10
 public_safe: true
 primary_platform:
   type: truenas
-  migration: hardware-and-pool-import-complete
-  storage: four-ssd-raidz1
+  os: 27.0.0
+  release_train: early-adopter
+  storage: four-2tb-sata-ssd-raidz1
+  boot: separate-nvme
+  additional_nvme:
+    count: 2
+    capacity_tb_each: 2
+    planned: separate-mirror
+    created: false
   applications: native-apps-and-custom-compose
   preserve_legacy_nfs_dataset: true
+  webshare: enabled-and-auto-start-verified
+  native_file_mcp: intentionally-disabled
+  s3: not-configured
 legacy_compute:
-  retired_as_proxmox: [proxmox2]
-  transitional: [proxmox1, proxmox3]
+  status: transitional-or-retired-verify-live
   verify_guests_and_quorum_before_retirement: true
 control_plane:
   transport: outbound-secure-tunnel
-  truenas: read-only-deployed
-  proxmox: read-only
-  semaphore: approved-templates
+  truenas: bounded-read-and-reviewed-fixed-writes
+  proxmox: legacy-read-only
+  semaphore: approved-templates-and-fixed-create-only-provisioning
   portainer: guarded-legacy-operations
   unifi: read-and-telemetry
   self_redeployment: forbidden
 storage_policy:
   independent_backup: selected-files-and-application-data
   full_media_backup: false
-  sample_restore_verified: false
-  primary_snapshot_hours: 1
-  primary_retention_days: 14
-  backup_snapshot_hours: 24
-  backup_retention_days: 30
+  legacy_sample_restore_verified: true
+  manual_four_database_restore_verified: true
+  scheduled_database_restore: sunday-first-run-unverified
+  personal_source_retention_days: 14
+  personal_replica_retention_days: 30
+  appdata_snapshot_cadence: daily
+  legacy_snapshot_cadence: hourly
   file_backup_cadence: nightly
+  personal_copy_out_restore: pending
+  offsite: deferred
+gaming:
+  platform: bare-metal-linux-mint-cinnamon
+  expected_power: off-when-unused
+  local_wol: owner-verified
+  automatic_login: owner-verified
+  local_streaming: owner-verified
+  tailnet_home_wifi_streaming: owner-verified
+  offsite_streaming: untested
+  remote_power: mcp-preflight-live-host-provisioning-pending
+  local_ai_docker: planned
 transition:
   source_of_truth: git-nonsecret-definitions
-  next_application: semaphore-postgresql
-  appdata_creation: pending-at-review
-  home_assistant: os-vm-later
-  gaming: bare-metal-linux-mint-later
-  humboldt: rebuild-from-public-sources
-  monitoring_hours: 6
+  home_assistant: authoritative-native-os-vm
+  humboldt: rebuild-native-from-public-sources
+  monitoring: daily-health-watch
