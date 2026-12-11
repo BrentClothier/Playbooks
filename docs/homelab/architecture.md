@@ -10,11 +10,11 @@ The HomeLab is optimized for:
 4. controlled ChatGPT-assisted operations;
 5. preserving clear human control over state-changing actions.
 
-## Current architecture (December 1, 2026)
+## Current architecture (December 10, 2026)
 
-Bare-metal TrueNAS 25.10.7 is the primary always-on storage and application host. The former proxmox2 system has been converted; its four-SSD RAIDZ1 pool was imported intact. Hardware selection is complete: Intel Core i5-14400, ASRock B760M Pro-A/D4, 32 GB DDR4, boot NVMe and four 2 TB SATA SSDs. The independent USB SSD is now the Backup pool. No additional hardware is required for current migration work.
+Bare-metal TrueNAS 27.0.0 Early Adopter is the primary always-on storage, application and control-plane host. Intel Core i5-14400, ASRock B760M Pro-A/D4, 32 GB DDR4, separate boot NVMe, four 2 TB SATA SSD RAIDZ1, independent USB Backup pool. Two additional 2 TB Samsung NVMe SSDs detected; planned separate mirror not created. Preserve existing pools, recovery copies and boot rollback; verify storage recovery gates before migration.
 
-Proxmox1 and Proxmox3 are transitional hosts; verify guests and quorum before retirement. Native MCP/tunnel cutover and independent TrueNAS API access have been verified; preserve recovery and legacy hosts until remaining dependency gates pass. Proxmox3 is intended to become bare-metal Linux Mint for gaming and on-demand compute. Fixed guest RAM allocation is not itself evidence of pressure.
+The gaming/on-demand compute host now runs bare-metal Linux Mint Cinnamon with i7-13700KF, RTX 3060 Ti 8 GB and 32 GB DDR5. Owner verified local WoL, automatic desktop login and Sunshine/Moonlight gaming over LAN and home Tailscale Wi-Fi. Normally off when unused. Remote Semaphore power provisioning incomplete; see automation.md. Local AI Docker/Sandboxes planned, not deployed. No current Proxmox cluster assumed; verify legacy dependencies/quorum before any retirement or cleanup. Native MCP and Semaphore remain independent of gaming power state.
 
 ## Application architecture
 
