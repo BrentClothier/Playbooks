@@ -9,7 +9,9 @@ import tempfile
 
 USERS = {"wake": "homelab-wake", "shutdown": "homelab-shutdown"}
 BLOCKERS = {"gaming_or_known_ai_process", "gpu_compute", "running_containers",
-            "host_preflight_or_execution_failed"}
+            "host_preflight_or_execution_failed", "gpu_stream_status_unavailable",
+            "gpu_encoder_active", "sunshine_app_active", "unexpected_login_session",
+            "shutdown_inhibited", "logind_poweroff_rejected_or_unknown"}
 
 
 def settings(env):

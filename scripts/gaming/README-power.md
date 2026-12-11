@@ -116,7 +116,19 @@ the exception. No credentials or remote endpoints are used. These observations
 are not a comprehensive or authenticated streaming-session inventory; software
 encoding, session races and local status spoofing remain limitations. The
 owner must disconnect active streaming sessions and save work before shutdown.
-It respects systemd inhibitors. This is not a complete proof of idleness: unknown CPU jobs,
+It checks logind sessions against a private root-owned shutdown-policy.json
+in the installed helper directory, containing only desktop_uid (the owner's
+verified numeric UID). Permit at most one local seat0 X11/Wayland user session
+for that UID and one seatless remote sshd session for homelab-shutdown; other
+sessions or invalid telemetry block. Install the policy mode 0600 with protected
+ancestors. The helper uses logind PowerOffWithFlags with the
+SD_LOGIND_ROOT_CHECK_INHIBITORS flag (1), not systemctl's client-side blanket
+session refusal, and checks shutdown block inhibitors before calling logind.
+Delay inhibitors are handled by logind. No force, ignore-inhibitors flag,
+termination of sessions or fallback power-off path. Session/workload checks
+are snapshots, not atomic with power-off; save work and disconnect streams.
+Missing policy or unsupported logind interfaces block shutdown. A rejected or
+ambiguous request must not be automatically retried. This is not a complete proof of idleness: unknown CPU jobs,
 other container engines, active Sunshine desktop streams and unsaved GUI
 documents may escape detection, and a job can start after the check. Do not
 use autonomous or scheduled shutdown. Obtain owner confirmation before the
