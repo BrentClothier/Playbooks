@@ -134,7 +134,15 @@ documents may escape detection, and a job can start after the check. Do not
 use autonomous or scheduled shutdown. Obtain owner confirmation before the
 first live power-off test; do not force or kill workloads to make it pass.
 A connection lost during graceful poweroff is an ambiguous outcome, not a
-reason to retry; verify the machine independently. Use owner local console
+reason to retry; verify the machine independently. The client distinguishes
+request_accepted (clean SSH result), host_acknowledged_transport_error
+(valid affirmative host response but nonzero SSH exit), blocked (recognized
+preflight rejection), and outcome_unknown (ambiguous or missing response).
+host_acknowledged is separate from accepted and may be null when no valid
+reply arrived. state_verified remains false for every runner response. An
+ambiguous result retains a nonzero task exit; Semaphore may display Error
+even when the machine actually shut down. Read the structured outcome, not
+the task color alone. No automatic retry or conversion to verified success. Use owner local console
 for any failure, not a bypass of the guard.
 
 Rollback: revoke the two public keys, remove only the corresponding sudo
