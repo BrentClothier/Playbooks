@@ -31,8 +31,10 @@ def settings(env):
     return op, host, public, key
 
 
-def run(env):
+def run(env, expected):
     op, host, public, key = settings(env)
+    if op != expected:
+        raise ValueError("Task operation mismatch.")
     with tempfile.TemporaryDirectory(prefix="power-ssh-") as tmp:
         private = Path(tmp) / "identity"
         fd = os.open(private, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -64,11 +66,11 @@ def run(env):
     return safe
 
 
-if __name__ == "__main__":
+def main(expected):
     try:
-        result = run(os.environ)
+        result = run(os.environ, expected)
     except (OSError, ValueError, subprocess.SubprocessError):
         result = {"accepted": False, "state_verified": False,
                   "error": "Restricted request failed or outcome unknown; verify host before retrying."}
     print(json.dumps(result, sort_keys=True))
-    raise SystemExit(0 if result["accepted"] else 1)
+    return 0 if result["accepted"] else 1
