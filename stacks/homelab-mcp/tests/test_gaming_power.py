@@ -66,6 +66,12 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             client.settings({"HOMELAB_POWER_OPERATION": "shell"})
 
+    def test_mismatched_operation_never_connects(self):
+        with patch.object(client, "settings", return_value=("shutdown", "host", "public", b"private")), patch.object(client.subprocess, "run") as run:
+            with self.assertRaises(ValueError):
+                client.run({}, "wake")
+            run.assert_not_called()
+
     def test_reject_option_injection(self):
         with self.assertRaises(ValueError):
             client.settings({"HOMELAB_POWER_OPERATION": "wake", "HOMELAB_POWER_HOST": "-oProxyCommand=x"})
@@ -99,7 +105,7 @@ class TemplateTests(unittest.IsolatedAsyncioTestCase):
 
     def test_template_override_rejected(self):
         fields = {"project_id": 1, "repository_id": 1, "environment_ids": [4],
-                  "app": "python", "playbook": "scripts/gaming/semaphore_power.py",
+                  "app": "python", "playbook": "scripts/gaming/semaphore_wake.py",
                   "arguments": "[]", "git_branch": "main"}
         row = {"id": 4, **fields}
         self.assertTrue(bootstrap.gaming_template_matches(row, fields, 1))
