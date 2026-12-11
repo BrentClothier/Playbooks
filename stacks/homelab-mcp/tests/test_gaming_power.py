@@ -61,6 +61,51 @@ class HostTests(unittest.TestCase):
             self.assertEqual(host.shutdown_guard(), "running_containers")
 
 
+    def test_gpu_sunshine_idle(self):
+        with patch.object(host, "checked", side_effect=["123", "0"]), patch.object(host, "trusted_sunshine", return_value=True), patch.object(host, "sunshine_app_idle", return_value=True):
+            self.assertIsNone(host.gpu_blocker())
+
+    def test_gpu_unknown_process_still_blocks(self):
+        with patch.object(host, "checked", return_value="123\n456"), patch.object(host, "trusted_sunshine", side_effect=[True, False]), patch.object(host, "sunshine_app_idle") as idle:
+            self.assertEqual(host.gpu_blocker(), "gpu_compute")
+            idle.assert_not_called()
+
+    def test_encoder_active_and_invalid_telemetry(self):
+        for counts, expected in [("0\n1", "gpu_encoder_active"), ("N/A", "gpu_stream_status_unavailable"), ("", "gpu_stream_status_unavailable")]:
+            with self.subTest(counts=counts), patch.object(host, "checked", side_effect=["123", counts]), patch.object(host, "trusted_sunshine", return_value=True):
+                self.assertEqual(host.gpu_blocker(), expected)
+
+    def test_sunshine_busy_and_identity_change(self):
+        with patch.object(host, "checked", side_effect=["123", "0"]), patch.object(host, "trusted_sunshine", return_value=True), patch.object(host, "sunshine_app_idle", return_value=False):
+            self.assertEqual(host.gpu_blocker(), "sunshine_app_active")
+        with patch.object(host, "checked", side_effect=["123", "0"]), patch.object(host, "trusted_sunshine", side_effect=[True, False]), patch.object(host, "sunshine_app_idle", return_value=True):
+            self.assertEqual(host.gpu_blocker(), "gpu_compute")
+
+    def test_untrusted_sunshine_path(self):
+        with patch.object(host.os, "readlink", return_value="/tmp/sunshine"):
+            self.assertFalse(host.trusted_sunshine("123"))
+
+    def test_sunshine_status_requires_explicit_idle(self):
+        for payload, expected in [
+            (b'<root status_code="200"><state>SUNSHINE_SERVER_FREE</state><currentgame>0</currentgame></root>', True),
+            (b'<root status_code="200"><state>SUNSHINE_SERVER_BUSY</state><currentgame>123</currentgame></root>', False),
+            (b'<root status_code="200"><state>SUNSHINE_SERVER_FREE</state><currentgame>123</currentgame></root>', False),
+            (b'<root status_code="200"><state>SUNSHINE_SERVER_FREE</state></root>', None),
+            (b'not xml', None),
+        ]:
+            with self.subTest(payload=payload), patch.object(host.http.client, "HTTPConnection") as connect:
+                response = connect.return_value.getresponse.return_value
+                response.status = 200
+                response.read.return_value = payload
+                if expected is None:
+                    with self.assertRaises((ValueError, RuntimeError)):
+                        host.sunshine_app_idle()
+                else:
+                    self.assertEqual(host.sunshine_app_idle(), expected)
+                connect.assert_called_once_with("127.0.0.1", 47989, timeout=3)
+                connect.return_value.close.assert_called_once()
+
+
 class ClientTests(unittest.TestCase):
     def test_reject_invalid_operation(self):
         with self.assertRaises(ValueError):

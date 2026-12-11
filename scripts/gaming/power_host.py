@@ -1,5 +1,6 @@
 """Fixed host-side gaming power operations. Install reviewed copies on hosts."""
 import argparse
+import http.client
 import ipaddress
 import json
 import os
@@ -11,6 +12,7 @@ import stat
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 
 SAFE_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 BLOCK_PREFIXES = ("steam", "wine", "pressure-vessel", "gamescope",
@@ -78,15 +80,93 @@ def gaming_processes():
     return False
 
 
+def trusted_sunshine(pid):
+    """Only exempt the actual installed executable, never a process name."""
+    proc_exe = Path("/proc") / str(pid) / "exe"
+    try:
+        target = Path(os.readlink(proc_exe))
+        if target not in (Path("/usr/bin/sunshine"), Path("/usr/local/bin/sunshine")):
+            return False
+        for parent in target.parents:
+            st = parent.lstat()
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+                return False
+        st = target.lstat()
+        return (stat.S_ISREG(st.st_mode) and st.st_uid == 0
+                and not st.st_mode & 0o022 and bool(st.st_mode & 0o111)
+                and os.path.samestat(st, proc_exe.stat()))
+    except OSError:
+        return False
+
+
+def sunshine_app_idle():
+    """Require the local GameStream protocol to report no launched app.
+
+    This is an additional conservative signal, not a complete session API.
+    Never follow redirects, send credentials, or contact a non-loopback host.
+    """
+    conn = http.client.HTTPConnection("127.0.0.1", 47989, timeout=3)
+    try:
+        conn.request("GET", "/serverinfo")
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError("Sunshine status unavailable.")
+        data = response.read(16385)
+        if len(data) > 16384 or b"<!" in data:
+            raise ValueError("Invalid Sunshine status.")
+        root = ET.fromstring(data)
+        if root.tag != "root" or root.get("status_code") != "200":
+            raise ValueError("Invalid Sunshine status.")
+        states = root.findall("state")
+        apps = root.findall("currentgame")
+        if len(states) != 1 or len(apps) != 1:
+            raise ValueError("Incomplete Sunshine status.")
+        state, app = states[0].text, apps[0].text
+        if state not in ("SUNSHINE_SERVER_FREE", "SUNSHINE_SERVER_BUSY") or not re.fullmatch(r"[0-9]+", app or ""):
+            raise ValueError("Unknown Sunshine status.")
+        return state == "SUNSHINE_SERVER_FREE" and app == "0"
+    except (ET.ParseError, http.client.HTTPException) as exc:
+        raise RuntimeError("Sunshine status unavailable.") from exc
+    finally:
+        conn.close()
+
+
+def gpu_blocker():
+    # Unknown compute processes, missing PIDs and unsupported telemetry
+    # never get an exception. Empty compute results preserve the old policy.
+    raw = checked(["/usr/bin/nvidia-smi", "--query-compute-apps=pid",
+                   "--format=csv,noheader,nounits"]).strip()
+    if not raw:
+        return None
+    pids = [line.strip() for line in raw.splitlines()]
+    if any(not re.fullmatch(r"[1-9][0-9]*", pid) for pid in pids):
+        return "gpu_compute"
+    if not all(trusted_sunshine(pid) for pid in pids):
+        return "gpu_compute"
+    # Require valid zero active NVENC sessions on every reported GPU.
+    # This is a hardware-encoder signal, not proof of no software stream.
+    counts = checked(["/usr/bin/nvidia-smi", "--query-gpu=encoder.stats.sessionCount",
+                      "--format=csv,noheader,nounits"]).strip().splitlines()
+    if not counts or any(not re.fullmatch(r"[0-9]+", count.strip()) for count in counts):
+        return "gpu_stream_status_unavailable"
+    if any(int(count) != 0 for count in counts):
+        return "gpu_encoder_active"
+    if not sunshine_app_idle():
+        return "sunshine_app_active"
+    # Recheck compute identity after the session probes.
+    if any(not trusted_sunshine(pid) for pid in pids):
+        return "gpu_compute"
+    return None
+
+
 def shutdown_guard():
     if os.geteuid() != 0:
         raise PermissionError("Shutdown helper requires root.")
     if gaming_processes():
         return "gaming_or_known_ai_process"
-    # Require the NVIDIA query to succeed, even if no compute processes exist.
-    if checked(["/usr/bin/nvidia-smi", "--query-compute-apps=pid",
-                "--format=csv,noheader,nounits"]).strip():
-        return "gpu_compute"
+    blocker = gpu_blocker()
+    if blocker:
+        return blocker
     docker = shutil.which("docker", path=SAFE_ENV["PATH"])
     if docker:
         # Fail closed if the installed daemon cannot be queried. Owner can
