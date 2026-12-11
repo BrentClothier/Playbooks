@@ -172,3 +172,7 @@ only after resources/state and dependencies have been reconciled.
 4. ingest agenda/document attachments and extract text;
 5. add embedding generation and semantic retrieval;
 6. expand to budgets, audits, contracts, finance, planning, and permits.
+
+## December 10, 2026: rebuild checkpoint (supersedes legacy VM plan)
+
+Owner reports old Humboldt runtime gone; no live replacement verified. Rebuild from reviewed stacks/humboldt-data Git source, native TrueNAS custom app and persistent datasets, private PostgreSQL/PostGIS/pgvector. Historical counts and schemas are not live data. Preserve any recoverable archive and reconcile isolated legacy IaC/state; no generic destroy. Owner wants a working demo for the December 18 meeting. Prioritize Legistar ingestion and provenance, raw public documents in dedicated S3 object storage, extraction (Docling candidate), then embedding and fixed query API/MCP; schedule ETL in Semaphore and establish independent DB/data backups. Native S3 service not yet enabled or configured; verify TrueNAS 27 supported licensing/API/bucket and recovery semantics before implementation. Keep S3 credentials private and distinct from personal WebShare; native personal-file MCP remains disabled. Consider NVMe for database and SATA for bulk raw docs after recovery/capacity checks. Proposed design is not a deployed system; verify ingestion, counts, provenance and API results for the demo.
