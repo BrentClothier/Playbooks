@@ -61,10 +61,24 @@ def run(env, expected):
     result = json.loads(p.stdout)
     if not isinstance(result, dict) or result.get("operation") != op or type(result.get("accepted")) is not bool:
         raise ValueError("Unexpected runner result.")
+    # A shutdown can interrupt its own SSH exit-status exchange. Preserve
+    # the host acknowledgement separately from a clean transport result.
+    # Neither one proves actual power state.
     safe = {"operation": op, "accepted": result["accepted"] and p.returncode == 0,
-            "state_verified": False}
-    if isinstance(result.get("blocker"), str) and result["blocker"] in BLOCKERS:
-        safe["blocker"] = result["blocker"]
+            "host_acknowledged": result["accepted"], "state_verified": False}
+    blocker = result.get("blocker")
+    if not result["accepted"] and isinstance(blocker, str) and blocker in BLOCKERS:
+        safe["blocker"] = blocker
+    if safe["accepted"]:
+        safe["outcome"] = "request_accepted"
+    elif result["accepted"]:
+        safe["outcome"] = "host_acknowledged_transport_error"
+        safe["next_step"] = "Verify actual power state before retrying."
+    elif blocker in ("host_preflight_or_execution_failed", "logind_poweroff_rejected_or_unknown") or "blocker" not in safe or p.returncode != 1:
+        safe["outcome"] = "outcome_unknown"
+        safe["next_step"] = "Verify actual power state before retrying."
+    else:
+        safe["outcome"] = "blocked"
     return safe
 
 
@@ -72,7 +86,8 @@ def main(expected):
     try:
         result = run(os.environ, expected)
     except (OSError, ValueError, subprocess.SubprocessError):
-        result = {"accepted": False, "state_verified": False,
-                  "error": "Restricted request failed or outcome unknown; verify host before retrying."}
+        result = {"operation": expected, "accepted": False, "state_verified": False,
+                  "host_acknowledged": None, "outcome": "outcome_unknown",
+                  "next_step": "Verify actual power state before retrying."}
     print(json.dumps(result, sort_keys=True))
     return 0 if result["accepted"] else 1
