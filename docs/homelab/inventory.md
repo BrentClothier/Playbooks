@@ -1,16 +1,18 @@
 # Logical Inventory
 
-Reviewed November 27, 2026; not live telemetry.
+Reviewed December 10, 2026 (Pacific); dated operating context, not live telemetry.
 
 | Role | Platform / lifecycle |
 | --- | --- |
-| Primary storage and future apps | Bare-metal TrueNAS, former proxmox2; pool imported intact |
-| Legacy compute | Proxmox1 and Proxmox3; verify live guests and quorum |
-| Management | Existing admin Docker host, HomeLab MCP, outbound tunnel, Semaphore and Portainer; retain until replacement verified |
-| Network | UniFi Network/Protect; Tailscale native TrueNAS app, Nginx Proxy Manager retained for local access |
-| Backup | Independent USB SSD on TrueNAS; selected files and app data |
-| Future gaming | Proxmox3 eventually bare-metal Linux Mint, normally off |
+| Primary storage and compute | Bare-metal TrueNAS 27.0.0 Early Adopter; i5-14400, ASRock B760M Pro-A/D4, 32 GB DDR4; four 2 TB SATA SSD RAIDZ1, separate boot NVMe |
+| Additional storage | Two Samsung 980 PRO 2 TB NVMe detected; separate mirror planned, not created |
+| Backup | Independent USB SSD Backup pool; selected files, app data and logical database archives; not full media or offsite backup |
+| Management | Native HomeLab MCP and outbound tunnel, Semaphore/PostgreSQL on TrueNAS; legacy Portainer/Proxmox visibility not proof of availability |
+| Native apps | Plex, qBittorrent, Audiobookshelf, RomM 5.5.2, Authentik, Mealie, Tailscale, Semaphore, HomeLab MCP; all nine reported RUNNING after PR #75 deployment |
+| Home automation | Native Home Assistant OS VM on TrueNAS; intended always-on; legacy guests intentionally stopped; Matter/Thread deferred |
+| Network | UniFi Network/Protect; native Tailscale on NAS and gaming workstation; private KVM; no new public ingress |
+| Personal files | SMB and WebShare on Personal dataset; WebShare auto-start verified; native file MCP deliberately disabled |
+| Gaming and on-demand AI | Bare-metal Linux Mint Cinnamon; i7-13700KF, RTX 3060 Ti 8 GB, 32 GB DDR5, two 1 TB SATA SSDs; normally off; local WoL/auto-login/streaming owner verified |
+| Humboldt | Native TrueNAS rebuild planned; old runtime owner-reported gone; S3, DB and ingestion pipeline not yet deployed |
 
-## Application migration
-
-Fresh Semaphore + PostgreSQL first, then management services, Plex (Intel Quick Sync), Audiobookshelf, Servarr, RomM/MariaDB, Nginx Proxy Manager, MinIO if needed. Rebuild Humboldt and Home Assistant OS VM later. Tailscale was the sole native app in the November 27 live check; dedicated appdata hierarchy was absent. Verify current inventory rather than assume this persists. Authentik retention depends on actual SSO dependencies. Mealie intentionally stopped, Family Archive and Paperless retired; do not recreate without request. Unknown guest IDs 109/111 are not confirmed cleanup candidates. Never delete the old NFS backing dataset. No self-redeployment of HomeLab MCP.
+Preserve remaining legacy data/recovery sources; verify actual guest identities and quorum before retirement or deletion. Do not assume old Proxmox host numbering maps to current workstation. The second gaming SSD was preserved; verify contents before any destructive changes. Family Archive and Paperless retired; do not recreate without request. See operations.md, automation.md and storage-backups.md for current gates and historical evidence. No self-redeployment of HomeLab MCP.
