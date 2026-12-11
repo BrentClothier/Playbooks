@@ -4,9 +4,11 @@ import http.client
 import ipaddress
 import json
 import os
+import pwd
 from pathlib import Path
 import re
 import shutil
+import shlex
 import socket
 import stat
 import subprocess
@@ -187,6 +189,89 @@ def gpu_blocker():
     return None
 
 
+LOGIN1 = ["/usr/bin/busctl", "--system", "--no-pager",
+          "--allow-interactive-authorization=no", "call",
+          "org.freedesktop.login1", "/org/freedesktop/login1",
+          "org.freedesktop.login1.Manager"]
+SHUTDOWN_POLICY = Path("/opt/homelab-gaming-power/shutdown-policy.json")
+
+
+def login1_rows(method, signature, width):
+    # busctl's terse output contains the signature, array length and fields.
+    # Reject incomplete or unfamiliar representations rather than guessing.
+    fields = shlex.split(checked(LOGIN1 + [method]))
+    if (len(fields) < 2 or fields[0] != signature
+            or not re.fullmatch(r"[0-9]+", fields[1])
+            or len(fields) != 2 + int(fields[1]) * width):
+        raise ValueError("Invalid logind response.")
+    return [fields[i:i + width] for i in range(2, len(fields), width)]
+
+
+def session_properties(session):
+    if not re.fullmatch(r"[A-Za-z0-9]+", session):
+        raise ValueError("Invalid session ID.")
+    wanted = {"Type", "Class", "Remote", "Service"}
+    output = checked(["/usr/bin/loginctl", "--no-pager",
+                      "--property=Type", "--property=Class",
+                      "--property=Remote", "--property=Service",
+                      "show-session", session])
+    result = {}
+    for line in output.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or key not in wanted or key in result:
+            raise ValueError("Invalid session properties.")
+        result[key] = value
+    if set(result) != wanted:
+        raise ValueError("Missing session properties.")
+    return result
+
+
+def login_session_blocker():
+    # Owner configures a single expected desktop UID privately. No generic
+    # account exemption or implicit trust of the first logged-in user.
+    policy = load_config(SHUTDOWN_POLICY)
+    if (not isinstance(policy, dict) or set(policy) != {"desktop_uid"}
+            or type(policy["desktop_uid"]) is not int
+            or not 0 < policy["desktop_uid"] < 2**32 - 1):
+        raise ValueError("Invalid shutdown policy.")
+    try:
+        runner = pwd.getpwnam("homelab-shutdown")
+    except KeyError as exc:
+        raise ValueError("Missing shutdown account.") from exc
+    if runner.pw_uid == 0 or runner.pw_uid == policy["desktop_uid"]:
+        raise ValueError("Invalid shutdown account.")
+    desktop_count = runner_count = 0
+    for session, uid, name, seat, _ in login1_rows("ListSessions", "a(susso)", 5):
+        if not re.fullmatch(r"[0-9]+", uid):
+            raise ValueError("Invalid session UID.")
+        if int(uid) == policy["desktop_uid"] and seat == "seat0":
+            props = session_properties(session)
+            if (props["Type"] not in ("x11", "wayland") or props["Class"] != "user"
+                    or props["Remote"] != "no"):
+                return "unexpected_login_session"
+            desktop_count += 1
+        elif (int(uid) == runner.pw_uid and name == runner.pw_name and not seat):
+            props = session_properties(session)
+            if props["Service"] != "sshd" or props["Remote"] != "yes":
+                return "unexpected_login_session"
+            runner_count += 1
+        else:
+            return "unexpected_login_session"
+    if desktop_count > 1 or runner_count > 1:
+        return "unexpected_login_session"
+    return None
+
+
+def shutdown_inhibitor_blocker():
+    for what, _, _, mode, uid, pid in login1_rows("ListInhibitors", "a(ssssuu)", 6):
+        if not uid.isdecimal() or not pid.isdecimal() or not what:
+            raise ValueError("Invalid inhibitor record.")
+        if "shutdown" in what.split(":") and mode != "delay":
+            return "shutdown_inhibited"
+    # Delay locks are honored by logind itself.
+    return None
+
+
 def shutdown_guard():
     if os.geteuid() != 0:
         raise PermissionError("Shutdown helper requires root.")
@@ -201,15 +286,25 @@ def shutdown_guard():
         # leave it running with zero containers before remote shutdown.
         if checked([docker, "--host", "unix:///var/run/docker.sock", "ps", "-q"]).strip():
             return "running_containers"
-    return None
+    blocker = login_session_blocker()
+    if blocker:
+        return blocker
+    return shutdown_inhibitor_blocker()
 
 
 def shutdown():
     blocker = shutdown_guard()
     if blocker:
         return {"operation": "shutdown", "accepted": False, "blocker": blocker}
-    # Do not force, bypass inhibitors, kill games, or use a hardware power cut.
-    checked(["/usr/bin/systemctl", "--check-inhibitors=yes", "poweroff"])
+    # logind's native call avoids systemctl's client-side blanket rejection
+    # of other login sessions. Flag 1 (SD_LOGIND_ROOT_CHECK_INHIBITORS)
+    # makes logind honor inhibitors even for this privileged caller.
+    # No force, ignore-inhibitors flag, fallback or session termination.
+    try:
+        checked(LOGIN1 + ["PowerOffWithFlags", "t", "1"])
+    except RuntimeError:
+        return {"operation": "shutdown", "accepted": False,
+                "blocker": "logind_poweroff_rejected_or_unknown"}
     return {"operation": "shutdown", "accepted": True}
 
 
