@@ -229,7 +229,7 @@ async def gaming_templates(confirmation, create=False):
                     continue
                 fields = {"project_id": pid, "repository_id": _id(repo),
                           "environment_ids": [_id(group)], "app": "python",
-                          "playbook": "scripts/gaming/semaphore_power.py",
+                          "playbook": f"scripts/gaming/semaphore_{operation}.py",
                           "arguments": "[]", "git_branch": "main"}
                 desired[operation] = fields
                 row = _find(templates, name)
