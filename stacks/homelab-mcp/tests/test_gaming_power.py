@@ -45,7 +45,7 @@ class HostTests(unittest.TestCase):
     def test_guarded_poweroff_command(self):
         with patch.object(host, "shutdown_guard", return_value=None), patch.object(host, "checked") as run:
             self.assertTrue(host.shutdown()["accepted"])
-            run.assert_called_once_with(["/usr/bin/systemctl", "--check-inhibitors=yes", "poweroff"])
+            run.assert_called_once_with(host.LOGIN1 + ["PowerOffWithFlags", "t", "1"])
 
     def test_no_root(self):
         with patch.object(host.os, "geteuid", return_value=1000):
@@ -149,6 +149,52 @@ class HostTests(unittest.TestCase):
             self.assertFalse(host.protected_executable_matches(target, binary))
 
 
+    def test_session_policy_only_allows_expected_desktop_and_runner(self):
+        from types import SimpleNamespace
+        desktop = ["2", "1000", "owner", "seat0", "/session/2"]
+        runner = ["c3", "998", "homelab-shutdown", "", "/session/c3"]
+        desktop_props = {"Type": "x11", "Class": "user", "Remote": "no", "Service": "lightdm"}
+        runner_props = {"Type": "tty", "Class": "user", "Remote": "yes", "Service": "sshd"}
+        with patch.object(host, "load_config", return_value={"desktop_uid": 1000}), patch.object(host.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=998, pw_name="homelab-shutdown")), patch.object(host, "login1_rows") as rows, patch.object(host, "session_properties", side_effect=lambda s: desktop_props if s == "2" else runner_props):
+            rows.return_value = [desktop, runner]
+            self.assertIsNone(host.login_session_blocker())
+            rows.return_value = [desktop, runner, ["4", "1001", "other", "seat1", "/session/4"]]
+            self.assertEqual(host.login_session_blocker(), "unexpected_login_session")
+            rows.return_value = [desktop, runner, runner]
+            self.assertEqual(host.login_session_blocker(), "unexpected_login_session")
+            rows.return_value = [desktop, ["5", "1000", "owner", "", "/session/5"]]
+            self.assertEqual(host.login_session_blocker(), "unexpected_login_session")
+            rows.return_value = [desktop, runner]
+            desktop_props["Remote"] = "yes"
+            self.assertEqual(host.login_session_blocker(), "unexpected_login_session")
+
+    def test_shutdown_policy_invalid_fails_closed(self):
+        for policy in ({}, {"desktop_uid": 0}, {"desktop_uid": True}, {"desktop_uid": "1000"}):
+            with patch.object(host, "load_config", return_value=policy), self.assertRaises(ValueError):
+                host.login_session_blocker()
+
+    def test_busctl_rows_and_malformed_response(self):
+        with patch.object(host, "checked", return_value='a(susso) 2 "2" 1000 "owner" "seat0" "/s/2" "c3" 998 "homelab-shutdown" "" "/s/c3"'):
+            self.assertEqual(host.login1_rows("ListSessions", "a(susso)", 5)[1][3], "")
+        for bad in ("", "a(susso) 1", "a(susso) 0 extra", "wrong 0"):
+            with patch.object(host, "checked", return_value=bad), self.assertRaises(ValueError):
+                host.login1_rows("ListSessions", "a(susso)", 5)
+
+    def test_shutdown_inhibitors(self):
+        with patch.object(host, "login1_rows") as rows:
+            rows.return_value = [["sleep", "who", "why", "block", "1000", "23"],
+                                 ["shutdown:sleep", "who", "why", "delay", "1000", "24"]]
+            self.assertIsNone(host.shutdown_inhibitor_blocker())
+            for mode in ("block", "block-weak", "unknown"):
+                rows.return_value = [["shutdown:sleep", "who", "why", mode, "1000", "23"]]
+                self.assertEqual(host.shutdown_inhibitor_blocker(), "shutdown_inhibited")
+
+    def test_logind_rejection_has_no_fallback(self):
+        with patch.object(host, "shutdown_guard", return_value=None), patch.object(host, "checked", side_effect=RuntimeError("rejected")) as run:
+            self.assertEqual(host.shutdown()["blocker"], "logind_poweroff_rejected_or_unknown")
+            run.assert_called_once_with(host.LOGIN1 + ["PowerOffWithFlags", "t", "1"])
+
+
 class ClientTests(unittest.TestCase):
     def test_reject_invalid_operation(self):
         with self.assertRaises(ValueError):
@@ -163,6 +209,17 @@ class ClientTests(unittest.TestCase):
     def test_reject_option_injection(self):
         with self.assertRaises(ValueError):
             client.settings({"HOMELAB_POWER_OPERATION": "wake", "HOMELAB_POWER_HOST": "-oProxyCommand=x"})
+
+
+    def test_new_blocker_codes_forwarded_without_raw_errors(self):
+        import json
+        from types import SimpleNamespace
+        for blocker in ("gpu_stream_status_unavailable", "gpu_encoder_active", "sunshine_app_active", "unexpected_login_session", "shutdown_inhibited", "logind_poweroff_rejected_or_unknown", "untrusted arbitrary detail"):
+            stdout = json.dumps({"operation": "shutdown", "accepted": False, "blocker": blocker}).encode()
+            with patch.object(client, "settings", return_value=("shutdown", "host", "public", b"private")), patch.object(client.subprocess, "run", return_value=SimpleNamespace(stdout=stdout, returncode=1)):
+                result = client.run({}, "shutdown")
+                self.assertFalse(result["accepted"])
+                self.assertEqual(result.get("blocker"), blocker if blocker in client.BLOCKERS else None)
 
 
 class TemplateTests(unittest.IsolatedAsyncioTestCase):
