@@ -106,6 +106,49 @@ class HostTests(unittest.TestCase):
                 connect.return_value.close.assert_called_once()
 
 
+    def test_flatpak_sunshine_requires_host_inode_match(self):
+        base = host.SYSTEM_SUNSHINE / "x86_64" / "stable"
+        deployment = base / ("a" * 64)
+        live = MagicMock()
+        with patch.object(Path, "resolve", return_value=deployment), patch.object(host, "protected_executable_matches", return_value=True) as match:
+            self.assertTrue(host.system_flatpak_sunshine_matches(live))
+            match.assert_called_once_with(deployment / "files/bin/sunshine", live)
+        with patch.object(Path, "resolve", return_value=deployment), patch.object(host, "protected_executable_matches", return_value=False):
+            self.assertFalse(host.system_flatpak_sunshine_matches(live))
+
+    def test_flatpak_rejects_user_path_and_wrong_package(self):
+        for deployment in (Path("/home/test/.local/share/flatpak/app/dev.lizardbyte.app.Sunshine/x86_64/stable") / ("a" * 64),
+                           Path("/var/lib/flatpak/app/example.other/x86_64/stable") / ("b" * 64),
+                           host.SYSTEM_SUNSHINE / "x86_64/stable/not-a-commit"):
+            with self.subTest(deployment=deployment), patch.object(Path, "resolve", return_value=deployment), patch.object(host, "protected_executable_matches") as match:
+                self.assertFalse(host.system_flatpak_sunshine_matches(MagicMock()))
+                match.assert_not_called()
+
+    def test_flatpak_sandbox_path_not_sufficient(self):
+        with patch.object(host.os, "readlink", return_value="/app/bin/sunshine"), patch.object(Path, "stat") as st, patch.object(host, "system_flatpak_sunshine_matches", return_value=False) as match:
+            self.assertFalse(host.trusted_sunshine("123"))
+            match.assert_called_once_with(st.return_value)
+        with patch.object(host.os, "readlink", return_value="/app/bin/sunshine"), patch.object(Path, "stat"), patch.object(host, "system_flatpak_sunshine_matches", return_value=True):
+            self.assertTrue(host.trusted_sunshine("123"))
+
+    def test_protected_executable_rejects_writable_or_wrong_inode(self):
+        import stat
+        from types import SimpleNamespace
+        target = Path("/usr/bin/sunshine")
+        directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+        binary = SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=0, st_dev=1, st_ino=2)
+        def lstat(path):
+            return binary if path == target else directory
+        with patch.object(Path, "lstat", autospec=True, side_effect=lstat):
+            self.assertTrue(host.protected_executable_matches(target, binary))
+            self.assertFalse(host.protected_executable_matches(target, SimpleNamespace(st_dev=1, st_ino=3)))
+            binary.st_mode = stat.S_IFREG | 0o777
+            self.assertFalse(host.protected_executable_matches(target, binary))
+            binary.st_mode = stat.S_IFREG | 0o755
+            directory.st_mode = stat.S_IFDIR | 0o775
+            self.assertFalse(host.protected_executable_matches(target, binary))
+
+
 class ClientTests(unittest.TestCase):
     def test_reject_invalid_operation(self):
         with self.assertRaises(ValueError):

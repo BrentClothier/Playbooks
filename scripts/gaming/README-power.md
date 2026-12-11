@@ -102,8 +102,13 @@ stop AI jobs and containers before requesting it. It blocks known process
 prefixes, GPU compute processes and running containers on the default local
 Docker daemon; diagnostic failure blocks shutdown. The only compute exception
 is a PID whose live executable matches the root-owned, non-writable native
-Sunshine binary at /usr/bin/sunshine or /usr/local/bin/sunshine, with protected
-ancestors. All reported NVIDIA hardware encoder session counts must be zero
+Sunshine binary at /usr/bin/sunshine or /usr/local/bin/sunshine, or a
+system-installed stable Sunshine Flatpak (dev.lizardbyte.app.Sunshine). For
+Flatpak, the sandbox-visible /app/bin/sunshine is insufficient: the actual
+executable device/inode must match the protected active system deployment
+under /var/lib/flatpak/app, with root-owned non-writable ancestors. User
+installations, unexpected deployment paths, and stale or mismatched binaries
+are not exempt. All reported NVIDIA hardware encoder session counts must be zero
 and the fixed loopback GameStream serverinfo endpoint on default port 47989
 must explicitly report FREE and currentgame 0. Unsupported paths, malformed
 status, active encoder sessions, busy status or unavailable telemetry block

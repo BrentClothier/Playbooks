@@ -80,22 +80,50 @@ def gaming_processes():
     return False
 
 
+SYSTEM_SUNSHINE = Path("/var/lib/flatpak/app/dev.lizardbyte.app.Sunshine")
+
+
+def protected_executable_matches(target, live_stat):
+    """Require a root-controlled host path and the same device/inode."""
+    for parent in target.parents:
+        st = parent.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+            return False
+    st = target.lstat()
+    return (stat.S_ISREG(st.st_mode) and st.st_uid == 0
+            and not st.st_mode & 0o022 and bool(st.st_mode & 0o111)
+            and os.path.samestat(st, live_stat))
+
+
+def system_flatpak_sunshine_matches(live_stat):
+    # /app/bin/sunshine is the sandbox-visible path, not a trusted identity.
+    # Match only the installed system app's active deployment, never a
+    # user-controlled Flatpak tree or a path supplied by the process.
+    for arch in ("x86_64", "aarch64"):
+        base = SYSTEM_SUNSHINE / arch / "stable"
+        try:
+            deployment = (base / "active").resolve(strict=True)
+            if deployment.parent != base or not re.fullmatch(r"[0-9a-f]{64}", deployment.name):
+                continue
+            candidate = deployment / "files/bin/sunshine"
+            if protected_executable_matches(candidate, live_stat):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def trusted_sunshine(pid):
     """Only exempt the actual installed executable, never a process name."""
     proc_exe = Path("/proc") / str(pid) / "exe"
     try:
         target = Path(os.readlink(proc_exe))
+        if target == Path("/app/bin/sunshine"):
+            return system_flatpak_sunshine_matches(proc_exe.stat())
         if target not in (Path("/usr/bin/sunshine"), Path("/usr/local/bin/sunshine")):
             return False
-        for parent in target.parents:
-            st = parent.lstat()
-            if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
-                return False
-        st = target.lstat()
-        return (stat.S_ISREG(st.st_mode) and st.st_uid == 0
-                and not st.st_mode & 0o022 and bool(st.st_mode & 0o111)
-                and os.path.samestat(st, proc_exe.stat()))
-    except OSError:
+        return protected_executable_matches(target, proc_exe.stat())
+    except (OSError, RuntimeError):
         return False
 
 
