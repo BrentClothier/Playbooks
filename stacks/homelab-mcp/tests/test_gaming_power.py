@@ -222,6 +222,44 @@ class ClientTests(unittest.TestCase):
                 self.assertEqual(result.get("blocker"), blocker if blocker in client.BLOCKERS else None)
 
 
+    def test_power_outcome_classification(self):
+        import json
+        from types import SimpleNamespace
+        cases = [
+            (True, 0, None, "request_accepted"),
+            (True, 255, None, "host_acknowledged_transport_error"),
+            (True, 1, None, "host_acknowledged_transport_error"),
+            (False, 1, "gpu_encoder_active", "blocked"),
+            (False, 1, "logind_poweroff_rejected_or_unknown", "outcome_unknown"),
+            (False, 1, "host_preflight_or_execution_failed", "outcome_unknown"),
+            (False, 1, None, "outcome_unknown"),
+            (False, 255, "gpu_encoder_active", "outcome_unknown"),
+        ]
+        for ack, rc, blocker, outcome in cases:
+            with self.subTest(ack=ack, rc=rc, blocker=blocker):
+                stdout = json.dumps({"operation": "shutdown", "accepted": ack, "blocker": blocker}).encode()
+                with patch.object(client, "settings", return_value=("shutdown", "host", "public", b"private")), patch.object(client.subprocess, "run", return_value=SimpleNamespace(stdout=stdout, returncode=rc)):
+                    result = client.run({}, "shutdown")
+                self.assertEqual(result["outcome"], outcome)
+                self.assertIs(result["host_acknowledged"], ack)
+                self.assertIs(result["accepted"], ack and rc == 0)
+                self.assertFalse(result["state_verified"])
+                self.assertEqual("next_step" in result, outcome in ("host_acknowledged_transport_error", "outcome_unknown"))
+
+    def test_missing_response_is_unknown_not_verified_failure(self):
+        import json
+        from io import StringIO
+        from types import SimpleNamespace
+        for stdout in (b"", b"{", b'{"operation":"wake","accepted":true}'):
+            output = StringIO()
+            with patch.object(client, "settings", return_value=("shutdown", "host", "public", b"private")), patch.object(client.subprocess, "run", return_value=SimpleNamespace(stdout=stdout, returncode=255)), patch("sys.stdout", output):
+                self.assertEqual(client.main("shutdown"), 1)
+            result = json.loads(output.getvalue())
+            self.assertEqual(result["outcome"], "outcome_unknown")
+            self.assertIsNone(result["host_acknowledged"])
+            self.assertFalse(result["state_verified"])
+
+
 class TemplateTests(unittest.IsolatedAsyncioTestCase):
     async def test_creation_disabled(self):
         with patch.dict(os.environ, {}, clear=True):
