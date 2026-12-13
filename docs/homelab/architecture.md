@@ -12,7 +12,7 @@ The HomeLab is optimized for:
 
 ## Current architecture (December 10, 2026)
 
-Bare-metal TrueNAS 27.0.0 Early Adopter is the primary always-on storage, application and control-plane host. Intel Core i5-14400, ASRock B760M Pro-A/D4, 32 GB DDR4, separate boot NVMe, four 2 TB SATA SSD RAIDZ1, independent USB Backup pool. Two additional 2 TB Samsung NVMe SSDs detected; planned separate mirror not created. Preserve existing pools, recovery copies and boot rollback; verify storage recovery gates before migration.
+Bare-metal TrueNAS 27.0.0 Early Adopter is the primary always-on storage, application and control-plane host. Intel Core i5-14400, ASRock B760M Pro-A/D4, 32 GB DDR4, separate boot NVMe, four 2 TB SATA SSD RAIDZ1, independent USB Backup pool. Two additional 2 TB Samsung NVMe SSDs form the separate ONLINE NVMe mirror (verified Dec 13); scheduled snapshot/replication coverage not yet established. S3 and WebShare services report running/enabled; S3 bucket/client/recovery verification remains pending. Preserve existing pools, recovery copies and boot rollback; verify storage recovery gates before migration.
 
 The gaming/on-demand compute host now runs bare-metal Linux Mint Cinnamon with i7-13700KF, RTX 3060 Ti 8 GB and 32 GB DDR5. Owner verified local WoL, automatic desktop login and Sunshine/Moonlight gaming over LAN and home Tailscale Wi-Fi. Normally off when unused. Remote Semaphore power provisioning incomplete; see automation.md. Local AI Docker/Sandboxes planned, not deployed. No current Proxmox cluster assumed; verify legacy dependencies/quorum before any retirement or cleanup. Native MCP and Semaphore remain independent of gaming power state.
 
