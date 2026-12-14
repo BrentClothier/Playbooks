@@ -130,13 +130,23 @@ async def source_leaf():
 async def preflight():
     checks = {"exact_running_mounts": False, "catalog_values": False,
               "source_leaf_and_absent_target": False, "backup_policy": False,
-              "healthy_pools": False, "no_prior_attempt": not RECEIPT.exists()}
+              "healthy_pools": False, "snapshot_verification_supported": False,
+              "source_root_owned": False, "no_prior_attempt": not RECEIPT.exists()}
     try:
         checks["exact_running_mounts"] = await exact_mounts("/mnt/" + SOURCE)
         revised_config(await app_config("RUNNING"))
         checks["catalog_values"] = True
         await source_leaf()
         checks["source_leaf_and_absent_target"] = True
+        checks["source_root_owned"] = tn._qbit_owned((await tn._dataset_root_stat(SOURCE))["stat"])
+        await tn._dataset_root_stat(PARENT)
+        rows = await tn._read("pool.snapshot.query", [[["dataset", "=", SOURCE]],
+            {"limit": 1, "order_by": ["-createtxg"], "extra": {"properties": ["guid"]}}])
+        if isinstance(rows, list) and len(rows) == 1:
+            snap = rows[0].get("snapshot_name")
+            if isinstance(snap, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", snap):
+                await snapshot_guid(SOURCE, snap)
+                checks["snapshot_verification_supported"] = await written_since(SOURCE, snap) is not None
         checks["backup_policy"] = await backup_policy()
         pools = await tn._read("pool.query", [])
         checks["healthy_pools"] = all(any(p.get("name") == n and p.get("status") == "ONLINE"
@@ -263,15 +273,24 @@ async def snapshot_guid(dataset, snapshot):
     return guid
 
 
-async def unchanged(dataset, snapshot):
+async def written_since(dataset, snapshot):
     prop = "written@" + snapshot
     rows = await tn._read("pool.dataset.query", [[["id", "=", dataset]],
         {"limit": 2, "extra": {"flat": True, "retrieve_user_props": False, "properties": [prop]}}])
     if not isinstance(rows, list) or len(rows) != 1 or rows[0].get("id") != dataset:
-        return False
+        return None
     # Fail closed if middleware cannot expose the dynamic ZFS property.
     value = rows[0].get(prop)
-    return isinstance(value, dict) and value.get("rawvalue") in ("0", 0)
+    raw = value.get("rawvalue") if isinstance(value, dict) else None
+    if type(raw) is int and raw >= 0:
+        return raw
+    if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,20}", raw):
+        return int(raw)
+    return None
+
+
+async def unchanged(dataset, snapshot):
+    return await written_since(dataset, snapshot) == 0
 
 
 async def verify_copy(record):
