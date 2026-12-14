@@ -1161,5 +1161,87 @@ class ReviewedCatalogTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(result["checks"]["empty_database"])
 
 
+
+class NVMePilotTests(unittest.IsolatedAsyncioTestCase):
+    def test_rewrite_preserves_every_other_value(self):
+        import truenas_nvme as nv
+        original = tn._qbit_values("192.168.1.10")
+        original["private_example"] = "fixture"
+        after = nv.revised_config(original)
+        self.assertEqual(after["storage"]["config"]["host_path_config"]["path"],
+                         "/mnt/" + nv.TARGET)
+        self.assertEqual(original["storage"]["config"]["host_path_config"]["path"],
+                         "/mnt/" + nv.SOURCE)
+        after["storage"]["config"]["host_path_config"]["path"] = "/mnt/" + nv.SOURCE
+        self.assertEqual(after, original)
+        original["storage"]["downloads"]["mount_path"] = "/different"
+        with self.assertRaises(ValueError):
+            nv.revised_config(original)
+
+    def test_replication_never_overwrites_or_deletes(self):
+        import truenas_nvme as nv
+        args = nv.replication_args("before-nvme-qbit-20261214T000000123456Z")
+        self.assertEqual(args["source_datasets"], [nv.SOURCE])
+        self.assertEqual(args["target_dataset"], nv.TARGET)
+        self.assertFalse(args["allow_from_scratch"])
+        self.assertTrue(args["only_from_scratch"])
+        self.assertEqual(args["retention_policy"], "NONE")
+        self.assertFalse(args["recursive"])
+        with self.assertRaises(ValueError):
+            nv.replication_args(".*")
+
+    async def test_disabled_or_wrong_stage_cannot_write(self):
+        import truenas_nvme as nv
+        with patch.dict(os.environ, {"TRUENAS_NVME_QBITTORRENT_ENABLED": "false"}), \
+                patch.object(nv, "submit", new_callable=AsyncMock) as submit:
+            for action in ("stop", "copy", "switch", "start", "delete"):
+                with self.assertRaises(ValueError):
+                    await nv.step(action, "nvme:qbittorrent:" + action, True)
+            submit.assert_not_awaited()
+
+    async def test_missing_receipt_and_prior_failure_prevent_copy(self):
+        import truenas_nvme as nv
+        with patch.object(nv, "gate"), patch.object(nv, "load", return_value=None) as load, \
+                patch.object(nv, "job_state", new_callable=AsyncMock, return_value="FAILED"), \
+                patch.object(nv, "submit", new_callable=AsyncMock) as submit:
+            with self.assertRaises(ValueError):
+                await nv.step("copy", "nvme:qbittorrent:copy")
+            load.return_value = {"phase": "STOP"}
+            with self.assertRaises(ValueError):
+                await nv.step("copy", "nvme:qbittorrent:copy")
+            submit.assert_not_awaited()
+
+    async def test_unknown_written_property_is_not_zero(self):
+        import truenas_nvme as nv
+        snap = "before-nvme-qbit-20261214T000000123456Z"
+        with patch.object(tn, "_read", new_callable=AsyncMock) as read:
+            read.return_value = [{"id": nv.SOURCE}]
+            self.assertIsNone(await nv.written_since(nv.SOURCE, snap))
+            self.assertFalse(await nv.unchanged(nv.SOURCE, snap))
+            read.return_value = [{"id": nv.SOURCE, "written@" + snap: {"rawvalue": "0"}}]
+            self.assertTrue(await nv.unchanged(nv.SOURCE, snap))
+            read.return_value[0]["written@" + snap]["rawvalue"] = "42"
+            self.assertFalse(await nv.unchanged(nv.SOURCE, snap))
+
+    async def test_ambiguous_stop_is_fenced(self):
+        import truenas_nvme as nv
+        config = tn._qbit_values("192.168.1.10")
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(nv, "RECEIPT", Path(tmp) / "receipt.json"), \
+                patch.object(nv, "gate"), \
+                patch.object(nv, "preflight", new_callable=AsyncMock,
+                             return_value={"preflight_passed": True}), \
+                patch.object(nv, "app_config", new_callable=AsyncMock, return_value=config), \
+                patch.object(nv, "exact_mounts", new_callable=AsyncMock, return_value=True), \
+                patch.object(nv, "submit", new_callable=AsyncMock, side_effect=RuntimeError("unknown")) as submit:
+            with self.assertRaises(RuntimeError):
+                await nv.step("stop", "nvme:qbittorrent:stop", True)
+            self.assertEqual(nv.load()["phase"], "PREPARE")
+            self.assertNotIn("192.168.1.10", nv.RECEIPT.read_text())
+            with self.assertRaises(ValueError):
+                await nv.step("stop", "nvme:qbittorrent:stop", True)
+            submit.assert_awaited_once()
+
+
 if __name__ == "__main__":
     unittest.main()

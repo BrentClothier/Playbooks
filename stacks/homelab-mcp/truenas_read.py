@@ -3069,3 +3069,7 @@ def register(mcp):
         """Check tracked maintenance job outcome, new archive evidence and running image versions."""
         async with _MAINT_LOCK:
             return await _maintenance_status(profile)
+
+    # Independent fixed NVMe migration profile; no arbitrary RPC exposure.
+    from truenas_nvme import register as register_nvme
+    register_nvme(mcp)
