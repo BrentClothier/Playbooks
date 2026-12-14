@@ -1,0 +1,379 @@
+"""Fixed, opt-in SATA-to-NVMe qBittorrent pilot. No arbitrary target or RPC."""
+import asyncio
+import copy
+import hashlib
+import json
+import os
+import re
+import secrets
+from datetime import datetime, timezone
+from pathlib import Path
+
+import truenas_read as tn
+
+APP = "qbittorrent"
+VERSION = "1.4.25"
+SOURCE = "USB_Storage_Space/appdata/qbittorrent"
+PARENT = "NVMe/appdata"
+TARGET = PARENT + "/qbittorrent"
+DOWNLOAD = "/mnt/USB_Storage_Space/subvol-105-disk-1/data/download"
+BACKUP = "Backup/NVMe-appdata"
+RECEIPT = Path("/data/nvme-qbittorrent-pilot.json")
+LOCK = asyncio.Lock()
+
+
+def enabled():
+    return os.getenv("TRUENAS_NVME_QBITTORRENT_ENABLED") == "true"
+
+
+def gate(step, confirmation):
+    if not enabled() or confirmation != "nvme:qbittorrent:" + step:
+        raise ValueError("Fixed NVMe pilot is disabled or confirmation is incorrect.")
+    tn._allowed_target("TRUENAS_ADMIN_APPS", APP, APP)
+    tn._allowed_target("TRUENAS_ADMIN_SNAPSHOT_DATASETS", SOURCE, SOURCE)
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                    allow_nan=False).encode()).hexdigest()
+
+
+def revised_config(config):
+    """Copy the installed catalog values; change precisely the config host path."""
+    try:
+        storage = config["storage"]
+        host = storage["config"]
+        downloads = storage["downloads"]
+        if (host["type"] != "host_path" or host["host_path_config"]["path"] != "/mnt/" + SOURCE
+                or host["host_path_config"]["acl_enable"] is not False
+                or downloads["type"] != "host_path"
+                or downloads["host_path_config"]["path"] != DOWNLOAD
+                or downloads["mount_path"] != "/downloads"
+                or storage.get("additional_storage") != []):
+            raise ValueError
+        updated = copy.deepcopy(config)
+        updated["storage"]["config"]["host_path_config"]["path"] = "/mnt/" + TARGET
+        return updated
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ValueError("Installed storage differs from reviewed pilot profile.") from None
+
+
+async def app_config(expected_state):
+    rows = await tn._read("app.query", [[[ "id", "=", APP]], {"limit": 2,
+        "extra": {"retrieve_config": True, "include_app_schema": False}}])
+    if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+            or rows[0].get("id") != APP or rows[0].get("custom_app") is not False
+            or rows[0].get("version") != VERSION or rows[0].get("state") != expected_state
+            or not isinstance(rows[0].get("config"), dict)):
+        raise ValueError("Unexpected app identity, version, config or state.")
+    return rows[0]["config"]
+
+
+async def exact_mounts(destination):
+    runtime = await tn._app_mounts(APP)
+    rows = runtime.get("volumes")
+    containers = runtime.get("containers")
+    expected = {(destination, "/config"), (DOWNLOAD, "/downloads")}
+    return (runtime.get("state") == "RUNNING" and isinstance(rows, list)
+            and len(rows) == 2 and all(x.get("type") == "bind" for x in rows)
+            and {(x.get("source"), x.get("destination")) for x in rows} == expected
+            and isinstance(containers, list) and len(containers) == 1
+            and containers[0].get("service") == APP
+            and isinstance(containers[0].get("mounts"), list)
+            and len(containers[0]["mounts"]) == 2
+            and {(x.get("source"), x.get("destination")) for x in containers[0]["mounts"]} == expected)
+
+
+async def backup_policy():
+    tasks = await tn._read("pool.snapshottask.query", [])
+    reps = await tn._read("replication.query", [])
+    if not isinstance(tasks, list) or not isinstance(reps, list):
+        return False
+    def snapshots(ds):
+        return any(t.get("enabled") is True and t.get("recursive") is True
+                   and t.get("dataset") == ds for t in tasks)
+    def replica(src, dst, completed):
+        return any(t.get("enabled") is True and t.get("recursive") is True
+                   and t.get("direction") == "PUSH" and t.get("transport") == "LOCAL"
+                   and t.get("source_datasets") == [src] and t.get("target_dataset") == dst
+                   and t.get("auto") is True
+                   and (not completed or (t.get("job") or {}).get("state") == "SUCCESS")
+                   for t in reps)
+    return (snapshots("USB_Storage_Space/appdata")
+            and replica("USB_Storage_Space/appdata", "Backup/appdata", True)
+            and snapshots(PARENT) and replica(PARENT, BACKUP, False))
+
+
+async def source_leaf():
+    source = await tn._exact_dataset(SOURCE)
+    await tn._exact_dataset(PARENT)
+    if source.get("children") not in ([], None):
+        raise ValueError("Unexpected source child datasets.")
+    children = await tn._read("pool.dataset.query", [[["id", "^", SOURCE + "/"]],
+        {"limit": 1, "extra": {"flat": True, "retrieve_user_props": False}}])
+    if children != []:
+        raise ValueError("Source is not an isolated leaf dataset.")
+    if (source.get("acltype") or {}).get("value", "").lower() != "posix":
+        raise ValueError("Unexpected source ACL type.")
+    if source.get("encrypted") is not False:
+        raise ValueError("Encrypted or unknown source requires separate review.")
+    if await tn._exact_dataset(TARGET, required=False) is not None:
+        raise ValueError("Destination already exists; no overwrite permitted.")
+    # Detect untracked directories or symlinks at the receive path.
+    entries = await tn._read("filesystem.listdir", ["/mnt/" + PARENT,
+        [["name", "=", APP]], {"limit": 2, "select": ["name"]}])
+    if entries != []:
+        raise ValueError("Destination path already exists.")
+    return source
+
+
+async def preflight():
+    checks = {"exact_running_mounts": False, "catalog_values": False,
+              "source_leaf_and_absent_target": False, "backup_policy": False,
+              "healthy_pools": False, "no_prior_attempt": not RECEIPT.exists()}
+    try:
+        checks["exact_running_mounts"] = await exact_mounts("/mnt/" + SOURCE)
+        revised_config(await app_config("RUNNING"))
+        checks["catalog_values"] = True
+        await source_leaf()
+        checks["source_leaf_and_absent_target"] = True
+        checks["backup_policy"] = await backup_policy()
+        pools = await tn._read("pool.query", [])
+        checks["healthy_pools"] = all(any(p.get("name") == n and p.get("status") == "ONLINE"
+              and p.get("healthy") is True for p in pools)
+              for n in ("USB_Storage_Space", "NVMe", "Backup"))
+    except (RuntimeError, ValueError, TypeError, AttributeError, KeyError):
+        pass
+    return {"app": APP, "version": VERSION, "source": SOURCE, "target": TARGET,
+            "enabled": enabled(), "checks": checks, "preflight_passed": all(checks.values()),
+            "coverage": "Read-only. Owner verifies current independent recovery and no other writers. "
+                        "New backup policy required; first NVMe backup is not yet verified."}
+
+
+def save(record, initial=False):
+    # Durable attempt fence; no automatic replay after lost response.
+    path = RECEIPT if initial else RECEIPT.with_name(RECEIPT.name + "." + secrets.token_hex(8))
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(record, f)
+            f.flush()
+            os.fsync(f.fileno())
+        if not initial:
+            os.replace(path, RECEIPT)
+        fd = os.open(RECEIPT.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise RuntimeError("Cannot persist pilot receipt; inspect before retry.") from None
+    finally:
+        if not initial:
+            path.unlink(missing_ok=True)
+
+
+def load():
+    try:
+        with RECEIPT.open(encoding="utf-8") as f:
+            record = json.load(f)
+    except FileNotFoundError:
+        return None
+    if (not isinstance(record, dict) or record.get("profile") != APP
+            or not re.fullmatch(r"before-nvme-qbit-[0-9]{8}T[0-9]{12}Z", record.get("snapshot", ""))):
+        raise ValueError("Invalid migration receipt; owner review required.")
+    return record
+
+
+def replication_args(snapshot):
+    if not re.fullmatch(r"before-nvme-qbit-[0-9]{8}T[0-9]{12}Z", snapshot):
+        raise ValueError("Invalid pilot snapshot name.")
+    return {"direction": "PUSH", "transport": "LOCAL", "source_datasets": [SOURCE],
+            "target_dataset": TARGET, "recursive": False, "properties": True,
+            "replicate": False, "name_regex": "^" + snapshot + "$",
+            "allow_from_scratch": False, "only_from_scratch": True,
+            "readonly": "IGNORE", "retention_policy": "NONE",
+            "exclude_mountpoint_property": True, "mount": True}
+
+
+async def submit(record, phase, method, params):
+    # Internal fixed dispatch only. Every call site constructs exact arguments.
+    if method not in {"app.stop", "replication.run_onetime", "app.update", "app.start"}:
+        raise ValueError("Unexpected pilot operation.")
+    record.update(phase=phase, job_id=None, submitted_at=datetime.now(timezone.utc).isoformat())
+    save(record)
+    async with asyncio.timeout(30):
+        async with tn._ADMIN_SESSION.use(tn._write_credentials()) as session:
+            job_id = await session.call(method, params)
+    if type(job_id) is not int or job_id < 1:
+        raise RuntimeError("Unexpected job ID; inspect before retry.")
+    record["job_id"] = job_id
+    save(record)
+    return {"phase": phase, "job_id": job_id, "state": "SUBMITTED"}
+
+
+METHODS = {"STOP": "app.stop", "COPY": "replication.run_onetime",
+           "SWITCH": "app.update", "START": "app.start"}
+
+
+async def job_state(record):
+    if record is None:
+        return "NOT_STARTED"
+    jid = record.get("job_id")
+    method = METHODS.get(record.get("phase"))
+    if type(jid) is not int or jid < 1 or method is None:
+        return "UNKNOWN"
+    async with asyncio.timeout(20):
+        async with tn._ADMIN_SESSION.use(tn._write_credentials()) as session:
+            rows = await session.call("core.get_jobs", [[["id", "=", jid]], {"limit": 2}])
+    if not isinstance(rows, list) or len(rows) != 1:
+        return "UNKNOWN"
+    row = rows[0]
+    args = row.get("arguments")
+    if row.get("id") != jid or row.get("method") != method or not isinstance(args, list) or not args:
+        return "UNKNOWN"
+    if method == "replication.run_onetime":
+        expected = replication_args(record["snapshot"])
+        if not isinstance(args[0], dict) or any(args[0].get(k) != v for k, v in expected.items()):
+            return "UNKNOWN"
+    elif args[0] != APP:
+        return "UNKNOWN"
+    started = row.get("time_started")
+    if isinstance(started, dict):
+        millis = started.get("$date")
+        if type(millis) not in (int, float):
+            return "UNKNOWN"
+        started = datetime.fromtimestamp(millis / 1000, tz=timezone.utc).isoformat()
+    start = tn._utc_parse(started)
+    submitted = tn._utc_parse(record.get("submitted_at"))
+    if not start or not submitted or (start - submitted).total_seconds() < -5:
+        return "UNKNOWN"
+    return row.get("state") if row.get("state") in {"SUCCESS", "FAILED", "ABORTED", "RUNNING", "WAITING"} else "UNKNOWN"
+
+
+async def snapshot_guid(dataset, snapshot):
+    ident = dataset + "@" + snapshot
+    rows = await tn._read("pool.snapshot.query", [[["id", "=", ident]],
+        {"limit": 2, "extra": {"properties": ["guid"]}}])
+    if not isinstance(rows, list) or len(rows) != 1 or rows[0].get("id") != ident:
+        raise ValueError("Expected snapshot not verified.")
+    guid = tn._snapshot_number(rows[0], "guid")
+    if not guid:
+        raise ValueError("Snapshot GUID unavailable.")
+    return guid
+
+
+async def unchanged(dataset, snapshot):
+    prop = "written@" + snapshot
+    rows = await tn._read("pool.dataset.query", [[["id", "=", dataset]],
+        {"limit": 2, "extra": {"flat": True, "retrieve_user_props": False, "properties": [prop]}}])
+    if not isinstance(rows, list) or len(rows) != 1 or rows[0].get("id") != dataset:
+        return False
+    # Fail closed if middleware cannot expose the dynamic ZFS property.
+    value = rows[0].get(prop)
+    return isinstance(value, dict) and value.get("rawvalue") in ("0", 0)
+
+
+async def verify_copy(record):
+    src = await tn._exact_dataset(SOURCE)
+    dst = await tn._exact_dataset(TARGET)
+    for prop in ("acltype", "aclmode", "xattr", "readonly"):
+        if (src.get(prop) or {}).get("value") != (dst.get(prop) or {}).get("value"):
+            raise ValueError("Replicated filesystem properties differ.")
+    if (dst.get("readonly") or {}).get("value", "").lower() != "off":
+        raise ValueError("Destination is not writable.")
+    a = (await tn._dataset_root_stat(SOURCE))["stat"]
+    b = (await tn._dataset_root_stat(TARGET))["stat"]
+    if not tn._qbit_owned(a) or not tn._qbit_owned(b) or any(a.get(k) != b.get(k) for k in ("uid", "gid", "mode", "acl")):
+        raise ValueError("Root ownership or permissions differ.")
+    snap = record["snapshot"]
+    if await snapshot_guid(SOURCE, snap) != await snapshot_guid(TARGET, snap):
+        raise ValueError("Replicated snapshot GUID differs.")
+    if not await unchanged(SOURCE, snap) or not await unchanged(TARGET, snap):
+        raise ValueError("Cannot verify both datasets unchanged since copy; no cutover.")
+
+
+async def step(action, confirmation, recovery_reviewed=False):
+    if action not in {"stop", "copy", "switch", "start"}:
+        raise ValueError("Unknown fixed pilot stage.")
+    gate(action, confirmation)
+    async with LOCK:
+        record = load()
+        if action == "stop":
+            if recovery_reviewed is not True or record is not None or not (await preflight())["preflight_passed"]:
+                raise ValueError("Preflight or owner recovery review incomplete.")
+            config = await app_config("RUNNING")
+            new_config = revised_config(config)
+            if not await exact_mounts("/mnt/" + SOURCE):
+                raise ValueError("Running mounts changed.")
+            record = {"profile": APP, "snapshot": "before-nvme-qbit-" +
+                      datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"),
+                      "source_hash": digest(config), "target_hash": digest(new_config),
+                      "phase": "PREPARE", "job_id": None}
+            save(record, initial=True)
+            return await submit(record, "STOP", "app.stop", [APP])
+        prior = {"copy": "STOP", "switch": "COPY", "start": "SWITCH"}[action]
+        if record is None or record.get("phase") != prior or await job_state(record) != "SUCCESS":
+            raise ValueError("Previous stage not verified; no replay.")
+        if action == "copy":
+            config = await app_config("STOPPED")
+            if digest(config) != record["source_hash"] or not await backup_policy():
+                raise ValueError("Config or backup policy changed.")
+            await source_leaf()
+            record.update(phase="SNAPSHOT", job_id=None)
+            save(record)
+            result = await tn._admin_rpc("pool.snapshot.create", [{"dataset": SOURCE,
+                "name": record["snapshot"], "recursive": False}])
+            if not isinstance(result, dict) or result.get("id") != SOURCE + "@" + record["snapshot"]:
+                raise ValueError("Snapshot creation not verified.")
+            await snapshot_guid(SOURCE, record["snapshot"])
+            if await tn._app_state(APP) != "STOPPED":
+                raise ValueError("App no longer stopped.")
+            return await submit(record, "COPY", "replication.run_onetime", [replication_args(record["snapshot"])])
+        if action == "switch":
+            config = await app_config("STOPPED")
+            new_config = revised_config(config)
+            if (digest(config) != record["source_hash"] or digest(new_config) != record["target_hash"]
+                    or not await backup_policy()):
+                raise ValueError("Config or backup policy changed.")
+            await verify_copy(record)
+            if await tn._app_state(APP) != "STOPPED":
+                raise ValueError("App no longer stopped.")
+            return await submit(record, "SWITCH", "app.update", [APP, {"values": new_config}])
+        if await tn._app_state(APP) == "RUNNING":
+            if not await exact_mounts("/mnt/" + TARGET):
+                raise ValueError("Running mounts differ; owner inspection required.")
+            return {"phase": "SWITCH", "state": "ALREADY_RUNNING", "runtime_mounts_verified": True}
+        if digest(await app_config("STOPPED")) != record["target_hash"]:
+            raise ValueError("Updated catalog configuration differs.")
+        return await submit(record, "START", "app.start", [APP])
+
+
+async def status():
+    async with LOCK:
+        record = load()
+        result = {"profile": APP, "phase": record.get("phase") if record else None,
+                  "job_id": record.get("job_id") if record else None,
+                  "job_state": await job_state(record), "app_state": await tn._app_state(APP),
+                  "target_running": await exact_mounts("/mnt/" + TARGET),
+                  "coverage": "Job and runtime mounts only. Verify application login, downloads and "
+                              "first independent NVMe backup separately; source retained."}
+        return result
+
+
+def register(mcp):
+    @mcp.tool
+    async def truenas_nvme_preflight():
+        """Check the fixed qBittorrent NVMe pilot; no changes."""
+        async with LOCK:
+            return await preflight()
+
+    @mcp.tool
+    async def truenas_nvme_step(action: str, confirmation: str, recovery_reviewed: bool = False):
+        """Run one fixed qBittorrent NVMe stage: stop, copy, switch, start. Exact nvme:qbittorrent:<action> confirmation. No arbitrary paths, overwrite or deletion."""
+        return await step(action, confirmation, recovery_reviewed)
+
+    @mcp.tool
+    async def truenas_nvme_status():
+        """Inspect pilot job and target runtime mounts without configuration or secrets."""
+        return await status()
