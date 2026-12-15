@@ -1211,17 +1211,67 @@ class NVMePilotTests(unittest.IsolatedAsyncioTestCase):
                 await nv.step("copy", "nvme:qbittorrent:copy")
             submit.assert_not_awaited()
 
+    @staticmethod
+    def snapshot_row(dataset, name, txg, guid):
+        return {"id": dataset + "@" + name, "dataset": dataset, "snapshot_name": name,
+                "createtxg": str(txg), "properties": {"guid": {"rawvalue": str(guid)}}}
+
+    async def test_latest_snapshot_uses_numeric_transaction_order(self):
+        import truenas_nvme as nv
+        rows = [self.snapshot_row(nv.SOURCE, "newer", 10000000, 123),
+                self.snapshot_row(nv.SOURCE, "older", 9999999, 456)]
+        with patch.object(tn, "_read", new_callable=AsyncMock, return_value=rows):
+            self.assertEqual(await nv.latest_snapshot(nv.SOURCE), ("newer", 123, 10000000))
+            rows[1]["createtxg"] = "10000000"
+            self.assertIsNone(await nv.latest_snapshot(nv.SOURCE))
+
+    async def test_latest_snapshot_rejects_incomplete_or_invalid_inventory(self):
+        import truenas_nvme as nv
+        with patch.object(tn, "_read", new_callable=AsyncMock) as read:
+            read.return_value = [self.snapshot_row(nv.SOURCE, "s" + str(i), i + 1, i + 1000)
+                                 for i in range(513)]
+            self.assertIsNone(await nv.latest_snapshot(nv.SOURCE))
+            read.return_value = [self.snapshot_row(nv.TARGET, "s1", 1, 1000)]
+            self.assertIsNone(await nv.latest_snapshot(nv.SOURCE))
+            read.return_value = []
+            self.assertIsNone(await nv.latest_snapshot(nv.SOURCE))
+
     async def test_unknown_written_property_is_not_zero(self):
         import truenas_nvme as nv
         snap = "before-nvme-qbit-20261214T000000123456Z"
+        snapshot = self.snapshot_row(nv.SOURCE, snap, 10, 123)
+        dataset = {"id": nv.SOURCE, "type": "FILESYSTEM"}
+        async def read(method, params):
+            if method == "pool.snapshot.query":
+                return [snapshot]
+            self.assertEqual(params[1]["extra"]["properties"], ["written"])
+            return [dataset]
+        with patch.object(tn, "_read", side_effect=read):
+            self.assertIsNone(await nv.written_since(nv.SOURCE, snap, 123))
+            self.assertFalse(await nv.unchanged(nv.SOURCE, snap, 123))
+            dataset["written"] = {"rawvalue": "0"}
+            self.assertTrue(await nv.unchanged(nv.SOURCE, snap, 123))
+            self.assertFalse(await nv.unchanged(nv.SOURCE, snap, 456))
+            dataset["written"]["rawvalue"] = "561968"
+            self.assertEqual(await nv.written_since(nv.SOURCE, snap, 123), 561968)
+            self.assertFalse(await nv.unchanged(nv.SOURCE, snap, 123))
+            dataset["written"]["rawvalue"] = True
+            self.assertIsNone(await nv.written_since(nv.SOURCE, snap, 123))
+
+    async def test_new_snapshot_cannot_mask_writes(self):
+        import truenas_nvme as nv
+        snap = "pilot"
+        old = self.snapshot_row(nv.SOURCE, snap, 10, 123)
+        new = self.snapshot_row(nv.SOURCE, "later", 11, 456)
+        written = [{"id": nv.SOURCE, "type": "FILESYSTEM", "written": {"rawvalue": "0"}}]
         with patch.object(tn, "_read", new_callable=AsyncMock) as read:
-            read.return_value = [{"id": nv.SOURCE}]
-            self.assertIsNone(await nv.written_since(nv.SOURCE, snap))
-            self.assertFalse(await nv.unchanged(nv.SOURCE, snap))
-            read.return_value = [{"id": nv.SOURCE, "written@" + snap: {"rawvalue": "0"}}]
-            self.assertTrue(await nv.unchanged(nv.SOURCE, snap))
-            read.return_value[0]["written@" + snap]["rawvalue"] = "42"
-            self.assertFalse(await nv.unchanged(nv.SOURCE, snap))
+            read.side_effect = [[old, new]]
+            self.assertFalse(await nv.unchanged(nv.SOURCE, snap, 123))
+            read.side_effect = [[old], written, [old, new]]
+            self.assertFalse(await nv.unchanged(nv.SOURCE, snap, 123))
+            replacement = self.snapshot_row(nv.SOURCE, snap, 12, 789)
+            read.side_effect = [[old], written, [replacement]]
+            self.assertFalse(await nv.unchanged(nv.SOURCE, snap, 123))
 
     async def test_ambiguous_stop_is_fenced(self):
         import truenas_nvme as nv

@@ -140,13 +140,11 @@ async def preflight():
         checks["source_leaf_and_absent_target"] = True
         checks["source_root_owned"] = tn._qbit_owned((await tn._dataset_root_stat(SOURCE))["stat"])
         await tn._dataset_root_stat(PARENT)
-        rows = await tn._read("pool.snapshot.query", [[["dataset", "=", SOURCE]],
-            {"limit": 1, "order_by": ["-createtxg"], "extra": {"properties": ["guid"]}}])
-        if isinstance(rows, list) and len(rows) == 1:
-            snap = rows[0].get("snapshot_name")
-            if isinstance(snap, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", snap):
-                await snapshot_guid(SOURCE, snap)
-                checks["snapshot_verification_supported"] = await written_since(SOURCE, snap) is not None
+        latest = await latest_snapshot(SOURCE)
+        if latest is not None:
+            snap, guid, _ = latest
+            checks["snapshot_verification_supported"] = (
+                await written_since(SOURCE, snap, guid) is not None)
         checks["backup_policy"] = await backup_policy()
         pools = await tn._read("pool.query", [])
         checks["healthy_pools"] = all(any(p.get("name") == n and p.get("status") == "ONLINE"
@@ -273,24 +271,67 @@ async def snapshot_guid(dataset, snapshot):
     return guid
 
 
-async def written_since(dataset, snapshot):
-    prop = "written@" + snapshot
-    rows = await tn._read("pool.dataset.query", [[["id", "=", dataset]],
-        {"limit": 2, "extra": {"flat": True, "retrieve_user_props": False, "properties": [prop]}}])
-    if not isinstance(rows, list) or len(rows) != 1 or rows[0].get("id") != dataset:
+async def latest_snapshot(dataset):
+    """Bounded, exact dataset inventory; compare transaction groups numerically."""
+    rows = await tn._read("pool.snapshot.query", [[["dataset", "=", dataset]],
+        {"limit": 513, "extra": {"properties": ["guid"]}}])
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 512:
         return None
-    # Fail closed if middleware cannot expose the dynamic ZFS property.
-    value = rows[0].get(prop)
+    seen = set()
+    txgs = set()
+    latest = None
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        snap = row.get("snapshot_name")
+        raw = row.get("createtxg")
+        if type(raw) is int and raw > 0:
+            txg = raw
+        elif isinstance(raw, str) and re.fullmatch(r"[0-9]{1,20}", raw) and int(raw) > 0:
+            txg = int(raw)
+        else:
+            return None
+        guid = tn._snapshot_number(row, "guid")
+        if (not isinstance(snap, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", snap)
+                or row.get("id") != dataset + "@" + snap
+                or row.get("dataset") != dataset or not guid
+                or snap in seen or txg in txgs):
+            return None
+        seen.add(snap)
+        txgs.add(txg)
+        if latest is None or txg > latest[2]:
+            latest = (snap, guid, txg)
+    return latest
+
+
+async def written_since(dataset, snapshot, expected_guid=None):
+    # TrueNAS 27 exposes standard written but omits written@<snapshot>.
+    # It is meaningful only while the exact expected snapshot is the latest.
+    before = await latest_snapshot(dataset)
+    if (before is None or before[0] != snapshot
+            or (expected_guid is not None and before[1] != expected_guid)):
+        return None
+    rows = await tn._read("pool.dataset.query", [[["id", "=", dataset]],
+        {"limit": 2, "extra": {"flat": True, "retrieve_user_props": False,
+                               "properties": ["written"]}}])
+    if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+            or rows[0].get("id") != dataset or rows[0].get("type") != "FILESYSTEM"):
+        return None
+    value = rows[0].get("written")
     raw = value.get("rawvalue") if isinstance(value, dict) else None
     if type(raw) is int and raw >= 0:
-        return raw
-    if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,20}", raw):
-        return int(raw)
-    return None
+        written = raw
+    elif isinstance(raw, str) and re.fullmatch(r"[0-9]{1,20}", raw):
+        written = int(raw)
+    else:
+        return None
+    if await latest_snapshot(dataset) != before:
+        return None
+    return written
 
 
-async def unchanged(dataset, snapshot):
-    return await written_since(dataset, snapshot) == 0
+async def unchanged(dataset, snapshot, expected_guid=None):
+    return await written_since(dataset, snapshot, expected_guid) == 0
 
 
 async def verify_copy(record):
@@ -306,9 +347,12 @@ async def verify_copy(record):
     if not tn._qbit_owned(a) or not tn._qbit_owned(b) or any(a.get(k) != b.get(k) for k in ("uid", "gid", "mode", "acl")):
         raise ValueError("Root ownership or permissions differ.")
     snap = record["snapshot"]
-    if await snapshot_guid(SOURCE, snap) != await snapshot_guid(TARGET, snap):
-        raise ValueError("Replicated snapshot GUID differs.")
-    if not await unchanged(SOURCE, snap) or not await unchanged(TARGET, snap):
+    guid = record.get("snapshot_guid")
+    if (type(guid) is not int or guid <= 0
+            or await snapshot_guid(SOURCE, snap) != guid
+            or await snapshot_guid(TARGET, snap) != guid):
+        raise ValueError("Recorded or replicated snapshot GUID differs.")
+    if not await unchanged(SOURCE, snap, guid) or not await unchanged(TARGET, snap, guid):
         raise ValueError("Cannot verify both datasets unchanged since copy; no cutover.")
 
 
@@ -345,7 +389,8 @@ async def step(action, confirmation, recovery_reviewed=False):
                 "name": record["snapshot"], "recursive": False}])
             if not isinstance(result, dict) or result.get("id") != SOURCE + "@" + record["snapshot"]:
                 raise ValueError("Snapshot creation not verified.")
-            await snapshot_guid(SOURCE, record["snapshot"])
+            record["snapshot_guid"] = await snapshot_guid(SOURCE, record["snapshot"])
+            save(record)
             if await tn._app_state(APP) != "STOPPED":
                 raise ValueError("App no longer stopped.")
             return await submit(record, "COPY", "replication.run_onetime", [replication_args(record["snapshot"])])
