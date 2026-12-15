@@ -24,8 +24,14 @@ on the original SATA dataset. The old config dataset remains intact.
 - Deploy the reviewed MCP image manually, never through its own active
   tunnel; retain the original image and private env. Refresh actions. Run
   read-only preflight first; an unsupported API response is a blocker, not
-  justification to weaken checks. The dynamic written@snapshot property
-  and GUID retrieval especially require validation on the installed version.
+  justification to weaken checks. TrueNAS 27 returned GUIDs and the standard written property in owner-side
+  read-only tests, but omitted written@snapshot. The pilot uses a bounded
+  inventory and numeric createtxg to verify the same latest snapshot before
+  and after reading written. Missing, ambiguous or over-limit inventory,
+  changed snapshot identity or nonzero written blocks cutover. This measures
+  referenced-space changes, not an atomic file-content comparison; pending
+  transaction accounting and concurrent changes remain possible. Keep all
+  other writers and snapshot changes excluded throughout the cutover.
 - Only when reviewed, set TRUENAS_NVME_QBITTORRENT_ENABLED=true in private
   runtime environment and retain the existing separate admin credential.
   Existing TRUENAS_ADMIN_APPS and TRUENAS_ADMIN_SNAPSHOT_DATASETS must
@@ -48,7 +54,8 @@ on the original SATA dataset. The old config dataset remains intact.
    a new child with no overwrite, forced resync, deletion or retention
    pruning. Inspect status and UI until verified SUCCESS.
 4. truenas_nvme_step("switch", "nvme:qbittorrent:switch") checks matching
-   snapshot GUID, zero bytes written since snapshot on both datasets,
+   snapshot GUID matching the recorded source GUID, latest snapshot identity,
+   zero reported written bytes on both datasets,
    standard mountpoints, root ownership, mode and ACL properties, unchanged
    private catalog configuration and backup task coverage. Updates only the
    config host path within the original values. TrueNAS may start the app
