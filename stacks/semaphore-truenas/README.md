@@ -11,3 +11,6 @@ Before production use: create recursive periodic snapshots of appdata; establish
 Sources: https://semaphoreui.com/docs/admin-guide/installation/docker ; https://github.com/semaphoreui/semaphore/releases/tag/v2.20.23 ; https://www.postgresql.org/about/news/postgresql-187-1712-1616-1520-1425-and-19-rc-2-released-3442/ ; https://www.truenas.com/docs/scale/25.10/scaleuireference/apps/installcustomappscreens/ .
 
 This branch is a candidate configuration only. CI validates Compose structure, not live application permissions, networking, database migration or backup recovery.
+
+### Existing deployment image policy
+The pinned bootstrap recipe and prepare service remain historical fixed-profile contracts. docker-compose.rolling-images.yml records the two running service image references as of Dec 16, 2026, not a standalone deployment or permission to rerun bootstrap. Preserve actual private configuration and stored encryption key; review candidate images, consistent backups, restore compatibility and the Python smoke test for future updates.

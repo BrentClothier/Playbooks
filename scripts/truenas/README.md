@@ -57,8 +57,7 @@ matching private archive must be fresh within 36 hours and at most 512 MiB.
 The existing backup lock is held shared during the test. The helper never
 reads production container configuration, binds production paths, publishes
 ports, pulls images, or uses production credentials. Fixed reviewed local
-database image references are resolved to cached image IDs; the Semaphore
-16.16 tag is not digest-pinned, whereas the MariaDB 13.0.2 and PostgreSQL
+database image references are resolved to cached image IDs; the Semaphore PostgreSQL 16.16, MariaDB 13.0.2 and PostgreSQL
 18.7 references are digest-qualified. Re-review the profiles when versions
 change. Scratch containers have no network, read-only root filesystems,
 temporary RAM-backed database storage, a 3 GiB memory cap, one CPU and
@@ -152,3 +151,6 @@ has no newer release. Compare running references and upstream release
 information. No new credentials or write action are introduced. Verify
 the published MCP image, owner deployment, action refresh and live API
 response separately. Never self-redeploy the active MCP tunnel.
+
+### December 16 transition and restore profiles
+Owner completed the four rolling-tag changes after fresh backups, stopped DB snapshots and version/manifest inspection; both post-change DB backup helpers passed, RomM catalog API responded, and Semaphore credential-free runner passed. The revised restore verifier selects the reviewed Dec 16 PostgreSQL 16.16 and MariaDB 13.0.2 manifest digests and exact Linux amd64 configuration IDs, rather than resolving mutable production tags. Verify cached digest and actual production IDs before installing; missing or different image fails closed. Preserve rollback images. Update the weekly wrapper's HELPER_BLOB together with the verifier, install both only after CI, retain root/private modes and old copies, verify fresh isolated restore evidence. No automatic image pulls or relaxation of the memory safeguard. Historical migration/creation recipes are unchanged; see image-only rolling overlays for the declared current image policy. New restores remain unverified.

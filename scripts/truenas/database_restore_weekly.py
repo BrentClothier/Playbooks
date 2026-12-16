@@ -19,7 +19,7 @@ import time
 
 BACKUP = Path("/mnt/Backup/system")
 HELPER = BACKUP / "database_restore_verify.py"
-HELPER_BLOB = "13fc48fb45e18f91d6a695b25d968c8d43825eb4"
+HELPER_BLOB = "4f781d170f601a350c07d6f8e5d5128a927ec6c2"
 EVIDENCE = BACKUP / "database-restore-evidence"
 APPS = ("semaphore", "romm", "authentik", "mealie")
 MEMORY_ERROR = "Host memory preflight failed."
