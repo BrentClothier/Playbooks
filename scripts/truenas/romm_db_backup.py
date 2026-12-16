@@ -19,7 +19,7 @@ SOURCE = Path("/mnt/USB_Storage_Space/appdata/romm/database")
 BACKUP = Path("/mnt/Backup/system")
 DEST = BACKUP / "romm-db"
 PROJECT = "ix-romm"
-IMAGE = "mariadb:13.0.2@sha256:0231965d72f758adea93162ed7be119dfd49f14172c5754ed8c9d49b0f17bbc6"
+IMAGE_PATTERN = re.compile(r"(?:docker\.io/library/)?mariadb:13\.0(?:\.[0-9]+)?(?:@sha256:[0-9a-f]{64})?")
 DOCKER = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 
@@ -51,13 +51,13 @@ def private_dir(path):
 
 
 def container_id():
-    ids = capture(["ps", "--filter", "label=com.docker.compose.project=" + PROJECT,
+    ids = capture(["ps", "--no-trunc", "--filter", "label=com.docker.compose.project=" + PROJECT,
                    "--filter", "label=com.docker.compose.service=romm-db",
                    "--format", "{{.ID}}"]).splitlines()
-    if len(ids) != 1 or not re.fullmatch(r"[0-9a-f]{12,64}", ids[0]):
+    if len(ids) != 1 or not re.fullmatch(r"[0-9a-f]{64}", ids[0]):
         raise ValueError("Expected one running MariaDB service")
     cid = ids[0]
-    if capture(["inspect", "--format", "{{.Config.Image}}", cid]) != IMAGE:
+    if not IMAGE_PATTERN.fullmatch(capture(["inspect", "--format", "{{.Config.Image}}", cid])):
         raise ValueError("Unexpected database image")
     mounts = json.loads(capture(["inspect", "--format", "{{json .Mounts}}", cid]))
     matches = [m for m in mounts if m.get("Destination") == "/var/lib/mysql"]
@@ -65,6 +65,21 @@ def container_id():
             or matches[0].get("Source") != str(SOURCE) or matches[0].get("RW") is not True):
         raise ValueError("Unexpected database mount")
     return cid
+
+
+def verify_database(cid):
+    # Check the official 13.0 release series and actual local server; never
+    # allow a rolling major-version or engine change through backup validation.
+    client = capture(["exec", cid, "mariadb-dump", "--version"])
+    if not re.search(r"\b13\.0\.[0-9]+-MariaDB\b", client) or "\n" in client:
+        raise ValueError("Unexpected MariaDB dump client series")
+    version = capture(["exec", cid, "sh", "-c",
+        'test -n "$MARIADB_ROOT_PASSWORD" && '
+        'export MYSQL_PWD="$MARIADB_ROOT_PASSWORD" && '
+        'exec mariadb -uroot --protocol=socket --batch --skip-column-names '
+        '--database=romm --execute="SELECT VERSION()"'])
+    if not re.fullmatch(r"13\.0\.[0-9]+-MariaDB[^\r\n]*", version):
+        raise ValueError("Unexpected MariaDB server series")
 
 
 def create_archive(cid, dest, before_publish):
@@ -109,15 +124,19 @@ def backup():
     check_mount(SOURCE)
     check_mount(BACKUP)
     device = BACKUP.stat().st_dev
-    if SOURCE.stat().st_dev == device:
+    source_device = SOURCE.stat().st_dev
+    if source_device == device:
         raise ValueError("Backup must be on separate dataset")
     private_dir(DEST)
     if DEST.stat().st_dev != device:
         raise ValueError("Unexpected nested backup mount")
     def revalidate():
+        check_mount(SOURCE)
         check_mount(BACKUP)
-        if BACKUP.stat().st_dev != device or DEST.stat().st_dev != device:
-            raise ValueError("Backup mount changed")
+        private_dir(DEST)
+        if (SOURCE.stat().st_dev != source_device or BACKUP.stat().st_dev != device
+                or DEST.stat().st_dev != device or container_id() != cid):
+            raise ValueError("Backup mount or container changed")
     fd = os.open(DEST / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         s = os.fstat(fd)
@@ -125,6 +144,7 @@ def backup():
             raise ValueError("Unsafe lock")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         cid = container_id()
+        verify_database(cid)
         size = create_archive(cid, DEST, revalidate)
         return {"operation": "romm-db-backup", "passed": True,
                 "bytes": size, "dump_completed": True, "restore_tested": False}

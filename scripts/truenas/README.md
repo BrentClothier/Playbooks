@@ -115,3 +115,40 @@ evidence independently. Health Watch can verify schedule metadata now;
 it cannot yet read these fixed evidence files or prove weekly execution.
 A follow-up bounded read-only evidence action is required before claiming
 that coverage. No generic file reads or new write grant.
+
+
+## Planned native image-update workflow
+
+The owner wants TrueNAS dashboard notifications for custom applications and
+explicit review before applying updates. This is a staged policy change, not
+an authorization for unattended updates. Native catalog applications remain
+catalog-managed; MCP and the tunnel retain immutable image references.
+
+First install and run the reviewed RomM and Semaphore logical backup helpers
+on the existing deployment, preserving private rollback copies and cron
+configuration. The helpers accept the official MariaDB 13.0 release series
+and PostgreSQL 16 trixie series, including existing exact references. They
+check the actual local database version, client version, exact Compose
+project/service, bind mount and full running container ID before publishing.
+No arbitrary engines or major upgrades. These checks are not restore tests.
+
+Candidate rolling references for a later, separately reviewed production
+cutover: rommapp/romm:latest, semaphoreui/semaphore:latest,
+postgres:16-trixie, and mariadb:13.0 (verify the latter exists and is supported
+before selecting it). Do not use latest for a database. Changing a tag can
+pull a new image immediately; inspect the exact remote manifest and release
+notes before editing, preserve the actual prior digest and private Compose
+configuration, verify fresh logical and independent storage backups and
+restore compatibility, and change one application at a time. Do not presume
+a tag change is a notification-only change or that reverting an image
+reverses database migrations. Review every affected maintenance, restore,
+and deployment profile before cutover; fixed historical migration and
+restore references remain unchanged in this preparation PR.
+
+The read-only truenas_image_updates action reports bounded local image
+update flags from app.image.query. It can include unused images and does not
+identify future release versions or guarantee that a digest-pinned image
+has no newer release. Compare running references and upstream release
+information. No new credentials or write action are introduced. Verify
+the published MCP image, owner deployment, action refresh and live API
+response separately. Never self-redeploy the active MCP tunnel.

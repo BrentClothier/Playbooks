@@ -58,7 +58,7 @@ def _endpoint():
 _READ_METHODS = frozenset({
     "system.info", "alert.list", "disk.query", "pool.query",
     "pool.dataset.query", "pool.snapshot.query", "sharing.nfs.query",
-    "sharing.smb.query", "app.query", "core.get_jobs", "interface.query",
+    "sharing.smb.query", "app.query", "app.image.query", "core.get_jobs", "interface.query",
     "vm.query", "service.query",
     "disk.temperatures", "pool.scrub.query", "pool.snapshottask.query",
     "replication.query", "cloudsync.query", "cloud_backup.query",
@@ -666,6 +666,17 @@ async def _query(method, fields, limit=100, offset=0, extra=None, transform=None
         opts["extra"] = extra
     result = await _read(method, [filters or [], opts])
     return _rows(result, fields, count, offset, transform)
+
+
+async def _image_updates(limit=100, offset=0):
+    result = await _query("app.image.query",
+        ("id", "repo_tags", "repo_digests", "update_available", "created", "dangling"),
+        limit, offset, filters=[["update_available", "=", True]],
+        order_by=["id"])
+    result["coverage"] = ("TrueNAS-reported local image update flags only; may include "
+                          "unused images. Compare exact running container references. "
+                          "Not upstream release discovery or a registry pull.")
+    return result
 
 
 def _properties(row, keys):
@@ -2751,6 +2762,11 @@ def register(mcp):
         return await _query("app.query", _APP_FIELDS, limit, offset,
             extra={"retrieve_config": False, "include_app_schema": False},
             filters=[["upgrade_available", "=", True]])
+
+    @mcp.tool
+    async def truenas_image_updates(limit: int = 100, offset: int = 0):
+        """Read local container images flagged for updates by TrueNAS; no pulls or changes."""
+        return await _image_updates(limit, offset)
 
     @mcp.tool
     async def truenas_jobs(limit: int = 50, offset: int = 0):
