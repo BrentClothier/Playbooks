@@ -57,6 +57,20 @@ class TrueNASTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["items"], [{"name": "app"}])
             read.assert_awaited_once_with("app.query", [[], {"limit": 200, "offset": 0}])
 
+    async def test_image_updates_projection(self):
+        self.assertIn("app.image.query", tn._READ_METHODS)
+        with patch.object(tn, "_read", new_callable=AsyncMock) as read:
+            read.return_value = [{"id": "sha256:" + "a" * 64,
+                "repo_tags": ["postgres:16-trixie"], "update_available": True,
+                "comment": "private", "author": "private"}]
+            result = await tn._image_updates(500, -1)
+            read.assert_awaited_once_with("app.image.query", [
+                [["update_available", "=", True]],
+                {"limit": 200, "offset": 0, "order_by": ["id"]}])
+            self.assertEqual(result["items"][0]["repo_tags"], ["postgres:16-trixie"])
+            self.assertTrue(result["items"][0]["update_available"])
+            self.assertNotIn("private", json.dumps(result))
+
     def test_pool_and_dataset_projection(self):
         pool = tn._pool({"name": "tank", "status": "ONLINE", "secret": "hidden",
                         "topology": {"data": [{"type": "RAIDZ1", "children": [
