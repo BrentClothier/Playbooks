@@ -1,0 +1,6 @@
+# Image-only overlay for the existing deployment; not a bootstrap recipe.
+services:
+  semaphore:
+    image: semaphoreui/semaphore:latest
+  postgres:
+    image: postgres:16-trixie
