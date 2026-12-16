@@ -3274,6 +3274,8 @@ from homeassistant_read import register as register_homeassistant
 register_homeassistant(mcp)
 from homeassistant_read import register_diagnostics as register_homeassistant_diagnostics
 register_homeassistant_diagnostics(mcp)
+from romm_read import register as register_romm_catalog
+register_romm_catalog(mcp)
 
 
 if __name__ == "__main__":
