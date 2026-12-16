@@ -22,8 +22,8 @@ import uuid
 BACKUP = Path("/mnt/Backup/system")
 PG18 = "postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
 PROFILES = {
-    "semaphore": ("semaphore-", ".dump", "postgres:16.16-trixie", 16),
-    "romm": ("romm-", ".sql", "mariadb:13.0.2@sha256:0231965d72f758adea93162ed7be119dfd49f14172c5754ed8c9d49b0f17bbc6", 13),
+    "semaphore": ("semaphore-", ".dump", "postgres:16.16-trixie@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811", 16),
+    "romm": ("romm-", ".sql", "mariadb:13.0.2@sha256:54f493ea0d60b621a5bff84e5b20100f8b86b6efa6b79158e04756c5194a5e4d", 13),
     "authentik": ("authentik-pg18-", ".dump", PG18, 18),
     "mealie": ("mealie-pg18-", ".dump", PG18, 18),
 }
@@ -140,11 +140,20 @@ def digest(inp):
 
 def local_image(app):
     _, _, ref, major = PROFILES[app]
-    info = json.loads(docker(["image", "inspect", ref], capture=True))
+    # Digest references resolve by repository, not a mutable version tag.
+    lookup = ref.split(":")[0] + "@" + ref.split("@")[1] if "@" in ref else ref
+    info = json.loads(docker(["image", "inspect", lookup], capture=True))
     if len(info) != 1:
         raise ValueError("Expected one cached image")
     img = info[0]
     ident = img.get("Id", "")
+    # Reviewed linux/amd64 image configuration IDs for the Dec 16 builds.
+    expected_ids = {
+        "semaphore": "sha256:155e129b0469c5184dc0edef77ba121d569c287e8f986bee50c3cb0fdaebd503",
+        "romm": "sha256:9606a92b7a4a4fb20c177fbb90fd08d7b60b8aa7a25c22107c6fafcc7d430c2f",
+    }
+    if app in expected_ids and ident != expected_ids[app]:
+        raise ValueError("Reviewed image configuration ID mismatch")
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", ident):
         raise ValueError("Unexpected image ID")
     if "@sha256:" in ref:
