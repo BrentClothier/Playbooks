@@ -1,0 +1,6 @@
+# Image-only overlay for the existing deployment; not a migration recipe.
+services:
+  romm:
+    image: rommapp/romm:latest
+  romm-db:
+    image: mariadb:13.0
