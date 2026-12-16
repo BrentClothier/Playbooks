@@ -1230,6 +1230,64 @@ class NVMePilotTests(unittest.IsolatedAsyncioTestCase):
         return {"id": dataset + "@" + name, "dataset": dataset, "snapshot_name": name,
                 "createtxg": str(txg), "properties": {"guid": {"rawvalue": str(guid)}}}
 
+    async def test_backup_policy_accepts_expired_jobs_only_with_matching_recent_snapshots(self):
+        import truenas_nvme as nv
+        from datetime import datetime, timezone
+        now = int(datetime.now(timezone.utc).timestamp())
+        sata = "USB_Storage_Space/appdata"
+        dest = "Backup/appdata"
+        snap = "auto-2026-12-16_00-00"
+        nv_snap = "auto-2026-12-16_04-15"
+        tasks = [{"enabled": True, "recursive": True, "dataset": d}
+                 for d in (sata, nv.PARENT)]
+        def rep(source, target, last):
+            return {"enabled": True, "recursive": True, "auto": True,
+                    "direction": "PUSH", "transport": "LOCAL",
+                    "source_datasets": [source], "target_dataset": target,
+                    "state": {"state": "FINISHED", "last_snapshot": last}, "job": None}
+        reps = [rep(sata, dest, sata + "/semaphore/database@" + snap),
+                rep(nv.PARENT, nv.BACKUP, nv.PARENT + "@" + nv_snap)]
+        rows = {}
+        for ds, name, guid in ((nv.SOURCE, snap, 123),
+                               (dest + "/qbittorrent", snap, 123),
+                               (nv.PARENT, nv_snap, 456),
+                               (nv.BACKUP, nv_snap, 456)):
+            row = self.snapshot_row(ds, name, 10, guid)
+            row["properties"]["creation"] = {"rawvalue": str(now - 3600)}
+            rows[row["id"]] = [row]
+        async def read(method, params):
+            if method == "pool.snapshottask.query":
+                return tasks
+            if method == "replication.query":
+                return reps
+            self.assertEqual(method, "pool.snapshot.query")
+            self.assertEqual(params[1]["limit"], 2)
+            self.assertEqual(params[1]["extra"]["properties"], ["guid", "creation"])
+            return rows.get(params[0][0][2], [])
+        with patch.object(tn, "_read", side_effect=read):
+            self.assertTrue(await nv.backup_policy())
+            reps[0]["job"] = {"state": "FAILED"}
+            self.assertFalse(await nv.backup_policy())
+            reps[0]["job"] = {"state": "SUCCESS"}
+            self.assertTrue(await nv.backup_policy())
+            reps[0]["state"]["state"] = "RUNNING"
+            self.assertFalse(await nv.backup_policy())
+            reps[0]["state"]["state"] = "FINISHED"
+            reps[0]["job"] = None
+            key = dest + "/qbittorrent@" + snap
+            row = rows[key][0]
+            row["properties"]["guid"]["rawvalue"] = "789"
+            self.assertFalse(await nv.backup_policy())
+            row["properties"]["guid"]["rawvalue"] = "123"
+            for ds in (nv.SOURCE, dest + "/qbittorrent"):
+                rows[ds + "@" + snap][0]["properties"]["creation"]["rawvalue"] = str(now - 37*3600)
+            self.assertFalse(await nv.backup_policy())
+            for ds in (nv.SOURCE, dest + "/qbittorrent"):
+                rows[ds + "@" + snap][0]["properties"]["creation"]["rawvalue"] = str(now - 3600)
+            self.assertTrue(await nv.backup_policy())
+            rows[nv.BACKUP + "@" + nv_snap] = []
+            self.assertFalse(await nv.backup_policy())
+
     async def test_latest_snapshot_uses_numeric_transaction_order(self):
         import truenas_nvme as nv
         rows = [self.snapshot_row(nv.SOURCE, "newer", 10000000, 123),

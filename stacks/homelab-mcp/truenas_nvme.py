@@ -84,24 +84,67 @@ async def exact_mounts(destination):
             and {(x.get("source"), x.get("destination")) for x in containers[0]["mounts"]} == expected)
 
 
+async def replicated_snapshot(source, destination, snapshot):
+    """Exact recent snapshot identity on both pools; no live-data equivalence claim."""
+    identities = []
+    for dataset in (source, destination):
+        ident = dataset + "@" + snapshot
+        rows = await tn._read("pool.snapshot.query", [[["id", "=", ident]],
+            {"limit": 2, "extra": {"properties": ["guid", "creation"]}}])
+        if (not isinstance(rows, list) or len(rows) != 1
+                or not isinstance(rows[0], dict) or rows[0].get("id") != ident):
+            return False
+        guid = tn._snapshot_number(rows[0], "guid")
+        created = tn._snapshot_number(rows[0], "creation")
+        if not guid or not created:
+            return False
+        identities.append((guid, created))
+    age = datetime.now(timezone.utc).timestamp() - identities[0][1]
+    return identities[0] == identities[1] and 0 <= age <= 36 * 3600
+
+
 async def backup_policy():
     tasks = await tn._read("pool.snapshottask.query", [])
     reps = await tn._read("replication.query", [])
     if not isinstance(tasks, list) or not isinstance(reps, list):
         return False
+
     def snapshots(ds):
-        return any(t.get("enabled") is True and t.get("recursive") is True
-                   and t.get("dataset") == ds for t in tasks)
-    def replica(src, dst, completed):
-        return any(t.get("enabled") is True and t.get("recursive") is True
-                   and t.get("direction") == "PUSH" and t.get("transport") == "LOCAL"
-                   and t.get("source_datasets") == [src] and t.get("target_dataset") == dst
-                   and t.get("auto") is True
-                   and (not completed or (t.get("job") or {}).get("state") == "SUCCESS")
-                   for t in reps)
-    return (snapshots("USB_Storage_Space/appdata")
-            and replica("USB_Storage_Space/appdata", "Backup/appdata", True)
-            and snapshots(PARENT) and replica(PARENT, BACKUP, False))
+        return any(isinstance(t, dict) and t.get("enabled") is True
+                   and t.get("recursive") is True and t.get("dataset") == ds for t in tasks)
+
+    async def replica(src, dst, leaf, backup_leaf):
+        matching = [t for t in reps if isinstance(t, dict)
+                    and t.get("source_datasets") == [src] and t.get("target_dataset") == dst]
+        if len(matching) != 1:
+            return False
+        t = matching[0]
+        if (t.get("enabled") is not True or t.get("recursive") is not True
+                or t.get("direction") != "PUSH" or t.get("transport") != "LOCAL"
+                or t.get("auto") is not True):
+            return False
+        # TrueNAS 27 retains FINISHED task state when the transient job is gone.
+        # A failed/running job is never overridden by a prior success.
+        job = t.get("job")
+        state = t.get("state")
+        if (not isinstance(state, dict) or state.get("state") != "FINISHED"
+                or (job is not None and (not isinstance(job, dict) or job.get("state") != "SUCCESS"))):
+            return False
+        last = state.get("last_snapshot")
+        if not isinstance(last, str) or last.count("@") != 1:
+            return False
+        dataset, snap = last.split("@")
+        if (dataset != src and not dataset.startswith(src + "/")) or not re.fullmatch(
+                r"auto-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}", snap):
+            return False
+        # Recursive tasks may report another descendant as last_snapshot.
+        # Verify the pilot's own snapshot (or the empty NVMe parent) at that name.
+        return await replicated_snapshot(leaf, backup_leaf, snap)
+
+    return (snapshots("USB_Storage_Space/appdata") and snapshots(PARENT)
+            and await replica("USB_Storage_Space/appdata", "Backup/appdata",
+                              SOURCE, "Backup/appdata/qbittorrent")
+            and await replica(PARENT, BACKUP, PARENT, BACKUP))
 
 
 async def source_leaf():
@@ -155,7 +198,7 @@ async def preflight():
     return {"app": APP, "version": VERSION, "source": SOURCE, "target": TARGET,
             "enabled": enabled(), "checks": checks, "preflight_passed": all(checks.values()),
             "coverage": "Read-only. Owner verifies current independent recovery and no other writers. "
-                        "New backup policy required; first NVMe backup is not yet verified."}
+                        "Requires recent matching SATA pilot and NVMe parent backup snapshot identities; not a restored copy."}
 
 
 def save(record, initial=False):
