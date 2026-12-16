@@ -48,8 +48,8 @@ class RommInventoryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await romm_read.inventory(*args, get=no_io)
 
-    async def test_windows_and_xbox360_use_exact_folders_and_leave_version_unknown(self):
-        for platform in ("win", "xbox360"):
+    async def test_windows_xbox360_and_snes_use_exact_folders_and_leave_version_unknown(self):
+        for platform in ("win", "xbox360", "snes"):
             async def fake(endpoint, params=None):
                 if endpoint == "platforms":
                     return [{"fs_slug": platform, "id": 7}, {"fs_slug": "xbox", "slug": platform, "id": 9}]

@@ -8,9 +8,9 @@ from urllib.parse import urlsplit
 
 import httpx
 
-Platform = Literal["switch", "switch-2", "xbox360", "win"]
+Platform = Literal["switch", "switch-2", "xbox360", "win", "snes"]
 PLATFORMS = {"switch": {"switch"}, "switch-2": {"switch-2", "switch2"},
-             "xbox360": {"xbox360"}, "win": {"win"}}
+             "xbox360": {"xbox360"}, "win": {"win"}, "snes": {"snes"}}
 MAX_RESPONSE = 4 * 1024 * 1024
 MAX_ATTACHMENTS = 12
 
@@ -97,7 +97,7 @@ def summarize(row):
 
 async def inventory(platform, offset, limit, get=fetch):
     if not isinstance(platform, str) or platform not in PLATFORMS:
-        raise ValueError("Choose switch, switch-2, xbox360, or win.")
+        raise ValueError("Choose switch, switch-2, xbox360, win, or snes.")
     if type(offset) is not int or not 0 <= offset <= 10000 or type(limit) is not int or not 1 <= limit <= 40:
         raise ValueError("Offset must be 0-10000 and limit 1-40.")
     catalog = await get("platforms")
@@ -133,7 +133,7 @@ async def inventory(platform, offset, limit, get=fetch):
 def register(mcp, get=fetch):
     @mcp.tool
     async def romm_catalog_inventory(platform: Platform, offset: int = 0, limit: int = 20) -> dict:
-        """List Switch, Switch 2, Xbox 360 or Windows RomM titles and filename version metadata.
+        """List Switch, Switch 2, Xbox 360, Windows or SNES RomM titles and filename version metadata.
 
         Read-only. No paths, saves, binaries, downloads, or library scans. An unknown version is
         not a compatibility match. Supply the returned next_offset to page through the catalog.
