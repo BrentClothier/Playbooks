@@ -1,5 +1,6 @@
 import datetime as dt
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -28,6 +29,27 @@ class RestoreTests(unittest.TestCase):
                     restore.latest_name(fd, "semaphore-", ".dump", now - dt.timedelta(days=1))
             finally:
                 os.close(fd)
+
+    def test_reviewed_database_build_identity(self):
+        cases = {
+            "semaphore": ("postgres", "sha256:155e129b0469c5184dc0edef77ba121d569c287e8f986bee50c3cb0fdaebd503",
+                          "/var/lib/postgresql/data"),
+            "romm": ("mariadb", "sha256:9606a92b7a4a4fb20c177fbb90fd08d7b60b8aa7a25c22107c6fafcc7d430c2f",
+                     "/var/lib/mysql"),
+        }
+        for app, (repo, ident, data) in cases.items():
+            ref = restore.PROFILES[app][2]
+            digest_ref = repo + "@" + ref.split("@")[1]
+            image = {"Id": ident, "RepoDigests": [digest_ref], "Config": {"Volumes": {data: {}}}}
+            with patch.object(restore, "docker", return_value=json.dumps([image])) as call:
+                self.assertEqual(restore.local_image(app), (ident, data))
+                call.assert_called_once_with(["image", "inspect", digest_ref], capture=True)
+            for changed in ({**image, "Id": "sha256:" + "f"*64},
+                            {**image, "RepoDigests": [repo + "@sha256:" + "f"*64]},
+                            {**image, "Config": {"Volumes": {"/unexpected": {}}}}):
+                with patch.object(restore, "docker", return_value=json.dumps([changed])):
+                    with self.assertRaises(ValueError):
+                        restore.local_image(app)
 
     def test_command_scope(self):
         for app in restore.PROFILES:
