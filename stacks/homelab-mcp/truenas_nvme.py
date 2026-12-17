@@ -38,6 +38,32 @@ def digest(value):
                                     allow_nan=False).encode()).hexdigest()
 
 
+# Fixed qBittorrent profile only. Middleware regenerates these reserved
+# top-level fields during normalization. No arbitrary ix_* filtering.
+# https://github.com/truenas/middleware/blob/master/src/middlewared/middlewared/plugins/apps/schema_construction_utils.py
+RESERVED = {"ix_context", "ix_certificates", "ix_certificate_authorities", "ix_volumes"}
+
+
+def catalog_user_values(config):
+    if not isinstance(config, dict):
+        raise ValueError("Invalid catalog configuration.")
+    # This profile has no managed volumes or certificates. Nonempty
+    # generated resources are not equivalent and must block migration.
+    for name in RESERVED - {"ix_context"}:
+        if name in config and config[name] != {}:
+            raise ValueError("Unexpected generated certificates or volumes.")
+    if "ix_context" in config and not isinstance(config["ix_context"], dict):
+        raise ValueError("Unexpected generated context.")
+    return {k: v for k, v in config.items() if k not in RESERVED}
+
+
+def target_config_matches(record, config):
+    # Old receipts lack a user-values hash; never bless an old mismatch.
+    if "target_user_hash" not in record:
+        return digest(config) == record["target_hash"]
+    return digest(catalog_user_values(config)) == record["target_user_hash"]
+
+
 def revised_config(config):
     """Copy the installed catalog values; change precisely the config host path."""
     try:
@@ -84,7 +110,7 @@ async def exact_mounts(destination):
             and {(x.get("source"), x.get("destination")) for x in containers[0]["mounts"]} == expected)
 
 
-async def replicated_snapshot(source, destination, snapshot):
+async def replicated_snapshot(source, destination, snapshot, not_before=None):
     """Exact recent snapshot identity on both pools; no live-data equivalence claim."""
     identities = []
     for dataset in (source, destination):
@@ -100,7 +126,8 @@ async def replicated_snapshot(source, destination, snapshot):
             return False
         identities.append((guid, created))
     age = datetime.now(timezone.utc).timestamp() - identities[0][1]
-    return identities[0] == identities[1] and 0 <= age <= 36 * 3600
+    return (identities[0] == identities[1] and 0 <= age <= 36 * 3600
+            and (not_before is None or identities[0][1] > not_before))
 
 
 async def backup_policy():
@@ -177,7 +204,7 @@ async def preflight():
               "source_root_owned": False, "no_prior_attempt": not RECEIPT.exists()}
     try:
         checks["exact_running_mounts"] = await exact_mounts("/mnt/" + SOURCE)
-        revised_config(await app_config("RUNNING"))
+        catalog_user_values(revised_config(await app_config("RUNNING")))
         checks["catalog_values"] = True
         await source_leaf()
         checks["source_leaf_and_absent_target"] = True
@@ -415,6 +442,7 @@ async def step(action, confirmation, recovery_reviewed=False):
             record = {"profile": APP, "snapshot": "before-nvme-qbit-" +
                       datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"),
                       "source_hash": digest(config), "target_hash": digest(new_config),
+                      "target_user_hash": digest(catalog_user_values(new_config)),
                       "phase": "PREPARE", "job_id": None}
             save(record, initial=True)
             return await submit(record, "STOP", "app.stop", [APP])
@@ -446,14 +474,47 @@ async def step(action, confirmation, recovery_reviewed=False):
             await verify_copy(record)
             if await tn._app_state(APP) != "STOPPED":
                 raise ValueError("App no longer stopped.")
-            return await submit(record, "SWITCH", "app.update", [APP, {"values": new_config}])
+            return await submit(record, "SWITCH", "app.update", [APP, {"values": catalog_user_values(new_config)}])
         if await tn._app_state(APP) == "RUNNING":
             if not await exact_mounts("/mnt/" + TARGET):
                 raise ValueError("Running mounts differ; owner inspection required.")
             return {"phase": "SWITCH", "state": "ALREADY_RUNNING", "runtime_mounts_verified": True}
-        if digest(await app_config("STOPPED")) != record["target_hash"]:
+        if not target_config_matches(record, await app_config("STOPPED")):
             raise ValueError("Updated catalog configuration differs.")
         return await submit(record, "START", "app.start", [APP])
+
+
+async def post_migration_backup(record):
+    """Check actual NVMe leaf replica, not just the parent task."""
+    if not record or record.get("phase") not in {"SWITCH", "START"}:
+        return False
+    submitted = tn._utc_parse(record.get("submitted_at"))
+    if not submitted:
+        return False
+    reps = await tn._read("replication.query", [])
+    if not isinstance(reps, list):
+        return False
+    matching = [t for t in reps if isinstance(t, dict)
+                and t.get("source_datasets") == [PARENT] and t.get("target_dataset") == BACKUP]
+    if len(matching) != 1:
+        return False
+    t = matching[0]
+    state, job = t.get("state"), t.get("job")
+    if (t.get("enabled") is not True or t.get("recursive") is not True
+            or t.get("auto") is not True or t.get("transport") != "LOCAL"
+            or t.get("direction") != "PUSH" or not isinstance(state, dict)
+            or state.get("state") != "FINISHED"
+            or (job is not None and (not isinstance(job, dict) or job.get("state") != "SUCCESS"))):
+        return False
+    last = state.get("last_snapshot")
+    if not isinstance(last, str) or last.count("@") != 1:
+        return False
+    dataset, snap = last.split("@")
+    if (dataset != PARENT and not dataset.startswith(PARENT + "/")) or not re.fullmatch(
+            r"auto-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}", snap):
+        return False
+    return await replicated_snapshot(TARGET, BACKUP + "/" + APP, snap,
+                                     not_before=submitted.timestamp())
 
 
 async def status():
@@ -464,7 +525,13 @@ async def status():
                   "job_state": await job_state(record), "app_state": await tn._app_state(APP),
                   "target_running": await exact_mounts("/mnt/" + TARGET),
                   "coverage": "Job and runtime mounts only. Verify application login, downloads and "
-                              "first independent NVMe backup separately; source retained."}
+                              "post-migration backup identity is checked separately; no restore test; source retained."}
+        result["post_migration_backup_verified"] = False
+        if result["target_running"]:
+            try:
+                result["post_migration_backup_verified"] = await post_migration_backup(record)
+            except (RuntimeError, ValueError, TypeError, AttributeError, KeyError):
+                pass
         return result
 
 
