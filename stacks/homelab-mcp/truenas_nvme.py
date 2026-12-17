@@ -110,7 +110,7 @@ async def exact_mounts(destination):
             and {(x.get("source"), x.get("destination")) for x in containers[0]["mounts"]} == expected)
 
 
-async def replicated_snapshot(source, destination, snapshot):
+async def replicated_snapshot(source, destination, snapshot, not_before=None):
     """Exact recent snapshot identity on both pools; no live-data equivalence claim."""
     identities = []
     for dataset in (source, destination):
@@ -126,7 +126,8 @@ async def replicated_snapshot(source, destination, snapshot):
             return False
         identities.append((guid, created))
     age = datetime.now(timezone.utc).timestamp() - identities[0][1]
-    return identities[0] == identities[1] and 0 <= age <= 36 * 3600
+    return (identities[0] == identities[1] and 0 <= age <= 36 * 3600
+            and (not_before is None or identities[0][1] > not_before))
 
 
 async def backup_policy():
@@ -483,6 +484,39 @@ async def step(action, confirmation, recovery_reviewed=False):
         return await submit(record, "START", "app.start", [APP])
 
 
+async def post_migration_backup(record):
+    """Check actual NVMe leaf replica, not just the parent task."""
+    if not record or record.get("phase") not in {"SWITCH", "START"}:
+        return False
+    submitted = tn._utc_parse(record.get("submitted_at"))
+    if not submitted:
+        return False
+    reps = await tn._read("replication.query", [])
+    if not isinstance(reps, list):
+        return False
+    matching = [t for t in reps if isinstance(t, dict)
+                and t.get("source_datasets") == [PARENT] and t.get("target_dataset") == BACKUP]
+    if len(matching) != 1:
+        return False
+    t = matching[0]
+    state, job = t.get("state"), t.get("job")
+    if (t.get("enabled") is not True or t.get("recursive") is not True
+            or t.get("auto") is not True or t.get("transport") != "LOCAL"
+            or t.get("direction") != "PUSH" or not isinstance(state, dict)
+            or state.get("state") != "FINISHED"
+            or (job is not None and (not isinstance(job, dict) or job.get("state") != "SUCCESS"))):
+        return False
+    last = state.get("last_snapshot")
+    if not isinstance(last, str) or last.count("@") != 1:
+        return False
+    dataset, snap = last.split("@")
+    if (dataset != PARENT and not dataset.startswith(PARENT + "/")) or not re.fullmatch(
+            r"auto-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}", snap):
+        return False
+    return await replicated_snapshot(TARGET, BACKUP + "/" + APP, snap,
+                                     not_before=submitted.timestamp())
+
+
 async def status():
     async with LOCK:
         record = load()
@@ -491,7 +525,13 @@ async def status():
                   "job_state": await job_state(record), "app_state": await tn._app_state(APP),
                   "target_running": await exact_mounts("/mnt/" + TARGET),
                   "coverage": "Job and runtime mounts only. Verify application login, downloads and "
-                              "first independent NVMe backup separately; source retained."}
+                              "post-migration backup identity is checked separately; no restore test; source retained."}
+        result["post_migration_backup_verified"] = False
+        if result["target_running"]:
+            try:
+                result["post_migration_backup_verified"] = await post_migration_backup(record)
+            except (RuntimeError, ValueError, TypeError, AttributeError, KeyError):
+                pass
         return result
 
 
