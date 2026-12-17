@@ -1192,6 +1192,42 @@ class NVMePilotTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             nv.revised_config(original)
 
+    def test_target_user_hash_allows_only_reviewed_generated_metadata(self):
+        import truenas_nvme as nv
+        import copy
+        expected = nv.revised_config(tn._qbit_values("192.168.1.10"))
+        expected.update(ix_context={"operation": "old"}, ix_certificates={},
+                        ix_certificate_authorities={}, ix_volumes={})
+        record = {"target_hash": nv.digest(expected),
+                  "target_user_hash": nv.digest(nv.catalog_user_values(expected))}
+        current = copy.deepcopy(expected)
+        current["ix_context"] = {"operation": "new"}
+        self.assertTrue(nv.target_config_matches(record, current))
+        self.assertNotEqual(nv.digest(current), record["target_hash"])
+        # Legacy receipt cannot be silently upgraded to the weaker projection.
+        self.assertFalse(nv.target_config_matches(
+            {"target_hash": record["target_hash"]}, current))
+        current["storage"]["downloads"]["mount_path"] = "/changed"
+        self.assertFalse(nv.target_config_matches(record, current))
+        for field, value in (("labels", [{"key": "changed"}]),
+                             ("ix_unknown", {}),
+                             ("network", {}),
+                             ("qbittorrent", {"additional_envs": [{"name": "X", "value": "Y"}]})):
+            current = copy.deepcopy(expected)
+            current[field] = value
+            self.assertFalse(nv.target_config_matches(record, current))
+        for field, value in (("ix_volumes", {"unexpected": "/path"}),
+                             ("ix_certificates", {"unexpected": "fixture"}),
+                             ("ix_certificate_authorities", {"unexpected": "fixture"}),
+                             ("ix_context", "invalid")):
+            current = copy.deepcopy(expected)
+            current[field] = value
+            with self.assertRaises(ValueError):
+                nv.target_config_matches(record, current)
+        self.assertEqual(nv.catalog_user_values(expected),
+                         nv.revised_config(tn._qbit_values("192.168.1.10")))
+        self.assertIn("ix_context", expected)
+
     def test_replication_never_overwrites_or_deletes(self):
         import truenas_nvme as nv
         args = nv.replication_args("before-nvme-qbit-20261214T000000123456Z")
