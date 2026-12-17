@@ -63,6 +63,30 @@ def _attachment_external_id(attachment: dict[str, Any], index: int) -> str:
     return f"attachment-{index}"
 
 
+def _validate_detail(detail: Any, event_id: int) -> list[dict[str, Any]]:
+    # Do not replace existing agenda rows with an empty list merely because an
+    # upstream detail response was malformed or omitted the requested items.
+    if not isinstance(detail, dict) or detail.get("EventId") != event_id:
+        raise ValueError("Invalid Legistar event detail")
+    items = detail.get("EventItems")
+    if not isinstance(items, list):
+        raise ValueError("Legistar detail lacks an explicit agenda item list")
+    ids = set()
+    for item in items:
+        if not isinstance(item, dict) or type(item.get("EventItemId")) is not int:
+            raise ValueError("Invalid Legistar agenda item")
+        if item["EventItemId"] in ids:
+            raise ValueError("Duplicate Legistar agenda item")
+        ids.add(item["EventItemId"])
+        attachments = item.get("EventItemMatterAttachments")
+        if attachments is not None and (
+            not isinstance(attachments, list)
+            or any(not isinstance(a, dict) for a in attachments)
+        ):
+            raise ValueError("Invalid Legistar attachment list")
+    return items
+
+
 def sync_legistar(days_back: int = 730) -> dict[str, int]:
     cutoff = date.today() - timedelta(days=max(1, days_back))
     seen = 0
@@ -106,18 +130,22 @@ def sync_legistar(days_back: int = 730) -> dict[str, int]:
                         "$orderby": "EventDate desc",
                     },
                 )
-                if not isinstance(events, list) or not events:
+                if not isinstance(events, list):
+                    raise ValueError("Invalid Legistar events page")
+                if not events:
                     break
 
                 for event in events:
+                    if not isinstance(event, dict):
+                        raise ValueError("Invalid Legistar event")
                     event_date = _parse_date(event.get("EventDate"))
                     if event_date and event_date < cutoff:
                         done = True
                         continue
 
                     event_id = event.get("EventId")
-                    if event_id is None:
-                        continue
+                    if type(event_id) is not int:
+                        raise ValueError("Invalid Legistar event ID")
 
                     detail = _get_json(
                         client,
@@ -129,8 +157,7 @@ def sync_legistar(days_back: int = 730) -> dict[str, int]:
                             "EventItemAttachments": 1,
                         },
                     )
-                    if not isinstance(detail, dict):
-                        continue
+                    items = _validate_detail(detail, event_id)
 
                     seen += 1
                     with conn.cursor() as cur:
@@ -190,10 +217,6 @@ def sync_legistar(days_back: int = 730) -> dict[str, int]:
                             "DELETE FROM gov.agenda_items WHERE meeting_event_id = %s",
                             (int(event_id),),
                         )
-
-                        items = detail.get("EventItems") or []
-                        if not isinstance(items, list):
-                            items = []
 
                         for item in items:
                             item_id = item.get("EventItemId")

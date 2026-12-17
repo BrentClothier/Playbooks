@@ -5,11 +5,13 @@ on:
     branches: [main]
     paths:
       - 'stacks/humboldt-data/**'
+      - 'scripts/humboldt/**'
       - '.github/workflows/humboldt-native-truenas.yml'
   push:
     branches: [main]
     paths:
       - 'stacks/humboldt-data/**'
+      - 'scripts/humboldt/**'
       - '.github/workflows/humboldt-native-truenas.yml'
   workflow_dispatch:
 

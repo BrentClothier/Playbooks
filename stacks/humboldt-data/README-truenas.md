@@ -5,6 +5,10 @@ existing read-only API. It does not deploy anything by itself. The old VM
 Compose, Ansible and OpenTofu definitions remain historical recovery
 references; do not run them against the replacement.
 
+For the owner-installed private Compose preparation and guarded Legistar
+job, see [the native runner runbook](../../scripts/humboldt/README-native-jobs.md).
+The runbook supersedes manual password/template preparation for that path.
+
 ## Release and deployment gates
 
 1. Review the PR and its native smoke test. The test uses synthetic records
@@ -75,6 +79,8 @@ cluster rather than deleting or restarting it blindly.
   jobs yet. A reviewed runner must verify the actual native application
   network/project, image digest, job entrypoint and credentials before
   connecting; no arbitrary Docker socket or host shell access via MCP.
+  The fixed owner-installed runner in the linked runbook implements a separate
+  restricted Legistar path, without importing this overlay.
 - HUMBOLDT_S3_ENDPOINT, HUMBOLDT_S3_ACCESS_KEY, HUMBOLDT_S3_SECRET_KEY and
   HUMBOLDT_S3_BUCKET are provider-neutral job variables mapped to the
   existing boto3 collector's historical MINIO_* names. The bucket default
@@ -82,7 +88,7 @@ cluster rather than deleting or restarting it blindly.
   contents, bucket permissions and recovery remain unverified. Do not
   start document capture before the bounded S3 compatibility preflight.
 - No Docling, embeddings, new ingestion sources, external-user permissions,
-  MCP changes, or automated TrueNAS deployment are included in this PR.
+  MCP changes, or automatic TrueNAS deployment are included in this stage.
 
 ## CI and acceptance
 
