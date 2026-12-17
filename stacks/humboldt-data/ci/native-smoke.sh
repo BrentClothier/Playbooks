@@ -4,6 +4,16 @@ set -euo pipefail
 test "$GITHUB_ACTIONS" = true
 cd "$(dirname "$0")/.."
 
+python3 -B -m unittest discover -s ../../scripts/humboldt -p 'test_native.py' -v
+# Validate the actual Compose renderer without pulling or starting images.
+PYTHONPATH=../../scripts/humboldt python3 -B - <<'PY'
+import prepare_native as p
+v = p.variables("ghcr.io/brentclothier/humboldt-native-db@sha256:" + "a"*64,
+                "ghcr.io/brentclothier/humboldt-native-app@sha256:" + "b"*64)
+p.render(v)
+print("Private Compose rendering validated")
+PY
+
 docker pull postgis/postgis:17-3.7
 docker pull python:3.13-slim
 db_base="$(docker image inspect --format '{{index .RepoDigests 0}}' postgis/postgis:17-3.7)"
@@ -11,6 +21,10 @@ app_base="$(docker image inspect --format '{{index .RepoDigests 0}}' python:3.13
 printf 'Build inputs: %s\n%s\n' "$db_base" "$app_base"
 docker build --build-arg "POSTGIS_BASE=$db_base" -f db/Dockerfile.truenas -t humboldt-native-db:ci db
 docker build --build-arg "PYTHON_BASE=$app_base" -t humboldt-native-app:ci etl
+
+docker run --rm --network none --read-only \
+  --mount "type=bind,source=$PWD/ci/test_native_job.py,target=/app/test_native_job.py,readonly" \
+  --entrypoint python humboldt-native-app:ci -B -m unittest -v test_native_job
 
 scratch="$(mktemp -d)"
 export HUMBOLDT_DB_PATH="$scratch/pgdata"
