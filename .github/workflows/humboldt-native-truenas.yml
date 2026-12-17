@@ -1,0 +1,64 @@
+name: Humboldt native TrueNAS build
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'stacks/humboldt-data/**'
+      - '.github/workflows/humboldt-native-truenas.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'stacks/humboldt-data/**'
+      - '.github/workflows/humboldt-native-truenas.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test isolated native application
+        run: bash stacks/humboldt-data/ci/native-smoke.sh
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test exact images to publish
+        run: bash stacks/humboldt-data/ci/native-smoke.sh
+      - name: Publish tested images and report immutable references
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          for component in db app; do
+            repo="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/humboldt-native-$component"
+            ref="$repo:$GITHUB_SHA"
+            docker tag "humboldt-native-$component:ci" "$ref"
+            log="$(mktemp)"
+            docker push "$ref" | tee "$log"
+            digest="$(sed -nE 's/.*digest: (sha256:[a-f0-9]{64}).*/\1/p' "$log" | tail -1)"
+            rm -f "$log"
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            docker pull "$repo@$digest"
+            test "$(docker image inspect --format '{{.Id}}' "humboldt-native-$component:ci")" = "$(docker image inspect --format '{{.Id}}' "$repo@$digest")"
+            printf '%s\n' "$repo@$digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
