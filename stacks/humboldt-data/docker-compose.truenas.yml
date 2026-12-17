@@ -1,0 +1,55 @@
+# Base application only. Review and resolve values privately before import.
+# Use digest-qualified images produced by the native build workflow.
+services:
+  db:
+    image: ${HUMBOLDT_DB_IMAGE:?approved DB image required}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: humboldt
+      POSTGRES_USER: humboldt_admin
+      POSTGRES_PASSWORD: ${HUMBOLDT_ADMIN_PASSWORD:?private admin password required}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+      HUMBOLDT_INGEST_PASSWORD: ${HUMBOLDT_INGEST_PASSWORD:?private ingest password required}
+      HUMBOLDT_READER_PASSWORD: ${HUMBOLDT_READER_PASSWORD:?private reader password required}
+    volumes:
+      - type: bind
+        source: ${HUMBOLDT_DB_PATH:?dedicated database dataset required}
+        target: /var/lib/postgresql/data
+        bind:
+          create_host_path: false
+    command: ["postgres", "-c", "shared_buffers=256MB", "-c", "max_connections=40"]
+    shm_size: 256m
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "humboldt_admin", "-d", "humboldt"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 30s
+    networks: [backend]
+
+  api:
+    image: ${HUMBOLDT_APP_IMAGE:?approved application image required}
+    restart: unless-stopped
+    entrypoint: ["python", "-m", "uvicorn", "humboldt_etl.api:app", "--host", "0.0.0.0", "--port", "8780"]
+    environment:
+      DATABASE_HOST: db
+      DATABASE_PORT: "5432"
+      DATABASE_NAME: humboldt
+      DATABASE_USER: humboldt_reader
+      DATABASE_PASSWORD: ${HUMBOLDT_READER_PASSWORD:?private reader password required}
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${HUMBOLDT_API_PORT:-8780}:8780"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8780/health', timeout=5).read()"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 15s
+    networks: [backend]
+
+networks:
+  backend:
+    driver: bridge

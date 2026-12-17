@@ -1,4 +1,6 @@
-FROM python:3.13-slim
+ARG PYTHON_BASE=python:3.13-slim
+FROM ${PYTHON_BASE}
+LABEL org.opencontainers.image.source="https://github.com/BrentClothier/Playbooks"
 
 WORKDIR /app
 

@@ -1,0 +1,24 @@
+# Separate overlay for reviewed one-shot jobs, not part of the base app import.
+# A future guarded runner must use the verified base app project/network.
+services:
+  etl:
+    image: ${HUMBOLDT_APP_IMAGE:?approved application image required}
+    profiles: [tools]
+    restart: "no"
+    environment:
+      DATABASE_HOST: db
+      DATABASE_PORT: "5432"
+      DATABASE_NAME: humboldt
+      DATABASE_USER: humboldt_ingest
+      DATABASE_PASSWORD: ${HUMBOLDT_INGEST_PASSWORD:?private ingest password required}
+      # Provider-neutral deployment variables mapped to existing boto3 collector.
+      MINIO_ENDPOINT: ${HUMBOLDT_S3_ENDPOINT:-}
+      MINIO_ACCESS_KEY: ${HUMBOLDT_S3_ACCESS_KEY:-}
+      MINIO_SECRET_KEY: ${HUMBOLDT_S3_SECRET_KEY:-}
+      MINIO_BUCKET: ${HUMBOLDT_S3_BUCKET:-humboldt-documents}
+      MAX_DOCUMENT_BYTES: ${HUMBOLDT_MAX_DOCUMENT_BYTES:-104857600}
+    command: ["--help"]
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [backend]

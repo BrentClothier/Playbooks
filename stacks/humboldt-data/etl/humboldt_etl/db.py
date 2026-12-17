@@ -5,15 +5,16 @@ from typing import Any
 
 import psycopg
 from psycopg.types.json import Jsonb
+from psycopg.conninfo import make_conninfo
 
 
 def database_dsn() -> str:
-    return (
-        f"host={os.environ.get('DATABASE_HOST', 'db')} "
-        f"port={os.environ.get('DATABASE_PORT', '5432')} "
-        f"dbname={os.environ.get('DATABASE_NAME', 'humboldt')} "
-        f"user={os.environ.get('DATABASE_USER', 'humboldt_admin')} "
-        f"password={os.environ['DATABASE_PASSWORD']}"
+    return make_conninfo(
+        host=os.environ.get("DATABASE_HOST", "db"),
+        port=os.environ.get("DATABASE_PORT", "5432"),
+        dbname=os.environ.get("DATABASE_NAME", "humboldt"),
+        user=os.environ.get("DATABASE_USER", "humboldt_admin"),
+        password=os.environ["DATABASE_PASSWORD"],
     )
 
 
