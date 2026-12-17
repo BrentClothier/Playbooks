@@ -1324,6 +1324,44 @@ class NVMePilotTests(unittest.IsolatedAsyncioTestCase):
             rows[nv.BACKUP + "@" + nv_snap] = []
             self.assertFalse(await nv.backup_policy())
 
+    async def test_post_migration_backup_requires_recent_leaf_after_switch(self):
+        import truenas_nvme as nv
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        record = {"phase": "SWITCH",
+                  "submitted_at": (now - timedelta(hours=2)).isoformat()}
+        snap = "auto-2026-12-17_04-15"
+        rep = {"enabled": True, "recursive": True, "auto": True,
+               "transport": "LOCAL", "direction": "PUSH",
+               "source_datasets": [nv.PARENT], "target_dataset": nv.BACKUP,
+               "state": {"state": "FINISHED", "last_snapshot": nv.PARENT + "@" + snap},
+               "job": None}
+        rows = {}
+        for ds in (nv.TARGET, nv.BACKUP + "/" + nv.APP):
+            row = self.snapshot_row(ds, snap, 12, 123)
+            row["properties"]["creation"] = {"rawvalue": str(int(now.timestamp()) - 3600)}
+            rows[row["id"]] = [row]
+        async def read(method, params):
+            if method == "replication.query":
+                return [rep]
+            self.assertEqual(method, "pool.snapshot.query")
+            return rows.get(params[0][0][2], [])
+        with patch.object(tn, "_read", side_effect=read):
+            self.assertTrue(await nv.post_migration_backup(record))
+            self.assertFalse(await nv.post_migration_backup(None))
+            self.assertFalse(await nv.post_migration_backup({"phase": "COPY"}))
+            record["submitted_at"] = now.isoformat()
+            self.assertFalse(await nv.post_migration_backup(record))
+            record["submitted_at"] = (now - timedelta(hours=2)).isoformat()
+            rep["job"] = {"state": "FAILED"}
+            self.assertFalse(await nv.post_migration_backup(record))
+            rep["job"] = None
+            row = rows[nv.BACKUP + "/" + nv.APP + "@" + snap][0]
+            row["properties"]["guid"]["rawvalue"] = "456"
+            self.assertFalse(await nv.post_migration_backup(record))
+            rows.clear()
+            self.assertFalse(await nv.post_migration_backup(record))
+
     async def test_latest_snapshot_uses_numeric_transaction_order(self):
         import truenas_nvme as nv
         rows = [self.snapshot_row(nv.SOURCE, "newer", 10000000, 123),
