@@ -9,6 +9,8 @@ import json
 import os
 from pathlib import Path
 import re
+import pwd
+import tempfile
 import secrets
 import stat
 import subprocess
@@ -50,14 +52,21 @@ def variables(db_image, app_image):
 
 
 def render(v):
-    p = subprocess.run(
-        ["/usr/bin/docker", "compose", "--project-name", "ix-humboldt",
-         "--project-directory", str(TEMPLATE.parent), "--env-file", "/dev/null",
-         "-f", str(TEMPLATE), "config", "--format", "json"],
-        env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LC_ALL": "C", **v},
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        check=True, timeout=30,
-    )
+    # Compose may reject a character device as an env-file. Use an empty
+    # regular private file and the actual account's home for CLI discovery.
+    # The owner invocation requires root; CI deliberately uses its own UID.
+    with tempfile.TemporaryDirectory(prefix="humboldt-compose-") as tmp:
+        empty = Path(tmp) / "empty.env"
+        empty.touch(mode=0o600)
+        p = subprocess.run(
+            ["/usr/bin/docker", "compose", "--project-name", "ix-humboldt",
+             "--project-directory", str(TEMPLATE.parent), "--env-file", str(empty),
+             "-f", str(TEMPLATE), "config", "--format", "json"],
+            env={"PATH": "/usr/bin:/bin", "HOME": pwd.getpwuid(os.geteuid()).pw_dir,
+                 "LC_ALL": "C", **v},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            check=True, timeout=30,
+        )
     require(len(p.stdout) <= 65536)
     model = json.loads(p.stdout)
     require(set(model["services"]) == {"db", "api"} and set(model["networks"]) == {"backend"})
