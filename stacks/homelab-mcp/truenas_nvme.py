@@ -38,6 +38,32 @@ def digest(value):
                                     allow_nan=False).encode()).hexdigest()
 
 
+# Fixed qBittorrent profile only. Middleware regenerates these reserved
+# top-level fields during normalization. No arbitrary ix_* filtering.
+# https://github.com/truenas/middleware/blob/master/src/middlewared/middlewared/plugins/apps/schema_construction_utils.py
+RESERVED = {"ix_context", "ix_certificates", "ix_certificate_authorities", "ix_volumes"}
+
+
+def catalog_user_values(config):
+    if not isinstance(config, dict):
+        raise ValueError("Invalid catalog configuration.")
+    # This profile has no managed volumes or certificates. Nonempty
+    # generated resources are not equivalent and must block migration.
+    for name in RESERVED - {"ix_context"}:
+        if name in config and config[name] != {}:
+            raise ValueError("Unexpected generated certificates or volumes.")
+    if "ix_context" in config and not isinstance(config["ix_context"], dict):
+        raise ValueError("Unexpected generated context.")
+    return {k: v for k, v in config.items() if k not in RESERVED}
+
+
+def target_config_matches(record, config):
+    # Old receipts lack a user-values hash; never bless an old mismatch.
+    if "target_user_hash" not in record:
+        return digest(config) == record["target_hash"]
+    return digest(catalog_user_values(config)) == record["target_user_hash"]
+
+
 def revised_config(config):
     """Copy the installed catalog values; change precisely the config host path."""
     try:
@@ -177,7 +203,7 @@ async def preflight():
               "source_root_owned": False, "no_prior_attempt": not RECEIPT.exists()}
     try:
         checks["exact_running_mounts"] = await exact_mounts("/mnt/" + SOURCE)
-        revised_config(await app_config("RUNNING"))
+        catalog_user_values(revised_config(await app_config("RUNNING")))
         checks["catalog_values"] = True
         await source_leaf()
         checks["source_leaf_and_absent_target"] = True
@@ -415,6 +441,7 @@ async def step(action, confirmation, recovery_reviewed=False):
             record = {"profile": APP, "snapshot": "before-nvme-qbit-" +
                       datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"),
                       "source_hash": digest(config), "target_hash": digest(new_config),
+                      "target_user_hash": digest(catalog_user_values(new_config)),
                       "phase": "PREPARE", "job_id": None}
             save(record, initial=True)
             return await submit(record, "STOP", "app.stop", [APP])
@@ -446,12 +473,12 @@ async def step(action, confirmation, recovery_reviewed=False):
             await verify_copy(record)
             if await tn._app_state(APP) != "STOPPED":
                 raise ValueError("App no longer stopped.")
-            return await submit(record, "SWITCH", "app.update", [APP, {"values": new_config}])
+            return await submit(record, "SWITCH", "app.update", [APP, {"values": catalog_user_values(new_config)}])
         if await tn._app_state(APP) == "RUNNING":
             if not await exact_mounts("/mnt/" + TARGET):
                 raise ValueError("Running mounts differ; owner inspection required.")
             return {"phase": "SWITCH", "state": "ALREADY_RUNNING", "runtime_mounts_verified": True}
-        if digest(await app_config("STOPPED")) != record["target_hash"]:
+        if not target_config_matches(record, await app_config("STOPPED")):
             raise ValueError("Updated catalog configuration differs.")
         return await submit(record, "START", "app.start", [APP])
 
