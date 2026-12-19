@@ -3,6 +3,8 @@
 No deletion authorization, no general RPC/filters, no write methods.
 """
 import asyncio
+import hashlib
+import json
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import re
@@ -23,10 +25,67 @@ def root_of(ds):
     return next((r for r in ROOTS if ds == r or ds.startswith(r + "/")), None)
 
 
-def raw(row, key):
+def prop(row, key):
     props = row.get("properties")
-    prop = props.get(key) if isinstance(props, dict) else None
-    return prop.get("rawvalue") if isinstance(prop, dict) else None
+    item = props.get(key) if isinstance(props, dict) else None
+    return item if isinstance(item, dict) else {}
+
+
+def nonnegative(value):
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
+        return int(value)
+    return None
+
+
+def clone_present(value):
+    if isinstance(value, str):
+        return value not in ("", "-")
+    if isinstance(value, list) and all(isinstance(x, str) and x for x in value):
+        return bool(value)
+    return None
+
+
+def defer_present(value):
+    if type(value) is bool:
+        return value
+    if type(value) is int and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        if value.lower() in ("on", "yes", "true", "1"):
+            return True
+        if value.lower() in ("off", "no", "false", "0"):
+            return False
+    return None
+
+
+def consensus(row, key, parser):
+    # TrueNAS properties have rawvalue, value and parsed representations.
+    # Null/missing alone is never evidence of absence. Reject non-null
+    # unknown encodings and conflicting representations, rather than
+    # choosing the most convenient representation.
+    values = [v for k, v in prop(row, key).items()
+              if k in ("rawvalue", "value", "parsed") and v is not None]
+    decoded = [parser(v) for v in values]
+    if not decoded or any(v is None for v in decoded):
+        return None
+    if any(v != decoded[0] for v in decoded[1:]):
+        return None
+    return decoded[0]
+
+
+def retention_time(value):
+    # JSON-RPC can serialize datetimes as ISO strings or extended $date.
+    if isinstance(value, dict) and set(value) == {"$date"}:
+        ms = value["$date"]
+        if type(ms) in (int, float):
+            try:
+                return datetime.fromtimestamp(ms / 1000, timezone.utc)
+            except (ValueError, OverflowError, OSError):
+                return None
+        value = ms
+    return tn._utc_parse(value)
 
 
 def classify_retention(row, now):
@@ -37,27 +96,58 @@ def classify_retention(row, now):
         return "no_reported_expiry"
     if not isinstance(r, dict) or r.get("source") not in {"periodic_snapshot_task", "property"}:
         return "unknown"
-    stamp = tn._utc_parse(r.get("datetime"))
+    stamp = retention_time(r.get("datetime"))
     if stamp is None:
         return "unknown"
     return "managed_past_due" if stamp.timestamp() <= now else "managed_future"
 
 
 def dependencies(row):
-    # Userrefs catches non-TrueNAS holds as well; missing properties block.
     holds = row.get("holds")
-    refs = tn._snapshot_number(row, "userrefs")
-    clones = raw(row, "clones")
-    deferred = raw(row, "defer_destroy")
+    refs = consensus(row, "userrefs", nonnegative)
+    clones = consensus(row, "clones", clone_present)
+    deferred = consensus(row, "defer_destroy", defer_present)
+    # Positive or ambiguous evidence always blocks review. In particular,
+    # a TrueNAS holds map alone does not account for all ZFS userrefs.
     if (isinstance(holds, dict) and holds) or (refs is not None and refs > 0):
         return "held"
-    if isinstance(clones, str) and clones not in ("", "-"):
+    if clones is True:
         return "clone_dependency"
-    if deferred in ("on", "yes", "1"):
+    if deferred is True:
         return "deferred_destroy"
-    if not isinstance(holds, dict) or refs != 0 or clones not in ("", "-") or deferred not in ("off", "no", "0"):
+    if not isinstance(holds, dict) or refs != 0 or clones is not False or deferred is not False:
         return "dependency_unknown"
     return "no_reported_dependencies"
+
+
+def dependency_shape(row):
+    # Bounded diagnostics: describe encodings, not hold tags, arbitrary
+    # property values, or clone names. Never use diagnostics to authorize.
+    def shape(value, parser):
+        if value is None:
+            return "null"
+        decoded = parser(value)
+        if decoded is None:
+            status = "unrecognized"
+        else:
+            status = "positive" if decoded else "zero_or_empty"
+        return type(value).__name__ + ":" + status
+    out = {}
+    holds = row.get("holds")
+    out["holds"] = ("missing" if "holds" not in row else
+        ("dict:nonempty" if holds else "dict:empty") if isinstance(holds, dict)
+        else type(holds).__name__)
+    for key, parser in (("userrefs", nonnegative), ("clones", clone_present),
+                        ("defer_destroy", defer_present)):
+        p = prop(row, key)
+        for field in ("rawvalue", "value", "parsed"):
+            out[key + "." + field] = shape(p[field], parser) if field in p else "missing"
+    return out
+
+
+def candidate_digest(items):
+    return hashlib.sha256(json.dumps(items, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
 
 
 def snapshot_id(row):
@@ -116,7 +206,7 @@ def policy_context(tasks, reps):
             "replication_finished": isinstance(state, dict) and state.get("state") == "FINISHED"}
 
 
-def audit_rows(rows, now, policy):
+def audit_rows(rows, now, policy, candidate_dataset='', candidate_offset=0):
     by_ds = defaultdict(dict)
     seen = set()
     for row in rows:
@@ -153,6 +243,8 @@ def audit_rows(rows, now, policy):
     counts = {r: Counter() for r in ROOTS}
     datasets = {}
     samples = {r: [] for r in ROOTS}
+    manifests = {r: [] for r in ROOTS}
+    unknown_shapes = {r: Counter() for r in ROOTS}
     for ds, snaps in sorted(by_ds.items()):
         root = root_of(ds)
         stats = Counter()
@@ -185,27 +277,36 @@ def audit_rows(rows, now, policy):
                 dep = dependencies(row)
                 if dep != "no_reported_dependencies":
                     reason = dep
+                    if dep == "dependency_unknown":
+                        unknown_shapes[root].update(list(dependency_shape(row).items()))
                 elif not policy.get("expected_policy"):
                     reason = "policy_review_required"
                 elif ds not in bases or created >= bases[ds] or created >= latest:
                     reason = "replication_base_review_required"
                 elif not tn._snapshot_number(row, "guid"):
                     reason = "identity_unknown"
-                elif root == SOURCE and now - created < 30 * 86400 and (
+                elif root == SOURCE and (
                         (mate := by_ds.get(BACKUP + ds[len(SOURCE):], {}).get(snap)) is None
                         or tn._snapshot_number(mate, "guid") != tn._snapshot_number(row, "guid")
                         or tn._snapshot_number(mate, "creation") != created):
                     reason = "independent_hourly_copy_unverified"
                 else:
                     reason = "review_candidate"
+                    manifests[root].append({"snapshot": ds + "@" + snap,
+                        "guid": str(tn._snapshot_number(row, "guid")), "creation": created})
                     if len(samples[root]) < 15:
                         samples[root].append({"snapshot": ds + "@" + snap,
                             "age_days": round((now-created)/86400, 2)})
             stats[reason] += 1
         counts[root].update(stats)
         datasets[ds] = {"dataset": ds, "recent_common_midnight_base": ds in bases, **stats}
-    return {"roots": [{"root": r, "nominal_retention_days": ROOTS[r],
-                       **counts[r], "candidate_examples": samples[r]} for r in ROOTS],
+    result = {"roots": [{"root": r, "nominal_retention_days": ROOTS[r],
+                       **counts[r], "candidate_examples": samples[r],
+                       "candidate_count": len(manifests[r]),
+                       "candidate_manifest_sha256": candidate_digest(manifests[r]),
+                       "unknown_dependency_encodings": [
+                           {"field": f, "encoding": e, "count": n}
+                           for (f, e), n in sorted(unknown_shapes[r].items())]} for r in ROOTS],
             "datasets": sorted(datasets.values(), key=lambda s: s["dataset"])[:100],
             "dataset_count": len(datasets), "policy": policy,
             "deletion_authorized": False,
@@ -214,6 +315,17 @@ def audit_rows(rows, now, policy):
             "Protect all daily/manual snapshots, holds, clone/deferred dependencies, unknowns, "
             "and snapshots at or after a recent GUID-matched common midnight point. "
             "No proof of every external dependency, replication base selection, or restore integrity."}
+    if candidate_dataset:
+        if candidate_dataset not in by_ds:
+            raise ValueError("Exact dataset not in audit inventory.")
+        root = root_of(candidate_dataset)
+        items = [x for x in manifests[root] if x["snapshot"].split("@")[0] == candidate_dataset]
+        result["candidate_page"] = {"dataset": candidate_dataset, "count": len(items),
+            "offset": candidate_offset, "limit": 100,
+            "dataset_manifest_sha256": candidate_digest(items),
+            "root_manifest_sha256": candidate_digest(manifests[root]),
+            "items": items[candidate_offset:candidate_offset+100]}
+    return result
 
 
 async def inventory():
@@ -241,7 +353,13 @@ async def inventory():
     return rows
 
 
-async def audit():
+async def audit(candidate_dataset='', candidate_offset=0):
+    if (not isinstance(candidate_dataset, str) or len(candidate_dataset) > 240
+            or (candidate_dataset and (root_of(candidate_dataset) is None
+                or tn._dataset_name(candidate_dataset) != candidate_dataset))
+            or type(candidate_offset) is not int or not 0 <= candidate_offset <= LIMIT
+            or (not candidate_dataset and candidate_offset)):
+        raise ValueError('Expected a fixed audit-root dataset and bounded candidate offset.')
     try:
         async with asyncio.timeout(120):
             now = time.time()
@@ -253,7 +371,7 @@ async def audit():
                                    await tn._read("replication.query", []))
             if policy != after:
                 raise RuntimeError("Retention policy changed during audit.")
-            result = audit_rows(rows, now, policy)
+            result = audit_rows(rows, now, policy, candidate_dataset, candidate_offset)
             return {**result, "inventory_complete": True, "scanned": len(rows),
                     "observed_at_utc": datetime.fromtimestamp(now, timezone.utc).isoformat(),
                     "consistency": "Matching counts and policy summary before/after, ordered unique pages; non-atomic."}
@@ -263,6 +381,6 @@ async def audit():
 
 def register(mcp):
     @mcp.tool
-    async def truenas_snapshot_retention_audit():
-        """Read-only audit of historical hourly SATA appdata and Backup replicas. No deletion or schedule changes."""
-        return await audit()
+    async def truenas_snapshot_retention_audit(candidate_dataset: str = "", candidate_offset: int = 0):
+        """Read-only audit of historical hourly SATA appdata and Backup replicas, with optional exact-dataset candidate page. No deletion or schedule changes."""
+        return await audit(candidate_dataset, candidate_offset)
