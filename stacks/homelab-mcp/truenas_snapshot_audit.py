@@ -191,6 +191,11 @@ def audit_rows(rows, now, policy):
                     reason = "replication_base_review_required"
                 elif not tn._snapshot_number(row, "guid"):
                     reason = "identity_unknown"
+                elif root == SOURCE and now - created < 30 * 86400 and (
+                        (mate := by_ds.get(BACKUP + ds[len(SOURCE):], {}).get(snap)) is None
+                        or tn._snapshot_number(mate, "guid") != tn._snapshot_number(row, "guid")
+                        or tn._snapshot_number(mate, "creation") != created):
+                    reason = "independent_hourly_copy_unverified"
                 else:
                     reason = "review_candidate"
                     if len(samples[root]) < 15:
