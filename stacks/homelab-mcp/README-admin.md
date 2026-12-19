@@ -341,3 +341,35 @@ Persistent per-release receipts block replay and later releases when a
 prior outcome is unresolved. No automatic updates or generic RPC.
 CI, owner deployment, action refresh, live preflight and actual execution
 are separate gates; this source change alone proves none of them.
+
+
+### Historical appdata snapshot retention audit (read only)
+
+The owner verified that one old non-midnight hourly snapshot and its local
+replica both show "Will not be destroyed automatically" in TrueNAS 27.0.1.
+Current daily schedules and replication remain unchanged. The new
+truenas_snapshot_retention_audit tool uses only the existing read methods.
+See https://api.truenas.com/v27.0/api_methods_pool.snapshot.query.html for
+extra.retention, extra.holds and selected ZFS properties. A null retention
+field means no reported snapshot expiry; it does not prove replication
+retention cannot prune the destination. Missing data is unknown.
+
+The fixed audit roots are SATA appdata and Backup/appdata, with 14/30-day
+elapsed review windows respectively. Preserve midnight and 06:00 points,
+all manual/unrecognized names, holds (including userrefs), clones,
+deferred destroy, unknown dependency or retention metadata, newest
+snapshots and all points at/after the latest fresh common midnight
+GUID/creation identity for each dataset. In-window source hourly points
+also require an exact independent counterpart. A matching expected local
+replication topology and retention policy are prerequisites to even
+classify a review candidate; no result is deletion authorization.
+Scan at most 20,000 snapshots in ordered pages of 2,000, with count and
+policy-summary checks before/after; non-atomic, time bounded, fail closed
+on incomplete or changed inventory. Output counts and bounded examples,
+not a bulk-delete manifest. No writes, schedule changes, new credentials,
+arbitrary paths or deletion action. Confirm API behavior and samples
+against the owner UI after manual image deployment and action refresh.
+Actual cleanup requires separate review of the exact candidate manifest,
+all dependencies and replication status, explicit owner authorization,
+and post-cleanup backup verification. Do not enable hourly tasks merely
+to force expiry or delete manually by age alone.

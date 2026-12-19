@@ -1505,5 +1505,64 @@ class CatalogPatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(read.await_count, 1)
 
 
+
+
+class SnapshotRetentionAuditTests(unittest.IsolatedAsyncioTestCase):
+    def test_review_only_and_preserve_dependencies(self):
+        import truenas_snapshot_audit as au
+        now = 1797638400
+        def row(root, snap, age, guid, **extra):
+            props = {"creation": str(now - age * 86400), "guid": str(guid),
+                     "clones": "-", "userrefs": "0", "defer_destroy": "off"}
+            return {"id": root + "@" + snap, "properties": {
+                key: {"rawvalue": value} for key, value in props.items()},
+                "holds": {}, "retention": None, **extra}
+        src, dst = au.SOURCE, au.BACKUP
+        base = "auto-2026-12-18_00-00"
+        old = "auto-2026-11-28_21-00"
+        rows = [row(src, base, 1, 1), row(dst, base, 1, 1),
+                row(src, old, 20, 2), row(dst, old, 20, 2),
+                row(src, "auto-2026-11-17_21-00", 31, 3, holds={"truenas": 1}),
+                row(src, "auto-2026-11-16_00-00", 32, 4),
+                row(src, "before-upgrade", 40, 5),
+                row(src, "auto-2026-11-15_21-00", 33, 6, retention={"source": "property",
+                    "datetime": "2026-12-31T00:00:00Z"}),
+                row(src, "auto-2026-11-14_21-00", 34, 7, holds=None),
+                row(src, "auto-2026-11-13_21-00", 35, 8)]
+        del rows[-1]["retention"]
+        result = au.audit_rows(rows, now, {"expected_policy": True})
+        self.assertFalse(result["deletion_authorized"])
+        self.assertEqual(result["roots"][0]["review_candidate"], 1)
+        self.assertEqual(result["roots"][0]["held"], 1)
+        self.assertEqual(result["roots"][0]["dependency_unknown"], 1)
+        self.assertEqual(result["roots"][0]["unknown"], 1)
+        self.assertEqual(result["roots"][0]["preserved_daily_or_manual"], 3)
+        self.assertEqual(result["roots"][1].get("review_candidate", 0), 0)
+        self.assertEqual(result["roots"][1]["within_retention_window"], 1)
+        self.assertEqual(au.audit_rows(rows, now, {"expected_policy": False})["roots"][0].get("review_candidate", 0), 0)
+        # A same-name but different-GUID base must not unlock candidates.
+        rows[1]["properties"]["guid"]["rawvalue"] = "999"
+        self.assertEqual(au.audit_rows(rows, now, {"expected_policy": True})["roots"][0].get("review_candidate", 0), 0)
+
+    def test_missing_or_held_dependency_blocks(self):
+        import truenas_snapshot_audit as au
+        for props, expected in [({"userrefs": {"rawvalue": "2"}}, "held"),
+                ({"clones": {"rawvalue": "tank/clone"}}, "clone_dependency"),
+                ({"defer_destroy": {"rawvalue": "on"}}, "deferred_destroy"),
+                ({}, "dependency_unknown")]:
+            self.assertEqual(au.dependencies({"holds": {}, "properties": props}), expected)
+
+    async def test_incomplete_audit_never_returns_candidates(self):
+        import truenas_snapshot_audit as au
+        with patch.object(tn, "_snapshot_inventory_count", new_callable=AsyncMock) as count, \
+                patch.object(tn, "_read", new_callable=AsyncMock) as read:
+            count.return_value = 2
+            read.return_value = [{"id": au.SOURCE + "@one"}]
+            with self.assertRaises(RuntimeError):
+                await au.inventory()
+            self.assertEqual(read.call_args.args[1][1]["extra"]["retention"], True)
+            self.assertEqual(read.call_args.args[1][1]["extra"]["holds"], True)
+
+
 if __name__ == "__main__":
     unittest.main()

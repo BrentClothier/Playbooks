@@ -3091,3 +3091,5 @@ def register(mcp):
     register_nvme(mcp)
     from truenas_catalog_upgrade import register as register_catalog_upgrade
     register_catalog_upgrade(mcp)
+    from truenas_snapshot_audit import register as register_snapshot_audit
+    register_snapshot_audit(mcp)
