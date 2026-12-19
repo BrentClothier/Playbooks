@@ -71,4 +71,4 @@ Prefer small updates alongside infrastructure changes. Where practical, automati
 
 Current migration ordering and Authentik recovery gates: [operations.md](operations.md#revised-consolidation-roadmap-owner-decision-november-28-2026).
 
-Last structured review: 2026-12-10. See the dated current checkpoint in operations.md; earlier migration notes are history. The primary platform is TrueNAS 27, the gaming workstation is bare-metal Mint, and remote power provisioning is pending.
+Last structured review: 2026-12-19. See the latest dated checkpoints in operations.md and storage-backups.md; earlier migration notes are history. TrueNAS 27.0.1 is primary; gaming workstation is bare-metal Mint with verified remote power templates. The qBittorrent migration and Authentik patch are complete at runtime, with recovery limits documented. Historical snapshot cleanup and subsequent replication verified; monitor retention, Sunday restore execution and remaining recovery gaps.
