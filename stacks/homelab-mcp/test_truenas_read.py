@@ -1439,5 +1439,71 @@ class NVMePilotTests(unittest.IsolatedAsyncioTestCase):
             submit.assert_awaited_once()
 
 
+
+
+class CatalogPatchTests(unittest.IsolatedAsyncioTestCase):
+    def test_exact_profile_and_patch_policy(self):
+        import truenas_catalog_upgrade as up
+        up.patch_only("2026.11.0", "2026.11.1")
+        for target in ("latest", "2026.12.0", "2026.11.2", "2026.11.0"):
+            with self.assertRaises(ValueError):
+                up.patch_only("2026.11.0", target)
+        for profile in ("homelab-mcp", "tailscale", "../authentik"):
+            with self.assertRaises(ValueError):
+                up.profile_spec(profile)
+        with patch.dict(os.environ, {"TRUENAS_ADMIN_ENABLED": "true",
+                                    "TRUENAS_CATALOG_UPGRADE_PROFILES": ""}):
+            self.assertFalse(up.enabled("authentik"))
+
+    async def test_disabled_and_inexact_confirmation_never_submit(self):
+        import truenas_catalog_upgrade as up
+        with patch.dict(os.environ, {"TRUENAS_ADMIN_ENABLED": "true",
+                                    "TRUENAS_CATALOG_UPGRADE_PROFILES": ""}), \
+                patch.object(tn, "_admin_exchange", new_callable=AsyncMock) as write:
+            with self.assertRaises(ValueError):
+                await up.step("authentik", "1.3.78", "1.3.79", "backup",
+                              "catalog:authentik:1.3.78:1.3.79:backup", True)
+            write.assert_not_awaited()
+        with patch.object(up, "enabled", return_value=True), \
+                patch.object(tn, "_write_credentials") as credentials:
+            with self.assertRaises(ValueError):
+                up.gate("authentik", "1.3.78", "1.3.79", "UPGRADE", "wrong")
+            credentials.assert_not_called()
+
+    async def test_unknown_attempt_fences_later_releases(self):
+        import truenas_catalog_upgrade as up
+        with tempfile.TemporaryDirectory() as directory, patch.object(up, "RECEIPTS", Path(directory)):
+            path = up.receipt_path("authentik", "1.3.78", "1.3.79")
+            record = {"profile": "authentik", "source": "1.3.78", "target": "1.3.79",
+                      "source_upstream": "2026.11.0", "target_upstream": "2026.11.1",
+                      "source_db": "postgres:18.7-trixie@sha256:" + "a"*64,
+                      "config_hash": "b"*64, "phase": "BACKUP", "cron_id": 4,
+                      "submitted_at": tn._utc_now().isoformat(), "job_id": None}
+            up.save(path, record, initial=True)
+            self.assertEqual(await up.job_state(path, up.load(path)), "SUBMISSION_UNKNOWN")
+            self.assertFalse(up.previous_clear("authentik",
+                up.receipt_path("authentik", "1.3.79", "1.3.80")))
+            with self.assertRaises(RuntimeError):
+                up.save(path, record, initial=True)
+
+    async def test_no_upgrade_without_tracked_backup(self):
+        import truenas_catalog_upgrade as up
+        with tempfile.TemporaryDirectory() as directory, patch.object(up, "RECEIPTS", Path(directory)), \
+                patch.object(up, "gate"), patch.object(tn, "_admin_exchange", new_callable=AsyncMock) as write:
+            with self.assertRaises(ValueError):
+                await up.step("authentik", "1.3.78", "1.3.79", "upgrade", "x", True, True, True,
+                              "postgres:18.7-trixie")
+            write.assert_not_awaited()
+
+    async def test_wrong_cron_command_not_executed(self):
+        import truenas_catalog_upgrade as up
+        with patch.object(tn, "_read", new_callable=AsyncMock) as read:
+            read.return_value = [{"id": 4, "enabled": True, "user": "root",
+                                  "command": "/usr/bin/python3 /tmp/authentik_db_backup.py backup"}]
+            with self.assertRaises(ValueError):
+                await up.safe_cron("authentik")
+            self.assertEqual(read.await_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
