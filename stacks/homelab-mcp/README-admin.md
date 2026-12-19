@@ -373,3 +373,29 @@ Actual cleanup requires separate review of the exact candidate manifest,
 all dependencies and replication status, explicit owner authorization,
 and post-cleanup backup verification. Do not enable hourly tasks merely
 to force expiry or delete manually by age alone.
+
+
+#### Dependency-format follow-up
+
+The initial live audit classified 4,274 source hourly snapshots older than
+14 days as unmanaged, but all had unknown dependency metadata. It correctly
+returned zero review candidates. Do not infer empty holds or clones from
+that result. The revised parser accepts explicit scalar and typed list/
+boolean encodings of ZFS properties, checks agreement among available
+rawvalue/value/parsed representations, and still blocks absent, conflicting
+or unrecognized evidence. An extended JSON-RPC datetime is also accepted
+for a recognized retention source. Remaining unknowns include bounded
+encoding counts only, without exposing hold tags or clone paths. Check
+live output against actual TrueNAS responses before approving cleanup.
+
+All source review candidates, even those older than the destination's
+30-day window, now require a matching independent hourly snapshot GUID and
+creation time. The audit returns deterministic candidate count and SHA-256
+manifest identity per root. Optional candidate_dataset and candidate_offset
+return at most 100 exact name/GUID/creation entries for one dataset in the
+fixed audit roots, plus dataset and root digests. Each page recomputes the
+bounded inventory; compare digests to detect changing candidate sets.
+An aggregate or page digest is not a deletion authorization or an atomic
+ZFS inventory. No deletion action was added. Revalidate actual dependencies,
+policy, current common replication base and independent recovery before
+any separately authorized cleanup.

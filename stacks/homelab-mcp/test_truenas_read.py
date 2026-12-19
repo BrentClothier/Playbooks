@@ -1552,6 +1552,69 @@ class SnapshotRetentionAuditTests(unittest.IsolatedAsyncioTestCase):
                 ({}, "dependency_unknown")]:
             self.assertEqual(au.dependencies({"holds": {}, "properties": props}), expected)
 
+    def test_explicit_typed_dependency_encodings_and_conflicts(self):
+        import truenas_snapshot_audit as au
+        from copy import deepcopy
+        row = {"holds": {}, "properties": {
+            "userrefs": {"rawvalue": "0", "value": "0", "parsed": 0},
+            "clones": {"rawvalue": None, "value": "-", "parsed": []},
+            "defer_destroy": {"rawvalue": "off", "value": "off", "parsed": False}}}
+        self.assertEqual(au.dependencies(row), "no_reported_dependencies")
+        for key, values in (
+                ("userrefs", {"rawvalue": "0", "parsed": 1}),
+                ("clones", {"rawvalue": "-", "parsed": ["pool/clone"]}),
+                ("defer_destroy", {"rawvalue": "off", "parsed": True}),
+                ("clones", {"rawvalue": None, "parsed": None}),
+                ("userrefs", {"parsed": False}),
+                ("defer_destroy", {"parsed": "unknown"})):
+            changed = deepcopy(row)
+            changed["properties"][key] = values
+            self.assertEqual(au.dependencies(changed), "dependency_unknown")
+        for key, values, result in (
+                ("userrefs", {"parsed": 1}, "held"),
+                ("clones", {"parsed": ["pool/clone"]}, "clone_dependency"),
+                ("defer_destroy", {"parsed": True}, "deferred_destroy")):
+            changed = deepcopy(row)
+            changed["properties"][key] = values
+            self.assertEqual(au.dependencies(changed), result)
+        changed = deepcopy(row)
+        changed["holds"] = None
+        self.assertEqual(au.dependencies(changed), "dependency_unknown")
+        self.assertEqual(au.dependency_shape(row)["clones.parsed"], "list:zero_or_empty")
+        self.assertEqual(au.dependency_shape(row)["clones.rawvalue"], "null")
+        self.assertEqual(au.classify_retention({"retention": {"source": "property",
+            "datetime": {"$date": 1797638400000}}}, 1797638399), "managed_future")
+
+    def test_manifest_preview_preserves_source_without_exact_replica(self):
+        import truenas_snapshot_audit as au
+        now = 1797638400
+        def row(root, snap, age, guid):
+            return {"id": root + "@" + snap, "holds": {}, "retention": None,
+                    "properties": {"creation": {"rawvalue": str(now-age*86400)},
+                    "guid": {"rawvalue": str(guid)}, "userrefs": {"parsed": 0},
+                    "clones": {"parsed": []}, "defer_destroy": {"parsed": False}}}
+        src, dst = au.SOURCE, au.BACKUP
+        base = "auto-2026-12-18_00-00"
+        old = "auto-2026-11-28_21-00"
+        older = "auto-2026-11-15_21-00"
+        rows = [row(src, base, 1, 1), row(dst, base, 1, 1),
+                row(src, old, 20, 2), row(dst, old, 20, 2), row(src, older, 33, 3)]
+        result = au.audit_rows(rows, now, {"expected_policy": True}, src)
+        self.assertFalse(result["deletion_authorized"])
+        self.assertEqual(result["roots"][0]["candidate_count"], 1)
+        self.assertEqual(result["roots"][0]["independent_hourly_copy_unverified"], 1)
+        page = result["candidate_page"]
+        self.assertEqual(page["items"], [{"snapshot": src + "@" + old,
+            "guid": "2", "creation": now-20*86400}])
+        self.assertEqual(page["root_manifest_sha256"], result["roots"][0]["candidate_manifest_sha256"])
+        self.assertEqual(au.audit_rows(list(reversed(rows)), now, {"expected_policy": True},
+            src)["candidate_page"]["root_manifest_sha256"], page["root_manifest_sha256"])
+        self.assertEqual(au.audit_rows(rows, now, {"expected_policy": True},
+            src, 100)["candidate_page"]["items"], [])
+        rows[3]["properties"]["guid"]["rawvalue"] = "999"
+        self.assertEqual(au.audit_rows(rows, now, {"expected_policy": True},
+            src)["candidate_page"]["count"], 0)
+
     async def test_incomplete_audit_never_returns_candidates(self):
         import truenas_snapshot_audit as au
         with patch.object(tn, "_snapshot_inventory_count", new_callable=AsyncMock) as count, \
