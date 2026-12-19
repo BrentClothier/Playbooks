@@ -3089,3 +3089,5 @@ def register(mcp):
     # Independent fixed NVMe migration profile; no arbitrary RPC exposure.
     from truenas_nvme import register as register_nvme
     register_nvme(mcp)
+    from truenas_catalog_upgrade import register as register_catalog_upgrade
+    register_catalog_upgrade(mcp)
