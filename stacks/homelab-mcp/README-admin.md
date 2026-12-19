@@ -306,3 +306,38 @@ separate gates. Application downgrade alone is not DB rollback; never
 automatically roll back shared datasets. The backup helper continues to
 require the same MariaDB version and mounts. See storage_backups KB
 for isolated restore evidence, which is not full app recovery.
+
+
+## Candidate reusable catalog patch maintenance (Authentik first)
+
+Default disabled; owner may opt in with TRUENAS_CATALOG_UPGRADE_PROFILES=authentik
+and existing separate admin credentials. No generic app admin allowlist change.
+Only the next upstream patch in the same release series is supported, with
+explicit catalog source and target versions; other apps and larger jumps
+require reviewed profiles. The three actions are catalog_patch_preflight,
+catalog_patch_step and catalog_patch_status (truenas_ prefix). Preflight
+checks exact services and mounts, source catalog identity, offered target,
+healthy pools, recent independent snapshot identities for each of four
+persistent datasets, recent restore evidence and a fixed protected root
+backup cron. Installed helper bytes and private recovery configuration
+must be reviewed separately. No secrets or raw configuration returned.
+
+Each stage requires exact confirmation catalog:authentik:SOURCE:TARGET:ACTION
+where ACTION is backup, upgrade or postbackup. Verify successful tracked
+backup plus new archive within two hours. Before upgrade review upstream
+release notes, target catalog's actual database image and private config,
+and recovery material including Authentik secret key; attest the reviewed
+PostgreSQL 18.x trixie tag explicitly. Target database image review is an
+owner/agent review gate, not independently established by middleware
+upgrade summary. Upgrade submits only the exact offered catalog version,
+empty values, and disables native hostpath snapshots because the profile
+takes and verifies four fixed nonrecursive snapshots itself. Those
+snapshots are crash-consistent, not atomic or independent. No rollback
+or direct downgrade. Never interrupt migration. Check job and running
+target version, service images, mounts and reviewed DB tag, then execute
+the protected backup helper again and verify fresh archive metadata.
+Owner must test login and dependent OIDC applications separately.
+Persistent per-release receipts block replay and later releases when a
+prior outcome is unresolved. No automatic updates or generic RPC.
+CI, owner deployment, action refresh, live preflight and actual execution
+are separate gates; this source change alone proves none of them.
