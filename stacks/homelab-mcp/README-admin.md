@@ -399,3 +399,100 @@ An aggregate or page digest is not a deletion authorization or an atomic
 ZFS inventory. No deletion action was added. Revalidate actual dependencies,
 policy, current common replication base and independent recovery before
 any separately authorized cleanup.
+
+
+
+## Rolling custom image maintenance and operational readiness (candidate)
+
+The draft adds the following tools. They are not deployed or live-validated
+by this change. No new generic RPC, Docker socket access, shell, unrestricted
+filesystem access, or credentials are required.
+
+- `truenas_rolling_image_preflight(profile)`: Semaphore and RomM fixed
+  rolling references; bounded HTTPS Docker Hub manifest resolution and
+  SHA-256 verification of the selected Linux amd64 platform. Local cached
+  tag identity is separate from actual running image identity.
+- `truenas_rolling_update_plan(profile, service)`: private image-only Compose
+  diff, with a SHA-256-bound plan if identity and recovery evidence are
+  complete. Pin non-target services to their observed source digests so
+  an unrelated mutable tag cannot advance. Unreviewed prepare-service
+  image blocks Semaphore plan completion. Return no private YAML.
+  Application/DB release review, stopped consistent snapshots, exact version
+  verification and execution/recovery stages are still required; this tool
+  never authorizes a write.
+- `truenas_routine_backup_preflight/run/status`: repeatable fixed existing
+  Semaphore and RomM backup helpers. Requires explicit private opt-in
+  `TRUENAS_ROUTINE_BACKUP_PROFILES=semaphore,romm`, existing separate admin
+  credentials, one root-owned protected exact enabled cron helper, recent
+  successful restore evidence, explicit installed helper review, and fresh
+  plan-bound confirmation. The latest per-profile receipt is persisted
+  before submitting; failure or unknown outcome blocks repetition. Only
+  successful tracked job and new archive metadata completes the receipt;
+  this does not independently restore the archive or establish exclusive
+  causal attribution to the job. Keep helper locks, and review any
+  unresolved receipt locally. No reset/replay tool.
+- `truenas_restore_memory_readiness(hours)`: valid sample counts below the
+  existing 4 GiB guard, latest freshness, and separate ARC size. Missing
+  or stale samples are unknown; sample counts are not continuous durations.
+  Never lower the restore guard or infer OOM/process attribution.
+- `truenas_media_acl_preview(relative_dir, uid)`: fixed Media dataset
+  allowlist, symlink and mount checks; a single directory POSIX ACL preview
+  preserves other principals' effective permission bits when enlarging a
+  mask. Shows direct user/owner access along ancestors and whether default
+  ACL inheritance exists. No group membership or effective SMB test; no
+  ACL mutations or recursive apply. Existing diagnostic tools retain their
+  original depth limit; only this fixed Media preview supports up to 12
+  bounded path components. Do not change ownership or blanket chmod.
+- `truenas_nvme_migration_preview("audiobookshelf")`: candidate config and
+  metadata dataset moves; verify current exact bind mounts, source leaves,
+  target absence, pools and recent replicated source identity; preserve
+  podcasts and audiobooks on SATA. SQLite consistency, target parent,
+  independent target replication, exact config and staged switch remain
+  required. No migration write or generic path substitution.
+- `homelab_application_readiness(app)`: fixed authenticated Semaphore
+  project/template/task reads or RomM platform and small catalog-page
+  queries. Reports runtime separately, no task execution, login, playback
+  or complete idle proof. Task history now sorts by numeric task ID
+  descending rather than assuming upstream order.
+
+### Trusted running image evidence (owner-run)
+
+TrueNAS v27 app.query and container_ids report references and container IDs,
+not immutable running image configuration IDs. See
+https://api.truenas.com/v27.0/api_methods_app.query.html and
+https://api.truenas.com/v27.0/api_methods_app.container_ids.html .
+Install the reviewed `scripts/truenas/rolling_image_evidence.py` on the NAS
+in an owner-protected location after verifying its source and file hash.
+Run locally as root, once for the exact profile under review:
+
+```sh
+sudo /usr/bin/python3 -I /path/to/reviewed/rolling_image_evidence.py semaphore
+```
+
+The helper only inspects the exact expected running Compose services using
+fixed Docker metadata fields and publishes nonsecret root-private identity
+markers on mounted Backup/system. It does not read environments, execute
+container commands, pull images or modify the app. The diagnostic verifies
+marker names, age (15 minutes), file metadata, current live container IDs
+and matching cached repository digests. Missing, partial, stale or
+ambiguous evidence fails closed. No owner helper installation or cron is
+performed by this PR. Do not grant MCP Docker socket access.
+
+### Execution boundaries
+
+Before rolling image mutation is implemented and enabled, establish
+version/major-series compatibility, exact installed backup and restore
+helper bytes, cached rollback image retention, tracked fresh backup,
+independent snapshot identities, stopped consistent snapshots and current
+idle/dependency review. Preserve non-image configuration exactly. The
+image-only plan may replace mutable tags with digest-pinned tags; this is
+a proposed policy choice requiring owner review, not an automatic change.
+Backup helpers currently enforce tag/major/series and mount checks; restore
+verifier requires reviewed cached image pins and a wrapper hash. Review
+them together when a database image changes; do not weaken those checks.
+Keep prior restore images until new recovery evidence exists. Never run a
+blind whole-stack pull or use Semaphore to orchestrate its own outage.
+No automatic rollback or retry after ambiguous writes, no ACL write
+endpoint, no generic migration, and no self-redeployment. Source review,
+CI, production image publication, owner-controlled deployment, Action
+refresh and live positive/negative tests remain separate gates.
