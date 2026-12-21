@@ -3101,3 +3101,5 @@ def register(mcp):
     register_abs_nvme(mcp)
     from truenas_routine_backup import register as register_routine_backup
     register_routine_backup(mcp)
+    from truenas_snapshot_backup import register as register_snapshot_backup
+    register_snapshot_backup(mcp)
