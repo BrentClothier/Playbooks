@@ -13,7 +13,7 @@ RUN addgroup --system mcp \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY --chown=mcp:mcp server.py truenas_read.py truenas_nvme.py truenas_catalog_upgrade.py truenas_snapshot_audit.py truenas_rolling_update.py semaphore_bootstrap.py semaphore_policy.py unifi_network_read.py authentik_read.py homeassistant_read.py romm_read.py homeassistant_energy.py .
+COPY --chown=mcp:mcp server.py truenas_read.py truenas_nvme.py truenas_catalog_upgrade.py truenas_snapshot_audit.py truenas_rolling_update.py truenas_operations_diagnostics.py semaphore_bootstrap.py semaphore_policy.py unifi_network_read.py authentik_read.py homeassistant_read.py romm_read.py homeassistant_energy.py .
 
 USER mcp
 
