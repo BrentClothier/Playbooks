@@ -366,7 +366,7 @@ async def _set_app_state(name, action, confirmation):
 
 # Stage 4 native filesystem metadata, disabled until explicit dataset scope.
 # No file contents, arbitrary absolute paths, recursion or mount crossing.
-async def _diagnostic_directory(dataset, relative_dir):
+async def _diagnostic_directory(dataset, relative_dir, *, max_depth=4):
     dataset = _dataset_name(dataset)
     permitted = {x.strip() for x in os.getenv("TRUENAS_DIAGNOSTIC_DATASETS", "").split(",") if x.strip()}
     if dataset not in permitted:
@@ -374,7 +374,7 @@ async def _diagnostic_directory(dataset, relative_dir):
     if not isinstance(relative_dir, str) or len(relative_dir) > 240:
         raise ValueError("Invalid relative directory.")
     parts = relative_dir.split("/") if relative_dir else []
-    if len(parts) > 4 or any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_. -]{0,79}", p)
+    if len(parts) > max_depth or any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_. -]{0,79}", p)
                              or p in (".", "..") for p in parts):
         raise ValueError("Invalid relative directory.")
     await _dataset_root_stat(dataset)
@@ -408,8 +408,8 @@ _ACL_FLAGS = ("BASIC", "FILE_INHERIT", "DIRECTORY_INHERIT",
               "NO_PROPAGATE_INHERIT", "INHERIT_ONLY", "INHERITED")
 
 
-async def _directory_acl(dataset, relative_dir=""):
-    path = await _diagnostic_directory(dataset, relative_dir)
+async def _directory_acl(dataset, relative_dir="", *, max_depth=4):
+    path = await _diagnostic_directory(dataset, relative_dir, max_depth=max_depth)
     row = await _read("filesystem.getacl", [path, True, False])
     if (not isinstance(row, dict) or row.get("path") != path or
             not isinstance(row.get("acl"), list)):
@@ -3095,3 +3095,5 @@ def register(mcp):
     register_snapshot_audit(mcp)
     from truenas_rolling_update import register as register_rolling_update
     register_rolling_update(mcp)
+    from truenas_operations_diagnostics import register as register_operations_diagnostics
+    register_operations_diagnostics(mcp)
