@@ -4,6 +4,7 @@ Never calls admin RPC, pulls images, reads container secrets or treats a local
 tag as proof of the running image ID. Execution is deliberately not exposed.
 """
 import asyncio
+import copy
 import hashlib
 import time
 import json
@@ -123,7 +124,7 @@ async def registry_candidate(repo, tag):
         return {"tag": registry_name(repo) + ":" + tag,
                 "index_digest": index_hash, "platform_manifest_digest": manifest_hash,
                 "image_config_id": config_id,
-                "candidate_pin": registry_name(repo) + "@" + manifest_hash}
+                "candidate_pin": registry_name(repo) + ":" + tag + "@" + manifest_hash}
 
 
 def cached_image(rows, repo, tag):
@@ -240,7 +241,7 @@ def marker_identity(name, ids, spec, rows, now):
             repo + "@" + manifest_id not in [canonical(x) for x in images[0]["repo_digests"]]):
         raise ValueError("Running image not matched to local retained repository digest.")
     return service, {"container_id": container, "image_config_id": config_id,
-                     "repo_digest": manifest_id, "source_pin": repo + "@" + manifest_id,
+                     "repo_digest": manifest_id, "source_pin": repo + ":" + spec["services"][service][1] + "@" + manifest_id,
                      "observed_epoch": int(stamp)}
 
 
@@ -335,8 +336,82 @@ async def preflight(profile):
                         "application health proof or release review. Running identity requires fresh owner-published markers."}
 
 
+async def update_plan(profile, service):
+    """Generate an image-only private Compose diff; no write authorization."""
+    if profile not in PROFILES or service not in PROFILES[profile]["services"]:
+        raise ValueError("Unknown rolling image service.")
+    result = await preflight(profile)
+    images = {row["service"]: row for row in result["images"]}
+    blockers = []
+    if any(not row.get("running_image_id_verified") for row in images.values()):
+        blockers.append("RUNNING_IMAGE_ID_UNVERIFIED")
+    target = images[service]
+    if target.get("running_image_differs") is not True:
+        blockers.append("DIFFERENT_TARGET_NOT_VERIFIED")
+    if not all(result.get(k) is True for k in ("fresh_archive", "latest_restore_verified",
+                                               "recent_matching_replica_snapshots")):
+        blockers.append("RECOVERY_EVIDENCE_INCOMPLETE")
+    changes = []
+    plan_id = None
+    if not blockers:
+        rows = await tn._read("app.query", [[["id", "=", profile]], {"limit": 2,
+            "extra": {"retrieve_config": True, "include_app_schema": False}}])
+        if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+                or rows[0].get("id") != profile):
+            raise ValueError("Expected exact private application config.")
+        app = rows[0]
+        runtime_refs(app, PROFILES[profile])
+        ids = runtime_ids(app, PROFILES[profile])
+        if any(ids[k] != v["running_identity"]["container_id"] for k, v in images.items()):
+            raise ValueError("Running containers changed during image review.")
+        config = app.get("config")
+        services = config.get("services") if isinstance(config, dict) else None
+        if not isinstance(services, dict):
+            raise ValueError("Private custom Compose unavailable.")
+        expected = set(images)
+        if profile == "semaphore" and "prepare" in services:
+            prepare = services["prepare"]
+            if (not isinstance(prepare, dict) or not re.fullmatch(
+                    r"(?:docker\.io/)?semaphoreui/semaphore:[A-Za-z0-9_.-]+@sha256:[0-9a-f]{64}",
+                    prepare.get("image", ""))):
+                blockers.append("PREPARE_IMAGE_NOT_IMMUTABLY_REVIEWED")
+            expected.add("prepare")
+        if set(services) != expected:
+            raise ValueError("Unexpected private Compose services.")
+        modified = copy.deepcopy(config)
+        for name, row in images.items():
+            original = services[name]
+            if not isinstance(original, dict) or canonical(original.get("image")) != row["runtime_reference"]:
+                raise ValueError("Private Compose and runtime reference mismatch.")
+            pin = (row["registry_candidate"]["candidate_pin"] if name == service
+                   else row["running_identity"]["source_pin"])
+            modified["services"][name]["image"] = pin
+            changes.append({"service": name, "before": row["runtime_reference"], "after": pin,
+                            "target_service": name == service})
+        if not blockers:
+            # Private config bytes remain server-side. Hash binds the exact
+            # before and after config; no caller-supplied YAML or image.
+            payload = json.dumps({"profile": profile, "service": service, "before": config,
+                                  "after": modified, "container_ids": ids},
+                                 sort_keys=True, separators=(",", ":"), allow_nan=False)
+            plan_id = hashlib.sha256(payload.encode()).hexdigest()
+    return {"profile": profile, "service": service, "image_changes": changes,
+            "plan_id": plan_id, "plan_available": plan_id is not None,
+            "execution_ready": False,
+            "blockers": blockers + ["OWNER_RELEASE_AND_HELPER_REVIEW_REQUIRED",
+                                    "TRACKED_BACKUP_AND_CONSISTENT_SNAPSHOTS_REQUIRED",
+                                    "WRITE_WORKFLOW_NOT_IMPLEMENTED"],
+            "coverage": "Private image-only draft; pins non-target services to their observed old digests. "
+                        "No config, secrets, image pull, stop, update, rollback or helper changes."}
+
+
 def register(mcp):
     @mcp.tool
     async def truenas_rolling_image_preflight(profile: str):
         """Compare fixed custom app rolling tags with registry digests and backup evidence. No pull or update."""
         return await preflight(profile)
+
+    @mcp.tool
+    async def truenas_rolling_update_plan(profile: str, service: str):
+        """Preview digest-bound custom app image-only changes without exposing private Compose or writing."""
+        return await update_plan(profile, service)
