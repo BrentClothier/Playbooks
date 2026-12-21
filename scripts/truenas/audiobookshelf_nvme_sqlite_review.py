@@ -50,10 +50,9 @@ def snapshot_roots(snapshot):
         ident = dataset + "@" + snapshot
         if live.resolve(strict=True) != live:
             raise ValueError("Unexpected live dataset path.")
-        if capture(["/usr/bin/findmnt", "-n", "-T", str(live), "-o", "SOURCE,FSTYPE"]) != dataset + " zfs":
-            # findmnt may align columns with multiple spaces.
-            if capture(["/usr/bin/findmnt", "-n", "-T", str(live), "-o", "SOURCE,FSTYPE"]).split() != [dataset, "zfs"]:
-                raise ValueError("Unexpected live dataset mount.")
+        if capture(["/usr/bin/findmnt", "-n", "-T", str(live),
+                    "-o", "SOURCE,FSTYPE"]).split() != [dataset, "zfs"]:
+            raise ValueError("Unexpected live dataset mount.")
         names = capture(["/usr/sbin/zfs", "list", "-H", "-p", "-t", "snapshot",
                          "-d", "1", "-s", "createtxg", "-o", "name", dataset]).splitlines()
         exact = [n for n in names if n.startswith(dataset + "@")]
