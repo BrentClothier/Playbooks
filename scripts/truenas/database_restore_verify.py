@@ -22,7 +22,7 @@ import uuid
 BACKUP = Path("/mnt/Backup/system")
 PG18 = "postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
 PROFILES = {
-    "semaphore": ("semaphore-", ".dump", "postgres:16.16-trixie@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811", 16),
+    "semaphore": ("semaphore-", ".dump", "postgres:16.16-trixie@sha256:73e58c1416f6a41db12def341b6ae0b2da6f279e7a8474c866ea7f81c5634986", 16),
     "romm": ("romm-", ".sql", "mariadb:13.0.2@sha256:54f493ea0d60b621a5bff84e5b20100f8b86b6efa6b79158e04756c5194a5e4d", 13),
     "authentik": ("authentik-pg18-", ".dump", PG18, 18),
     "mealie": ("mealie-pg18-", ".dump", PG18, 18),
@@ -149,7 +149,7 @@ def local_image(app):
     ident = img.get("Id", "")
     # Reviewed linux/amd64 image configuration IDs for the Dec 16 builds.
     expected_ids = {
-        "semaphore": "sha256:155e129b0469c5184dc0edef77ba121d569c287e8f986bee50c3cb0fdaebd503",
+        "semaphore": "sha256:ed7ec702e8139f8857382358c4cdd18602c4f57bfc30e03d7f53ddc1ca3fe4e5",
         "romm": "sha256:9606a92b7a4a4fb20c177fbb90fd08d7b60b8aa7a25c22107c6fafcc7d430c2f",
     }
     if app in expected_ids and ident != expected_ids[app]:
