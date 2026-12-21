@@ -169,10 +169,13 @@ def runtime_refs(app, spec):
         if service not in spec["services"] or service in result:
             raise ValueError("Unexpected runtime service.")
         repo, tag = spec["services"][service]
-        if (row.get("state") != "running"
-                or canonical(row.get("image")) != registry_name(repo) + ":" + tag):
+        ref = canonical(row.get("image"))
+        base = registry_name(repo) + ":" + tag
+        if (row.get("state") != "running" or not isinstance(ref, str)
+                or (ref != base and not (ref.startswith(base + "@")
+                                          and DIGEST.fullmatch(ref[len(base) + 1:])))):
             raise ValueError("Unexpected runtime reference or state.")
-        result[service] = registry_name(repo) + ":" + tag
+        result[service] = ref
     if set(result) != set(spec["services"]):
         raise ValueError("Runtime service missing.")
     return result
@@ -252,6 +255,7 @@ async def owner_runtime_evidence(profile, app, spec, rows):
     # read through existing metadata RPCs. No file content or Docker access.
     try:
         ids = runtime_ids(app, spec)
+        refs = runtime_refs(app, spec)
         root = await tn._dataset_root_stat("Backup/system")
         mount_id = root["stat"].get("mount_id")
         if type(mount_id) is not int:
@@ -273,6 +277,8 @@ async def owner_runtime_evidence(profile, app, spec, rows):
             service, identity = marker_identity(name, ids, spec, rows, int(time.time()))
             if service in result:
                 raise ValueError("Duplicate runtime evidence.")
+            if "@" in refs[service] and refs[service] != identity["source_pin"]:
+                raise ValueError("Runtime evidence does not match configured image pin.")
             path = directory + "/" + name
             st = tn._restore_private_stat(await tn._read("filesystem.stat", [path]),
                                           path, mount_id, "FILE")
@@ -284,7 +290,8 @@ async def owner_runtime_evidence(profile, app, spec, rows):
         current = await tn._installed_app(profile)
         if await listing() != names or runtime_ids(current, spec) != ids:
             return None
-        runtime_refs(current, spec)
+        if runtime_refs(current, spec) != refs:
+            return None
         return result
     except (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError):
         return None
@@ -334,8 +341,9 @@ async def preflight(profile):
             "blockers": ([] if evidence else ["RUNNING_IMAGE_ID_UNVERIFIED"]) +
                         (["REGISTRY_CANDIDATE_UNAVAILABLE"] if any(not i["registry_candidate"] for i in images) else []) +
                         ["WRITE_WORKFLOW_NOT_IMPLEMENTED"],
-            "coverage": "Read-only registry and cached-image comparison; no pull, update, "
-                        "application health proof or release review. Running identity requires fresh owner-published markers."}
+            "coverage": "Read-only registry and cached rolling-tag comparison; no pull, update, "
+                        "application health proof or release review. Running identity requires fresh owner-published markers; "
+                        "a configured pin alone is not running-image attestation."}
 
 
 async def update_plan(profile, service):
@@ -362,7 +370,9 @@ async def update_plan(profile, service):
                 or rows[0].get("id") != profile):
             raise ValueError("Expected exact private application config.")
         app = rows[0]
-        runtime_refs(app, PROFILES[profile])
+        refs = runtime_refs(app, PROFILES[profile])
+        if any(refs[k] != v["runtime_reference"] for k, v in images.items()):
+            raise ValueError("Runtime references changed during image review.")
         ids = runtime_ids(app, PROFILES[profile])
         if any(ids[k] != v["running_identity"]["container_id"] for k, v in images.items()):
             raise ValueError("Running containers changed during image review.")
