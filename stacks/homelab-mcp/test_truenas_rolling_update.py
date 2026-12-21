@@ -37,9 +37,14 @@ class RollingImageTests(unittest.TestCase):
                 {"service_name": "semaphore", "image": "semaphoreui/semaphore:latest", "state": "running"},
             ]}}
         self.assertEqual(set(rolling.runtime_refs(app, spec)), {"postgres", "semaphore"})
-        app["active_workloads"]["container_details"][0]["image"] = "postgres:17"
-        with self.assertRaises(ValueError):
-            rolling.runtime_refs(app, spec)
+        row = app["active_workloads"]["container_details"][0]
+        row["image"] = "docker.io/library/postgres:16-trixie@" + D1
+        self.assertEqual(rolling.runtime_refs(app, spec)["postgres"], "postgres:16-trixie@" + D1)
+        for bad in ("postgres:17", "postgres:16-trixie@sha256:bad",
+                    "other/postgres:16-trixie@" + D1):
+            row["image"] = bad
+            with self.assertRaises(ValueError):
+                rolling.runtime_refs(app, spec)
 
     def test_reject_unapproved_registry_or_profile(self):
         with self.assertRaises(ValueError):
