@@ -192,7 +192,13 @@ async def preflight():
     checks = {k: False for k in ("exact_catalog_config", "exact_running_mounts",
         "target_parent_ready", "source_leaves", "targets_absent", "backup_policy",
         "healthy_pools", "snapshot_verification_supported", "no_prior_attempt")}
-    checks["no_prior_attempt"] = not RECEIPT.exists()
+    checks["no_prior_attempt"] = not RECEIPT.exists() and not RECEIPT.is_symlink()
+    checks["administrative_scope_ready"] = False
+    try:
+        gate("stop", "nvme:audiobookshelf:stop")
+        checks["administrative_scope_ready"] = True
+    except (ValueError, RuntimeError, OSError):
+        pass
     try:
         catalog_user_values(revised_config(await app_config("RUNNING")))
         checks["exact_catalog_config"] = True
