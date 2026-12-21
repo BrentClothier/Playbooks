@@ -108,7 +108,7 @@ async def registry_candidate(repo, tag):
             if computed != manifest_hash or reported != manifest_hash:
                 raise ValueError("Platform manifest digest mismatch.")
         else:
-            manifest, manifest_hash = index, index_hash
+            raise ValueError("Single manifest platform cannot be established by index.")
         config = manifest.get("config")
         if manifest.get("schemaVersion") != 2 or not isinstance(config, dict):
             raise ValueError("Invalid image manifest.")
