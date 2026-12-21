@@ -104,8 +104,8 @@ def checked_policy(profile, task, rep):
 
 async def policy(profile):
     sid, rid, src, dst, recursive, *_ = spec(profile)
-    task = one(await tn._read("pool.snapshottask.query", [[["id", "=", sid]], {"limit": 2}]]), sid)
-    rep = one(await tn._read("replication.query", [[["id", "=", rid]], {"limit": 2}]]), rid)
+    task = one(await tn._read("pool.snapshottask.query", [[["id", "=", sid]], {"limit": 2}]), sid)
+    rep = one(await tn._read("replication.query", [[["id", "=", rid]], {"limit": 2}]), rid)
     policy_hash = checked_policy(profile, task, rep)
     pools = await tn._read("pool.query", [])
     if not isinstance(pools, list) or not all(any(
