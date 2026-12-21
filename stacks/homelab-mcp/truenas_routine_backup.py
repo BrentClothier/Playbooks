@@ -21,7 +21,7 @@ PROFILES = {name: "/mnt/USB_Storage_Space/appdata/backup-runner/" + name + "_db_
 APP_NAMES = {"authentik": "authentik-catalog"}
 EXTRA_HELPERS = {
     "authentik": "/mnt/Backup/system/authentik-recovery/authentik_db_backup.py",
-    "mealie": "/mnt/Backup/system/mealie-recovery/mealie_db_backup.py",
+    "mealie": "/mnt/Backup/system/mealie-backup-runner/mealie_db_backup.py",
 }
 TERMINAL = {"SUCCESS", "FAILED", "ABORTED"}
 
