@@ -163,12 +163,12 @@ async def media_acl_preview(relative_dir, uid):
                                                   or relative_dir.startswith("data/")):
         raise ValueError("Only directories within the Media share are supported.")
     # Existing dataset allowlist and symlink/mount checks apply to every prefix.
-    await tn._diagnostic_directory(MEDIA, relative_dir)
+    await tn._diagnostic_directory(MEDIA, relative_dir, max_depth=12)
     ancestors = []
     parts = relative_dir.split("/")
     for i in range(1, len(parts) + 1):
         name = "/".join(parts[:i])
-        acl = await tn._directory_acl(MEDIA, name)
+        acl = await tn._directory_acl(MEDIA, name, max_depth=12)
         if acl.get("acltype") != "POSIX1E" or acl.get("truncated") is not False:
             raise ValueError("Expected complete POSIX ACL.")
         access = posix_entries(acl)
@@ -187,6 +187,17 @@ async def media_acl_preview(relative_dir, uid):
             "default_acl_absent": not defaults, "write_authorized": False,
             "coverage": "Single directory preview and ancestor direct-user ACLs only; "
                         "no group membership, SMB access, file/delete test, recursive change or new default ACL."}
+
+
+def dataset_used(row):
+    prop = row.get("used")
+    if not isinstance(prop, dict):
+        return None
+    try:
+        value = int(prop.get("rawvalue"))
+        return value if value >= 0 else None
+    except (ValueError, TypeError):
+        return None
 
 
 async def migration_preview(profile):
@@ -218,7 +229,7 @@ async def migration_preview(profile):
                        "source_is_leaf": children == [],
                        "target_dataset_absent": target_row is None,
                        "source_root": props["stat"],
-                       "used_bytes": tn._snapshot_number(src, "used")})
+                       "used_bytes": dataset_used(src)})
     pools = await tn._read("pool.query", [])
     healthy = isinstance(pools, list) and all(any(
         p.get("name") == name and p.get("status") == "ONLINE" and p.get("healthy") is True
