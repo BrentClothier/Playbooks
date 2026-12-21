@@ -17,7 +17,12 @@ from truenas_catalog_upgrade import save
 ROOT = Path("/data")
 LOCK = asyncio.Lock()
 PROFILES = {name: "/mnt/USB_Storage_Space/appdata/backup-runner/" + name + "_db_backup.py"
-            for name in ("semaphore", "romm")}
+            for name in ("semaphore", "romm", "authentik", "mealie")}
+APP_NAMES = {"authentik": "authentik-catalog"}
+EXTRA_HELPERS = {
+    "authentik": "/mnt/Backup/system/authentik-recovery/authentik_db_backup.py",
+    "mealie": "/mnt/Backup/system/mealie-recovery/mealie_db_backup.py",
+}
 TERMINAL = {"SUCCESS", "FAILED", "ABORTED"}
 
 
@@ -63,9 +68,9 @@ def load(profile):
 
 
 async def safe_cron(profile):
-    path = Path(spec(profile))
-    commands = {"/usr/bin/python3" + isolated + " " + str(path) + " backup"
-                for isolated in ("", " -I")}
+    paths = (spec(profile),) + ((EXTRA_HELPERS[profile],) if profile in EXTRA_HELPERS else ())
+    commands = {"/usr/bin/python3" + isolated + " " + path + " backup": path
+                for path in paths for isolated in ("", " -I")}
     rows = await tn._read("cronjob.query", [[], {"limit": 101}])
     if not isinstance(rows, list) or len(rows) >= 101:
         raise ValueError("Cron inventory incomplete.")
@@ -74,6 +79,7 @@ async def safe_cron(profile):
                and r["command"] in commands and type(r.get("id")) is int and r["id"] > 0]
     if len(matches) != 1:
         raise ValueError("Expected one reviewed enabled root cron.")
+    path = Path(commands[matches[0]["command"]])
     for item in (path, *path.parents):
         row = await tn._read("filesystem.stat", [str(item)])
         if (not isinstance(row, dict) or row.get("realpath") != str(item)
@@ -101,7 +107,7 @@ async def preflight(profile):
     try:
         cron = await safe_cron(profile)
         checks["reviewed_cron"] = True
-        checks["app_running"] = (await tn._installed_app(profile)).get("state") == "RUNNING"
+        checks["app_running"] = (await tn._installed_app(APP_NAMES.get(profile, profile))).get("state") == "RUNNING"
         evidence = await tn._db_archive_evidence(profile)
         stamp = tn._utc_parse(evidence.get("latest_archive_utc"))
         if evidence.get("archive_metadata_verified") is True and stamp is not None:
@@ -217,7 +223,7 @@ async def status(profile):
 def register(mcp):
     @mcp.tool
     async def truenas_routine_backup_preflight(profile: str):
-        """Read fixed backup readiness for Semaphore or RomM; no job starts."""
+        """Read fixed backup readiness for Semaphore, RomM, Authentik or Mealie; no job starts."""
         async with LOCK:
             return await preflight(profile)
 
