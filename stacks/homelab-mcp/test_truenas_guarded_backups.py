@@ -35,6 +35,23 @@ class RoutineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue((await routine.preflight(profile))["preflight_passed"])
                 installed.assert_awaited_once_with(app)
 
+    async def test_installed_mealie_cron_exact_path(self):
+        path = "/mnt/Backup/system/mealie-backup-runner/mealie_db_backup.py"
+        row = {"id": 5, "enabled": True, "user": "root",
+               "command": "/usr/bin/python3 " + path + " backup"}
+        async def read(method, args):
+            if method == "cronjob.query":
+                return [row]
+            item = args[0]
+            return {"realpath": item, "uid": 0, "acl": False,
+                    "mode": 0o700, "type": "FILE" if item == path else "DIRECTORY",
+                    "is_mountpoint": False, "size": 100}
+        with patch.object(routine.tn, "_read", side_effect=read):
+            self.assertEqual(await routine.safe_cron("mealie"), 5)
+            row["command"] = row["command"].replace("mealie-backup-runner", "mealie-recovery")
+            with self.assertRaises(ValueError):
+                await routine.safe_cron("mealie")
+
     async def test_arbitrary_command_rejected(self):
         with patch.object(routine.tn, "_read", AsyncMock(return_value=[
             {"id": 4, "enabled": True, "user": "root",
