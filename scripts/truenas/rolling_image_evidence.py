@@ -57,10 +57,10 @@ def collect(profile):
         fields = docker("inspect", "--format",
             '{{.Id}} {{index .Config.Labels "com.docker.compose.project"}} '
             '{{index .Config.Labels "com.docker.compose.service"}} '
-            '{{.State.Running}} {{.Image}}', cid).split()
-        if len(fields) != 5:
+            '{{.State.Running}} {{.Image}} {{.Config.Image}}', cid).split()
+        if len(fields) != 6:
             raise ValueError("Unexpected runtime image inspection.")
-        ident, project, service, running, image = fields
+        ident, project, service, running, image, configured = fields
         if (ident != cid or project != "ix-" + profile or service not in services
                 or service in seen or running != "true" or not re.fullmatch("sha256:" + HEX, image)):
             raise ValueError("Unexpected container identity.")
@@ -73,9 +73,21 @@ def collect(profile):
         digests = {canonical(ref)[len(prefix):] for ref in data[3:]
                    if canonical(ref).startswith(prefix)
                    and re.fullmatch(HEX, canonical(ref)[len(prefix):])}
-        if len(digests) != 1:
-            raise ValueError("Expected unique retained repository digest.")
-        digest = digests.pop()
+        tag = canonical(configured)
+        base = services[service] + ":" + {
+            "semaphore": "latest", "postgres": "16-trixie",
+            "romm": "latest", "romm-db": "13.0",
+        }[service]
+        if tag == base:
+            if len(digests) != 1:
+                raise ValueError("Expected unique retained repository digest.")
+            digest = next(iter(digests))
+        elif tag.startswith(base + "@sha256:") and re.fullmatch(HEX, tag[len(base + "@sha256:"):]):
+            digest = tag[len(base + "@sha256:"):]
+            if digest not in digests:
+                raise ValueError("Configured digest not retained on actual running image.")
+        else:
+            raise ValueError("Unexpected configured image reference.")
         seen[service] = f"{service}--{cid}--{image[7:]}--{digest}--{stamp}.marker"
     if set(seen) != set(services):
         raise ValueError("Runtime service set changed.")

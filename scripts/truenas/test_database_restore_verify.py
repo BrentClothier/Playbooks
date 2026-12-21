@@ -32,7 +32,7 @@ class RestoreTests(unittest.TestCase):
 
     def test_reviewed_database_build_identity(self):
         cases = {
-            "semaphore": ("postgres", "sha256:155e129b0469c5184dc0edef77ba121d569c287e8f986bee50c3cb0fdaebd503",
+            "semaphore": ("postgres", "sha256:ed7ec702e8139f8857382358c4cdd18602c4f57bfc30e03d7f53ddc1ca3fe4e5",
                           "/var/lib/postgresql/data"),
             "romm": ("mariadb", "sha256:9606a92b7a4a4fb20c177fbb90fd08d7b60b8aa7a25c22107c6fafcc7d430c2f",
                      "/var/lib/mysql"),

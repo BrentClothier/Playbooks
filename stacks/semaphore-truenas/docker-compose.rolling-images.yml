@@ -1,6 +1,9 @@
-# Image-only overlay for the existing deployment; not a bootstrap recipe.
+# Image-only overlay recording the Dec 20 reviewed deployment; not a bootstrap recipe.
+# Keep private Compose, mounts, keys and other settings unchanged.
 services:
+  prepare:
+    image: semaphoreui/semaphore:v2.20.23@sha256:00e6733dbca9a2bddf77e048f34f9002027c8a6f549a8cde18d13101e84a19c3
   semaphore:
-    image: semaphoreui/semaphore:latest
+    image: semaphoreui/semaphore:latest@sha256:354676eb4ccf7e0cf136a68bbe59d1bce1dce63d286af84cb212177eecb6e33e
   postgres:
-    image: postgres:16-trixie
+    image: postgres:16-trixie@sha256:73e58c1416f6a41db12def341b6ae0b2da6f279e7a8474c866ea7f81c5634986
