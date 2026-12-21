@@ -3093,3 +3093,5 @@ def register(mcp):
     register_catalog_upgrade(mcp)
     from truenas_snapshot_audit import register as register_snapshot_audit
     register_snapshot_audit(mcp)
+    from truenas_rolling_update import register as register_rolling_update
+    register_rolling_update(mcp)
