@@ -1909,8 +1909,13 @@ async def semaphore_recent_tasks(project_id: int, limit: int = 25) -> Any:
     safe_limit = max(1, min(limit, 100))
     tasks = await semaphore_get(f"/project/{project_id}/tasks/last")
     if isinstance(tasks, list):
-        return tasks[-safe_limit:]
-    return tasks
+        if any(not isinstance(t, dict) or type(t.get("id")) is not int
+               or t["id"] <= 0 for t in tasks):
+            raise RuntimeError("Unexpected Semaphore task inventory.")
+        if len({t["id"] for t in tasks}) != len(tasks):
+            raise RuntimeError("Duplicate Semaphore task IDs.")
+        return sorted(tasks, key=lambda t: t["id"], reverse=True)[:safe_limit]
+    raise RuntimeError("Unexpected Semaphore task inventory.")
 
 
 @mcp.tool
@@ -3276,6 +3281,16 @@ from homeassistant_read import register_diagnostics as register_homeassistant_di
 register_homeassistant_diagnostics(mcp)
 from romm_read import register as register_romm_catalog
 register_romm_catalog(mcp)
+
+
+@mcp.tool
+async def homelab_application_readiness(app: str):
+    """Read authenticated application functionality for Semaphore or RomM, not just container state."""
+    from truenas_read import _installed_app
+    from homelab_functional import readiness
+    from romm_read import fetch as romm_fetch
+    return await readiness(app, _installed_app, semaphore_get, romm_fetch)
+
 from homeassistant_energy import register as register_homeassistant_energy
 register_homeassistant_energy(mcp)
 
