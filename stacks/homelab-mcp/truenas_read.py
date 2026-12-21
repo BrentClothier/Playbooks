@@ -3097,3 +3097,5 @@ def register(mcp):
     register_rolling_update(mcp)
     from truenas_operations_diagnostics import register as register_operations_diagnostics
     register_operations_diagnostics(mcp)
+    from truenas_routine_backup import register as register_routine_backup
+    register_routine_backup(mcp)
