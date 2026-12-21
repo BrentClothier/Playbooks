@@ -399,3 +399,55 @@ An aggregate or page digest is not a deletion authorization or an atomic
 ZFS inventory. No deletion action was added. Revalidate actual dependencies,
 policy, current common replication base and independent recovery before
 any separately authorized cleanup.
+
+
+## Rolling custom image maintenance: first-stage diagnostic (candidate)
+
+`truenas_rolling_image_preflight("semaphore")` is read-only. The fixed
+profile discovers the two existing rolling tags, checks a unique Linux
+amd64 registry manifest against its SHA-256 bytes, compares the manifest's
+configuration digest with the unique matching local cached image ID, and
+checks fresh archive, latest restore marker and recent replicated snapshot
+identity for the two fixed Semaphore leaves. Local tag and configured runtime
+reference are not proof of the running image ID. Registry unavailability,
+ambiguous tags or unexpected inventory must never be reported as no update.
+Registry access is limited to the two public Docker Hub repositories over
+verified HTTPS, no redirects or ambient proxy, bounded bodies, no image
+pull or private registry credentials. Single-platform manifests without a
+verified index are rejected. This diagnostic never authorizes execution.
+
+For the initial owner-side identity check on the NAS (no writes), use the
+container IDs returned by the existing app container diagnostic, or the
+fixed Compose project filter below. Confirm the results refer to the
+expected two services. No raw inspect JSON, environments or secret values
+should be shared.
+
+```sh
+sudo docker ps --filter label=com.docker.compose.project=ix-semaphore \
+  --format '{{.ID}} {{.Label "com.docker.compose.service"}} {{.Image}}'
+for id in $(sudo docker ps -q --filter label=com.docker.compose.project=ix-semaphore); do
+  image=$(sudo docker inspect --format '{{.Image}}' "$id")
+  sudo docker inspect --format '{{.Id}} {{.Config.Image}} {{.Image}}' "$id"
+  sudo docker image inspect --format '{{.Id}} {{json .RepoDigests}} {{.Os}}/{{.Architecture}}' "$image"
+done
+```
+
+Remaining execution work: obtain trusted, bounded runtime image identity
+and exact database version evidence without unrestricted Docker access;
+verify actual private Compose, service mounts, dependency and idle state;
+resolve and retain every service's old and new immutable manifest before
+any operation. A native redeploy pulls mutable tags for multiple services,
+so it is not an acceptable substitute for a reviewed single-service update.
+Review exact release/config compatibility, database patch/series policy,
+helper pins and recoverable cached images. Use fixed per-app opt-ins,
+existing distinct admin credentials, durable receipts with no replay on
+ambiguous outcomes, recent isolated restore and independent replication,
+a freshly tracked backup, stopped consistent snapshots for database
+changes, digest-bound explicit approval, and separate post-update functional
+and archive checks. A database major-version change is out of scope.
+Keep management-plane dependencies explicitly protected; do not stop
+Semaphore while its jobs are active or use it to orchestrate its own
+outage. No generic RPC, arbitrary Compose, self-redeploy, auto-rollback,
+arbitrary shell, permissions expansion or unattended upgrade. The planned
+write stage is not implemented in this change. Do not interpret a successful
+diagnostic as authorization to proceed.
