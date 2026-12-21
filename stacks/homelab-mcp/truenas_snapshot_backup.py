@@ -140,7 +140,7 @@ async def policy(profile):
 
 
 def last_snapshot(profile, task, rep):
-    _, _, src, _, _, *_ = spec(profile)
+    _, _, src, *_ = spec(profile)
     ts, rs = task.get("state"), rep.get("state")
     if not isinstance(ts, dict) or not isinstance(rs, dict):
         return None
@@ -232,7 +232,7 @@ async def status(profile):
                 snap = last_snapshot(profile, task, rep)
                 after = tn._utc_parse(row["submitted_at"]).timestamp()
                 if (policy_hash == row["policy_hash"] and snap and snap != row["previous_snapshot"]
-                        and await evidence(profile, names, snap, int(after))):
+                        and await evidence(profile, names, snap, int(after) - 1)):
                     row.update(state="COMPLETE", snapshot=snap)
                     save(path_for(profile), row)
             except (ValueError, RuntimeError, OSError, TypeError, KeyError, AttributeError):
