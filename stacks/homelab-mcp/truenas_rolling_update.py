@@ -3,7 +3,9 @@
 Never calls admin RPC, pulls images, reads container secrets or treats a local
 tag as proof of the running image ID. Execution is deliberately not exposed.
 """
+import asyncio
 import hashlib
+import time
 import json
 import re
 
@@ -21,6 +23,11 @@ PROFILES = {
             "postgres": ("library/postgres", "16-trixie"),
         },
         "datasets": ("semaphore/config", "semaphore/database"),
+    },
+    "romm": {
+        "services": {"romm": ("rommapp/romm", "latest"),
+                     "romm-db": ("library/mariadb", "13.0")},
+        "datasets": ("romm/database", "romm/resources", "romm/redis"),
     },
 }
 ACCEPT = ", ".join((
@@ -152,7 +159,7 @@ def runtime_refs(app, spec):
         if not isinstance(row, dict):
             raise ValueError("Malformed container inventory.")
         service = row.get("service_name")
-        if service == "prepare" and row.get("state") == "exited":
+        if service == "prepare" and "semaphore" in spec["services"] and row.get("state") == "exited":
             if canonical(row.get("image")) != "semaphoreui/semaphore:latest":
                 raise ValueError("Unexpected prepare image.")
             continue
@@ -199,6 +206,87 @@ async def replication_evidence(spec):
     return True
 
 
+EVIDENCE_ROOT = "/mnt/Backup/system/rolling-image-evidence"
+MARKER = re.compile(r"([a-z0-9-]+)--([0-9a-f]{64})--([0-9a-f]{64})--([0-9a-f]{64})--([0-9]{10})\.marker")
+
+
+def runtime_ids(app, spec):
+    rows = app.get("active_workloads", {}).get("container_details", [])
+    ids = {}
+    for row in rows:
+        service = row.get("service_name")
+        if service in spec["services"]:
+            ident = row.get("id")
+            if not isinstance(ident, str) or not re.fullmatch(r"[0-9a-f]{64}", ident) or service in ids:
+                raise ValueError("Runtime container ID not verified.")
+            ids[service] = ident
+    if set(ids) != set(spec["services"]):
+        raise ValueError("Runtime service IDs incomplete.")
+    return ids
+
+
+def marker_identity(name, ids, spec, rows, now):
+    match = MARKER.fullmatch(name) if isinstance(name, str) else None
+    if not match:
+        raise ValueError("Invalid runtime evidence marker.")
+    service, container, config, manifest, stamp = match.groups()
+    if service not in ids or container != ids[service] or not 0 <= now - int(stamp) <= 900:
+        raise ValueError("Stale or mismatched runtime identity marker.")
+    repo = registry_name(spec["services"][service][0])
+    config_id = "sha256:" + config
+    manifest_id = "sha256:" + manifest
+    images = [r for r in rows if isinstance(r, dict) and r.get("id") == config_id]
+    if len(images) != 1 or not isinstance(images[0].get("repo_digests"), list) or (
+            repo + "@" + manifest_id not in [canonical(x) for x in images[0]["repo_digests"]]):
+        raise ValueError("Running image not matched to local retained repository digest.")
+    return service, {"container_id": container, "image_config_id": config_id,
+                     "repo_digest": manifest_id, "source_pin": repo + "@" + manifest_id,
+                     "observed_epoch": int(stamp)}
+
+
+async def owner_runtime_evidence(profile, app, spec, rows):
+    # Root-owned markers on the existing independent Backup/system dataset,
+    # read through existing metadata RPCs. No file content or Docker access.
+    try:
+        ids = runtime_ids(app, spec)
+        root = await tn._dataset_root_stat("Backup/system")
+        mount_id = root["stat"].get("mount_id")
+        if type(mount_id) is not int:
+            return None
+        directory = EVIDENCE_ROOT + "/" + profile
+        for path in (EVIDENCE_ROOT, directory):
+            tn._restore_private_stat(await tn._read("filesystem.stat", [path]), path, mount_id, "DIRECTORY")
+        async def listing():
+            items = await tn._read("filesystem.listdir", [directory, [],
+                         {"limit": 9, "select": ["name", "type"]}])
+            if not isinstance(items, list) or len(items) != len(ids) or any(
+                    not isinstance(r, dict) or r.get("type") != "FILE"
+                    or not isinstance(r.get("name"), str) for r in items):
+                raise ValueError("Runtime evidence publication incomplete.")
+            return sorted(r["name"] for r in items)
+        names = await listing()
+        result = {}
+        for name in names:
+            service, identity = marker_identity(name, ids, spec, rows, int(time.time()))
+            if service in result:
+                raise ValueError("Duplicate runtime evidence.")
+            path = directory + "/" + name
+            st = tn._restore_private_stat(await tn._read("filesystem.stat", [path]),
+                                          path, mount_id, "FILE")
+            if abs(st["mtime"] - identity["observed_epoch"]) > 90:
+                raise ValueError("Runtime evidence timestamp mismatch.")
+            result[service] = identity
+        if set(result) != set(ids) or len({r["observed_epoch"] for r in result.values()}) != 1:
+            return None
+        current = await tn._installed_app(profile)
+        if await listing() != names or runtime_ids(current, spec) != ids:
+            return None
+        runtime_refs(current, spec)
+        return result
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError):
+        return None
+
+
 async def preflight(profile):
     if profile not in PROFILES:
         raise ValueError("Unknown rolling image profile.")
@@ -208,18 +296,24 @@ async def preflight(profile):
     rows = await tn._read("app.image.query", [[], {"limit": 201}])
     if not isinstance(rows, list) or len(rows) >= 201:
         raise ValueError("Local image inventory incomplete.")
+    evidence = await owner_runtime_evidence(profile, app, spec, rows)
     images = []
     for service, (repo, tag) in spec["services"].items():
         cached = cached_image(rows, repo, tag)
         try:
-            candidate = await registry_candidate(repo, tag)
-        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            async with asyncio.timeout(35):
+                candidate = await registry_candidate(repo, tag)
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, TimeoutError):
             candidate = None
+        identity = evidence.get(service) if evidence else None
         images.append({"service": service, "runtime_reference": refs[service],
                        "cached_image": cached, "registry_candidate": candidate,
                        "cached_image_differs": (cached["image_config_id"] !=
                             candidate["image_config_id"] if cached and candidate else None),
-                       "running_image_id_verified": False})
+                       "running_identity": identity,
+                       "running_image_id_verified": identity is not None,
+                       "running_image_differs": (identity["image_config_id"] != candidate["image_config_id"]
+                                                 if identity and candidate else None)})
     archive = await tn._db_archive_evidence(profile)
     restore = await tn._db_restore_evidence(profile)
     try:
@@ -234,9 +328,11 @@ async def preflight(profile):
                 and (restore.get("latest_attempt") or {}).get("state") == "RESTORE_VERIFIED",
             "recent_matching_replica_snapshots": replica,
             "execution_ready": False,
-            "blockers": ["RUNNING_IMAGE_ID_UNVERIFIED", "WRITE_WORKFLOW_NOT_IMPLEMENTED"],
+            "blockers": ([] if evidence else ["RUNNING_IMAGE_ID_UNVERIFIED"]) +
+                        (["REGISTRY_CANDIDATE_UNAVAILABLE"] if any(not i["registry_candidate"] for i in images) else []) +
+                        ["WRITE_WORKFLOW_NOT_IMPLEMENTED"],
             "coverage": "Read-only registry and cached-image comparison; no pull, update, "
-                        "application health proof, release review or running image ID attestation."}
+                        "application health proof or release review. Running identity requires fresh owner-published markers."}
 
 
 def register(mcp):
