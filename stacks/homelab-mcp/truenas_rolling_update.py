@@ -161,7 +161,9 @@ def runtime_refs(app, spec):
             raise ValueError("Malformed container inventory.")
         service = row.get("service_name")
         if service == "prepare" and "semaphore" in spec["services"] and row.get("state") == "exited":
-            if canonical(row.get("image")) != "semaphoreui/semaphore:latest":
+            ref = canonical(row.get("image"))
+            if not isinstance(ref, str) or not re.fullmatch(
+                    r"semaphoreui/semaphore:(?:latest|v2\.20\.23)(?:@sha256:[0-9a-f]{64})?", ref):
                 raise ValueError("Unexpected prepare image.")
             continue
         if service not in spec["services"] or service in result:
