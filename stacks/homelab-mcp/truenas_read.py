@@ -2071,6 +2071,84 @@ def _archive_timestamp(name, pattern):
         return None
 
 
+# Fixed metadata-only HA backup destination. No caller-controlled paths.
+_HA_BACKUP_DATASET = "Backup/homeassistant"
+_HA_BACKUP_PATTERN = re.compile(
+    r"automatic_backup_[0-9]{4}_[0-9]{1,2}_[0-9]{1,4}_"
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}\.[0-9]{2})_[0-9]{8}\.tar")
+
+
+async def _ha_backup_evidence():
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    result = {"observed_at": now.isoformat(), "archive_metadata_verified": False,
+              "mtime_fresh_within_36h": None, "outer_tar_verified": False,
+              "decryption_verified": False, "restore_tested": False,
+              "coverage": "Fixed HA destination, automatic archive filename dates, regular file size and mtime only. Not archive contents, checksum, retention policy, backup completion or restore proof."}
+    try:
+        root = await _dataset_root_stat(_HA_BACKUP_DATASET)
+        mount_id = root["stat"].get("mount_id")
+        if type(mount_id) is not int or mount_id <= 0:
+            return {**result, "state": "MOUNT_ID_UNVERIFIED"}
+        base = "/mnt/" + _HA_BACKUP_DATASET
+        rows = await _read("filesystem.listdir", [base, [], {
+            "limit": 65, "order_by": ["name"], "select": ["name", "type"]}])
+        if not isinstance(rows, list) or len(rows) >= 65:
+            return {**result, "state": "INVENTORY_INCOMPLETE"}
+        candidates = []
+        seen = set()
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+                return {**result, "state": "INVENTORY_INCOMPLETE"}
+            name = row["name"]
+            if not name.startswith("automatic_backup_"):
+                continue
+            match = _HA_BACKUP_PATTERN.fullmatch(name)
+            if not match or name in seen or row.get("type") != "FILE":
+                return {**result, "state": "AUTOMATIC_ARCHIVE_UNVERIFIED"}
+            seen.add(name)
+            local_stamp = datetime.strptime(match.group(1), "%Y-%m-%d_%H.%M")
+            candidates.append((local_stamp, name))
+        if not candidates:
+            return {**result, "state": "NO_MATCHING_ARCHIVES"}
+        if len(candidates) > 32:
+            return {**result, "state": "INVENTORY_INCOMPLETE"}
+        verified = []
+        for stamp, name in sorted(candidates):
+            path = base + "/" + name
+            stat = await _read("filesystem.stat", [path])
+            if (not isinstance(stat, dict) or stat.get("realpath") != path
+                    or stat.get("type") != "FILE" or stat.get("is_mountpoint") is not False
+                    or type(stat.get("mount_id")) is not int or stat["mount_id"] != mount_id
+                    or type(stat.get("size")) is not int or stat["size"] <= 0
+                    or type(stat.get("mtime")) not in (int, float)
+                    or not math.isfinite(stat["mtime"]) or not 0 < stat["mtime"] <= now.timestamp()):
+                return {**result, "state": "AUTOMATIC_ARCHIVE_UNVERIFIED"}
+            verified.append((stamp, stat["size"], stat["mtime"]))
+        # Reject a changed mount or inventory; no retry on unstable observations.
+        after = await _dataset_root_stat(_HA_BACKUP_DATASET)
+        if after["stat"].get("mount_id") != mount_id:
+            return {**result, "state": "MOUNT_ID_UNVERIFIED"}
+        again = await _read("filesystem.listdir", [base, [], {
+            "limit": 65, "order_by": ["name"], "select": ["name", "type"]}])
+        if again != rows:
+            return {**result, "state": "INVENTORY_CHANGED"}
+        latest_stamp = verified[-1][0]
+        if sum(stamp == latest_stamp for stamp, _, _ in verified) != 1:
+            return {**result, "state": "LATEST_ARCHIVE_AMBIGUOUS"}
+        _, size, mtime = verified[-1]
+        age = (now.timestamp() - mtime) / 3600
+        return {**result, "state": "METADATA_VERIFIED", "archive_metadata_verified": True,
+                "automatic_archive_count": len(verified),
+                "distinct_filename_dates": len({stamp.date() for stamp, _, _ in verified}),
+                "latest_filename_local_time": latest_stamp.isoformat(),
+                "latest_mtime_utc": datetime.fromtimestamp(mtime, timezone.utc).isoformat(),
+                "latest_bytes": size, "mtime_age_hours": round(age, 2),
+                "mtime_fresh_within_36h": age <= 36}
+    except (RuntimeError, ValueError, OSError, KeyError, TypeError, OverflowError):
+        return {**result, "state": "UNAVAILABLE"}
+
+
 async def _db_archive_evidence(app):
     from datetime import datetime, timezone
     if not isinstance(app, str) or app not in _DB_ARCHIVES:
@@ -3042,6 +3120,11 @@ def register(mcp):
     async def truenas_custom_create(profile: str, confirmation: str):
         """Create one backend-enabled reviewed profile; original per-app safeguards apply. No arbitrary Compose, upgrades or replacement."""
         return await _custom_create(profile, confirmation)
+
+    @mcp.tool
+    async def truenas_ha_backup_evidence():
+        """Read fixed Home Assistant automatic backup metadata on independent Backup pool; no paths, contents, decryption or restore proof."""
+        return await _ha_backup_evidence()
 
     @mcp.tool
     async def truenas_database_archive_evidence(app: str):
