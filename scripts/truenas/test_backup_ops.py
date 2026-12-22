@@ -274,5 +274,96 @@ class RommPrivateConfigTests(unittest.TestCase):
         capture.assert_not_called()
 
 
+
+class RommAppRestoreSmokeTests(unittest.TestCase):
+    def test_scratch_args_no_external_network_or_host_mounts(self):
+        import romm_app_restore_smoke as smoke
+        image = "sha256:" + "a" * 64
+        db = "b" * 64
+        for service, declared, owner in (
+                ("romm-db", {"/var/lib/mysql"}, None),
+                ("romm", {"/romm", "/romm/assets", "/redis-data"}, db)):
+            args, command, paths = smoke.container_args(service, "token", image, declared, owner)
+            self.assertIn("--pull=never", args)
+            self.assertIn("--memory=1536m", args)
+            self.assertIn("--memory-swap=1536m", args)
+            self.assertIn("--log-driver=none", args)
+            self.assertIn("--network=none" if owner is None else "--network=container:" + db, args)
+            self.assertTrue(declared <= paths)
+            self.assertNotIn("--privileged", args)
+            self.assertNotIn("--publish", args)
+            self.assertNotIn("--mount", args)
+            self.assertNotIn("-v", args)
+        with self.assertRaises(ValueError):
+            smoke.container_args("romm", "token", image, set(), "host")
+
+    def test_isolation_rejects_unexpected_mounts_and_network(self):
+        import copy
+        import romm_app_restore_smoke as smoke
+        image = "sha256:" + "a" * 64
+        host = {"NetworkMode": "none", "IpcMode": "private", "Memory": smoke.MEMORY_BYTES,
+                "MemorySwap": smoke.MEMORY_BYTES, "RestartPolicy": {"Name": "no"},
+                "LogConfig": {"Type": "none"}, "Tmpfs": {"/tmp": "rw"},
+                "ReadonlyRootfs": True, "SecurityOpt": ["no-new-privileges:true"],
+                "PidsLimit": 256, "NanoCpus": 1000000000}
+        info = {"Image": image, "HostConfig": host, "Mounts": []}
+        smoke.isolated(info, image, "none", {"/tmp"})
+        for key, value in (("NetworkMode", "host"), ("Privileged", True),
+                           ("Binds", ["/etc:/etc"]), ("PortBindings", {"8080/tcp": [{}]}),
+                           ("Memory", 0), ("MemorySwap", 0), ("CapAdd", ["NET_ADMIN"])):
+            bad = copy.deepcopy(info)
+            bad["HostConfig"][key] = value
+            with self.assertRaises(ValueError):
+                smoke.isolated(bad, image, "none", {"/tmp"})
+        with self.assertRaises(ValueError):
+            smoke.isolated(dict(info, Mounts=[{"Type": "volume", "Destination": "/tmp"}]),
+                           image, "none", {"/tmp"})
+
+    def test_memory_gate_blocks_before_archive_or_container(self):
+        import contextlib
+        import romm_app_restore_smoke as smoke
+        from unittest.mock import Mock
+        verifier = Mock()
+        with patch.object(smoke, "load_bundle", return_value=({}, {})), \
+             patch.object(smoke, "cached_image", return_value=("image", set())), \
+             patch.object(smoke, "restore_lock", return_value=contextlib.nullcontext()), \
+             patch.object(smoke, "memory_gate", side_effect=ValueError("blocked")), \
+             patch.object(smoke, "scratch") as scratch:
+            result = smoke.run("bundle", None, verifier)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["failed_stage"], "memory_preflight")
+        self.assertFalse(result["execution_ready"])
+        verifier.archive.assert_not_called()
+        scratch.assert_not_called()
+
+    def test_success_is_still_only_a_smoke_test(self):
+        import contextlib
+        import datetime
+        import io
+        import romm_app_restore_smoke as smoke
+        from unittest.mock import Mock
+        stamp = datetime.datetime.now(datetime.timezone.utc)
+        verifier = Mock()
+        verifier.archive.return_value = contextlib.nullcontext((io.BytesIO(b"sql"), stamp, 3))
+        verifier.digest.return_value = b"digest"
+        with patch.object(smoke, "load_bundle", return_value=({}, {})), \
+             patch.object(smoke, "cached_image", return_value=("image", set())), \
+             patch.object(smoke, "restore_lock", return_value=contextlib.nullcontext()), \
+             patch.object(smoke, "memory_gate"), \
+             patch.object(smoke, "scratch", side_effect=[contextlib.nullcontext("db"),
+                                                        contextlib.nullcontext("app")]), \
+             patch.object(smoke, "wait_db"), patch.object(smoke, "wait_app"), \
+             patch.object(smoke, "inventory", return_value=(43, 100)), \
+             patch.object(smoke, "sql", return_value="1"), \
+             patch.object(smoke, "docker", return_value=""):
+            result = smoke.run("bundle", None, verifier)
+        self.assertTrue(result["passed"])
+        self.assertTrue(result["application_heartbeat_verified"])
+        self.assertTrue(result["cleanup_verified"])
+        for key in ("full_application_restore_verified", "saved_compose_deployed",
+                    "library_assets_config_recovered", "oidc_tested", "execution_ready"):
+            self.assertFalse(result[key])
+
+
 if __name__ == "__main__":
     unittest.main()
