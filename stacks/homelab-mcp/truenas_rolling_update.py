@@ -1,18 +1,23 @@
-"""Read-only rolling image review for fixed custom-app profiles.
+"""Fixed rolling image review and opt-in Semaphore application-only pilot.
 
-Never calls admin RPC, pulls images, reads container secrets or treats a local
-tag as proof of the running image ID. Execution is deliberately not exposed.
+Read-only plans do not authorize writes. The pilot preserves pinned database
+and prepare images and requires owner-prepared cold recovery points.
 """
 import asyncio
 import copy
 import hashlib
 import time
 import json
+import os
 import re
+from datetime import datetime, timezone
+from pathlib import Path
 
 import httpx
 import truenas_read as tn
 from truenas_nvme import replicated_snapshot
+from truenas_catalog_upgrade import save
+import truenas_routine_backup as routine
 
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 PARENT = "USB_Storage_Space/appdata"
@@ -340,14 +345,14 @@ async def preflight(profile):
             "execution_ready": False,
             "blockers": ([] if evidence else ["RUNNING_IMAGE_ID_UNVERIFIED"]) +
                         (["REGISTRY_CANDIDATE_UNAVAILABLE"] if any(not i["registry_candidate"] for i in images) else []) +
-                        ["WRITE_WORKFLOW_NOT_IMPLEMENTED"],
+                        ["SEPARATE_EXECUTION_PREFLIGHT_REQUIRED" if profile == "semaphore" else "WRITE_WORKFLOW_NOT_IMPLEMENTED"],
             "coverage": "Read-only registry and cached rolling-tag comparison; no pull, update, "
                         "application health proof or release review. Running identity requires fresh owner-published markers; "
                         "a configured pin alone is not running-image attestation."}
 
 
-async def update_plan(profile, service):
-    """Generate an image-only private Compose diff; no write authorization."""
+async def _private_plan(profile, service):
+    """Return public preview and private context only to internal callers."""
     if profile not in PROFILES or service not in PROFILES[profile]["services"]:
         raise ValueError("Unknown rolling image service.")
     result = await preflight(profile)
@@ -363,6 +368,7 @@ async def update_plan(profile, service):
         blockers.append("RECOVERY_EVIDENCE_INCOMPLETE")
     changes = []
     plan_id = None
+    private = None
     if not blockers:
         rows = await tn._read("app.query", [[["id", "=", profile]], {"limit": 2,
             "extra": {"retrieve_config": True, "include_app_schema": False}}])
@@ -407,14 +413,349 @@ async def update_plan(profile, service):
                                   "after": modified, "container_ids": ids},
                                  sort_keys=True, separators=(",", ":"), allow_nan=False)
             plan_id = hashlib.sha256(payload.encode()).hexdigest()
+            private = {"before": config, "after": modified, "images": images,
+                       "container_ids": ids, "app": app}
     return {"profile": profile, "service": service, "image_changes": changes,
             "plan_id": plan_id, "plan_available": plan_id is not None,
             "execution_ready": False,
             "blockers": blockers + ["OWNER_RELEASE_AND_HELPER_REVIEW_REQUIRED",
                                     "TRACKED_BACKUP_AND_CONSISTENT_SNAPSHOTS_REQUIRED",
-                                    "WRITE_WORKFLOW_NOT_IMPLEMENTED"],
+                                    "SEPARATE_EXECUTION_PREFLIGHT_REQUIRED" if (profile, service) == ("semaphore", "semaphore") else "WRITE_WORKFLOW_NOT_IMPLEMENTED"],
             "coverage": "Private image-only draft; pins non-target services to their observed old digests. "
-                        "No config, secrets, image pull, stop, update, rollback or helper changes."}
+                        "No config, secrets, image pull, stop, update, rollback or helper changes."}, private
+
+
+async def update_plan(profile, service):
+    preview, _ = await _private_plan(profile, service)
+    return preview
+
+
+# First execution pilot: only Semaphore application image, not PostgreSQL.
+# No caller-provided YAML, target digest, snapshot path, command or RPC.
+EXEC_PROFILE = "semaphore"
+EXEC_ROOT = Path("/data")
+EXEC_LOCK = asyncio.Lock()
+EXEC_LEAVES = tuple(PARENT + "/" + leaf for leaf in PROFILES[EXEC_PROFILE]["datasets"])
+HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def exec_profile(profile):
+    if profile != EXEC_PROFILE:
+        raise ValueError("Only the Semaphore application-image pilot is supported.")
+
+
+def exec_enabled(profile):
+    exec_profile(profile)
+    return (os.getenv("TRUENAS_ADMIN_ENABLED") == "true" and
+            os.getenv("TRUENAS_ROLLING_SEMAPHORE_ENABLED") == "true")
+
+
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                    allow_nan=False).encode()).hexdigest()
+
+
+def exec_path(plan_id):
+    if not isinstance(plan_id, str) or not HEX.fullmatch(plan_id):
+        raise ValueError("Exact rolling execution plan ID required.")
+    return EXEC_ROOT / ("rolling-semaphore-" + plan_id + ".json")
+
+
+def exec_load(plan_id):
+    path = exec_path(plan_id)
+    if not path.exists() and not path.is_symlink():
+        return None
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 16384:
+            raise ValueError()
+        r = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(r, dict) or r.get("profile") != EXEC_PROFILE or r.get("plan_id") != plan_id
+                or r.get("state") not in {"PENDING", "SUCCESS", "FAILED", "ABORTED", "VERIFIED", "COMPLETE"}
+                or not HEX.fullmatch(r.get("target_hash", ""))
+                or not HEX.fullmatch(r.get("source_hash", ""))
+                or tn._utc_parse(r.get("submitted_at")) is None
+                or tn._utc_parse(r.get("backup_archive_utc")) is None
+                or type(r.get("backup_job_id")) is not int or r["backup_job_id"] < 1
+                or (r.get("job_id") is not None and (type(r["job_id"]) is not int or r["job_id"] < 1))
+                or (r["state"] != "PENDING" and r.get("job_id") is None)
+                or set(r.get("expected_ids", {})) != {"semaphore", "postgres"}
+                or set(r.get("expected_refs", {})) != {"semaphore", "postgres"}):
+            raise ValueError()
+        for key, (repo, tag) in PROFILES[EXEC_PROFILE]["services"].items():
+            digest(r["expected_ids"][key])
+            if not re.fullmatch(re.escape(registry_name(repo) + ":" + tag + "@") + DIGEST.pattern,
+                                r["expected_refs"][key]):
+                raise ValueError()
+        if not re.fullmatch(r"semaphoreui/semaphore:[A-Za-z0-9_.-]+@sha256:[0-9a-f]{64}", r.get("prepare_ref", "")):
+            raise ValueError()
+        if r["state"] in {"VERIFIED", "COMPLETE"} and tn._utc_parse(r.get("verified_at")) is None:
+            raise ValueError()
+        if r["state"] == "COMPLETE" and (type(r.get("postbackup_job_id")) is not int
+                or tn._utc_parse(r.get("post_archive_utc")) is None):
+            raise ValueError()
+        return r
+    except (ValueError, TypeError, KeyError, OSError):
+        raise RuntimeError("Rolling receipt invalid; owner inspection required.") from None
+
+
+def prior_clear(backup_job_id):
+    paths = list(EXEC_ROOT.glob("rolling-semaphore-*.json"))
+    if len(paths) >= 128:
+        return False
+    for path in paths:
+        match = re.fullmatch(r"rolling-semaphore-([0-9a-f]{64})\.json", path.name)
+        if not match:
+            return False
+        r = exec_load(match[1])
+        if not r or r["state"] != "COMPLETE" or r["backup_job_id"] == backup_job_id:
+            return False
+    return True
+
+
+async def tracked_backup():
+    r = routine.load(EXEC_PROFILE)
+    if not r or r["state"] != "COMPLETE":
+        return None
+    stamp = tn._utc_parse(r["new_archive_utc"])
+    evidence = await tn._db_archive_evidence(EXEC_PROFILE)
+    if (stamp is None or not 0 <= (tn._utc_now() - stamp).total_seconds() <= 7200
+            or evidence.get("archive_metadata_verified") is not True
+            or tn._utc_parse(evidence.get("latest_archive_utc")) != stamp):
+        return None
+    return r
+
+
+def recovery_name(backup):
+    return "before-rolling-semaphore-" + str(backup["job_id"])
+
+
+async def cold_points(backup):
+    """Verify owner-prepared snapshots by identity and age, not quiescence."""
+    pools = await tn._read("pool.query", [])
+    if not isinstance(pools, list) or not all(any(isinstance(p, dict) and p.get("name") == name
+            and p.get("status") == "ONLINE" and p.get("healthy") is True for p in pools)
+            for name in ("USB_Storage_Space", "Backup")):
+        raise ValueError("Source and independent backup pools must be healthy.")
+    result = []
+    for ds in EXEC_LEAVES:
+        for name in (ds, BACKUP + ds[len(PARENT):]):
+            row = await tn._exact_dataset(name)
+            if int(row.get("available", {}).get("rawvalue", 0)) < 2 * 1024**3:
+                raise ValueError("Insufficient recovery headroom.")
+        children = await tn._read("pool.dataset.query", [[["id", "^", ds + "/"]],
+                        {"limit": 1, "extra": {"flat": True, "retrieve_user_props": False}}])
+        if children != []:
+            raise ValueError("Unexpected nested source datasets.")
+        ident = ds + "@" + recovery_name(backup)
+        rows = await tn._read("pool.snapshot.query", [[["id", "=", ident]],
+                          {"limit": 2, "extra": {"properties": ["guid", "creation"]}}])
+        if not isinstance(rows, list) or len(rows) != 1 or rows[0].get("id") != ident:
+            raise ValueError("Exact owner-prepared recovery snapshot missing.")
+        guid = tn._snapshot_number(rows[0], "guid")
+        created = tn._snapshot_number(rows[0], "creation")
+        if (not guid or not created or created < tn._utc_parse(backup["new_archive_utc"]).timestamp()
+                or not 0 <= tn._utc_now().timestamp() - created <= 7200):
+            raise ValueError("Recovery snapshot identity or freshness unverified.")
+        result.append([ident, guid, created])
+    if abs(result[0][2] - result[1][2]) > 120:
+        raise ValueError("Recovery snapshots not from the same bounded maintenance window.")
+    return result
+
+
+def exact_pilot_config(private):
+    before, after = private["before"], private["after"]
+    if set(before.get("services", {})) != {"semaphore", "postgres", "prepare"}:
+        raise ValueError("Unexpected Semaphore Compose layout.")
+    services = before["services"]
+    if any(k in before for k in ("include", "volumes")) or any(
+            any(k in s for k in ("build", "extends", "volumes_from")) for s in services.values()):
+        raise ValueError("Unsupported Compose storage or build indirection.")
+    expected = copy.deepcopy(before)
+    expected["services"]["semaphore"]["image"] = after["services"]["semaphore"]["image"]
+    if expected != after:
+        raise ValueError("Non-target services must already be pinned; only app image may change.")
+    for name, (repo, tag) in PROFILES[EXEC_PROFILE]["services"].items():
+        ref = canonical(services[name]["image"])
+        if not re.fullmatch(re.escape(registry_name(repo) + ":" + tag + "@") + DIGEST.pattern, ref):
+            raise ValueError("Both existing app and database images must be immutable.")
+    prepare = canonical(services["prepare"]["image"])
+    if not re.fullmatch(r"semaphoreui/semaphore:[A-Za-z0-9_.-]+@sha256:[0-9a-f]{64}", prepare):
+        raise ValueError("Prepare image must remain exactly pinned.")
+    return prepare
+
+
+def exact_runtime_mounts(app, prepare):
+    expected = {"semaphore": {("/mnt/" + EXEC_LEAVES[0], "/persistent", "bind")},
+                "prepare": {("/mnt/" + EXEC_LEAVES[0], "/persistent", "bind")},
+                "postgres": {("/mnt/" + EXEC_LEAVES[1], "/var/lib/postgresql/data", "bind")}}
+    rows = app.get("active_workloads", {}).get("container_details")
+    if not isinstance(rows, list) or len(rows) != 3:
+        raise ValueError("Unexpected Semaphore service inventory.")
+    seen = set()
+    for row in rows:
+        service = row.get("service_name")
+        mounts = row.get("volume_mounts")
+        if service not in expected or service in seen or not isinstance(mounts, list) or len(mounts) != 1:
+            raise ValueError("Unexpected runtime mount inventory.")
+        if {(m.get("source"), m.get("destination"), m.get("type", m.get("type_"))) for m in mounts} != expected[service]:
+            raise ValueError("Runtime mount differs from fixed recovery coverage.")
+        if service == "prepare" and (row.get("state") != "exited" or canonical(row.get("image")) != prepare):
+            raise ValueError("Prepare service identity changed.")
+        seen.add(service)
+
+
+async def execution_context(profile):
+    exec_profile(profile)
+    preview, private = await _private_plan(profile, "semaphore")
+    backup = await tracked_backup()
+    result = {"profile": profile, "enabled": exec_enabled(profile), "plan_available": False,
+              "image_changes": preview["image_changes"], "blockers": [], "confirmation": None,
+              "required_snapshot_name": recovery_name(backup) if backup else None}
+    if private is None:
+        result["blockers"].append("DIGEST_BOUND_PLAN_UNAVAILABLE")
+    if backup is None:
+        result["blockers"].append("FRESH_TRACKED_ROUTINE_BACKUP_REQUIRED")
+    if result["blockers"]:
+        return result, None
+    try:
+        prepare = exact_pilot_config(private)
+        exact_runtime_mounts(private["app"], prepare)
+        snapshots = await cold_points(backup)
+        if not prior_clear(backup["job_id"]):
+            raise ValueError("Prior rolling attempt unresolved or backup already used.")
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError):
+        result["blockers"].append("EXACT_CONFIG_MOUNTS_RECOVERY_OR_PRIOR_ATTEMPT_UNVERIFIED")
+        return result, None
+    images = private["images"]
+    refs = {name: canonical(private["after"]["services"][name]["image"]) for name in images}
+    ids = {name: (row["registry_candidate"]["image_config_id"] if name == "semaphore"
+                  else row["running_identity"]["image_config_id"]) for name, row in images.items()}
+    record = {"profile": profile, "source_hash": fingerprint(private["before"]),
+              "target_hash": fingerprint(private["after"]), "backup_job_id": backup["job_id"],
+              "backup_archive_utc": backup["new_archive_utc"], "expected_refs": refs,
+              "expected_ids": ids, "prepare_ref": prepare, "snapshots": snapshots}
+    plan_id = fingerprint([preview["plan_id"], record])
+    record["plan_id"] = plan_id
+    result.update(plan_available=True, plan_id=plan_id, confirmation="rolling:semaphore:" + plan_id,
+                  recovery_snapshots=[x[0] for x in snapshots], backup_job_id=backup["job_id"])
+    return result, (record, private["after"])
+
+
+async def execute(profile, confirmation, release_reviewed=False, recovery_reviewed=False):
+    if not exec_enabled(profile) or release_reviewed is not True or recovery_reviewed is not True:
+        raise ValueError("Explicit opt-in, release/config and cold recovery review required.")
+    tn._write_credentials()
+    async with EXEC_LOCK:
+        plan, private = await execution_context(profile)
+        if private is None or not plan["plan_available"] or confirmation != plan["confirmation"]:
+            raise ValueError("Fresh exact execution confirmation required.")
+        record, config = private
+        # Fence persists before request. No retry, rollback or generic action.
+        record.update(state="PENDING", submitted_at=tn._utc_now().isoformat(), job_id=None)
+        path = exec_path(record["plan_id"])
+        save(path, record, initial=True)
+        jid = await tn._admin_exchange("app.update", [EXEC_PROFILE, {"custom_compose_config": config}])
+        if type(jid) is not int or jid < 1:
+            raise RuntimeError("Update submission outcome unknown; inspect before retry.")
+        record["job_id"] = jid
+        save(path, record)
+        return {"profile": profile, "plan_id": record["plan_id"], "job_id": jid, "state": "SUBMITTED"}
+
+
+async def exec_job(record):
+    jid = record.get("job_id")
+    if type(jid) is not int:
+        return "SUBMISSION_UNKNOWN"
+    async with asyncio.timeout(20):
+        async with tn._ADMIN_SESSION.use(tn._write_credentials()) as session:
+            rows = await session.call("core.get_jobs", [[["id", "=", jid]], {"limit": 2}])
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return "UNKNOWN"
+    row = rows[0]
+    args = row.get("arguments")
+    if (row.get("id") != jid or row.get("method") != "app.update" or not isinstance(args, list)
+            or not args or args[0] != EXEC_PROFILE):
+        return "IDENTITY_UNVERIFIED"
+    state, started = row.get("state"), row.get("time_started")
+    if isinstance(started, dict):
+        try:
+            millis = started.get("$date")
+            if type(millis) not in (float, int):
+                return "IDENTITY_UNVERIFIED"
+            started = datetime.fromtimestamp(millis / 1000, timezone.utc).isoformat()
+        except (ValueError, OverflowError, OSError):
+            return "IDENTITY_UNVERIFIED"
+    stamp = tn._utc_parse(started)
+    if state == "WAITING" and stamp is None:
+        return state
+    if (stamp is None or (stamp - tn._utc_parse(record["submitted_at"])).total_seconds() < -5
+            or state not in {"WAITING", "RUNNING", "SUCCESS", "FAILED", "ABORTED"}):
+        return "IDENTITY_UNVERIFIED"
+    return state
+
+
+async def target_verified(record):
+    try:
+        rows = await tn._read("app.query", [[["id", "=", EXEC_PROFILE]], {"limit": 2,
+                         "extra": {"retrieve_config": True, "include_app_schema": False}}])
+        if not isinstance(rows, list) or len(rows) != 1 or rows[0].get("id") != EXEC_PROFILE:
+            return False
+        app = rows[0]
+        spec = PROFILES[EXEC_PROFILE]
+        if (fingerprint(app["config"]) != record["target_hash"]
+                or runtime_refs(app, spec) != record["expected_refs"]):
+            return False
+        exact_runtime_mounts(app, record["prepare_ref"])
+        inventory = await tn._read("app.image.query", [[], {"limit": 201}])
+        if not isinstance(inventory, list) or len(inventory) >= 201:
+            return False
+        evidence = await owner_runtime_evidence(EXEC_PROFILE, app, spec, inventory)
+        return bool(evidence and {k: v["image_config_id"] for k, v in evidence.items()} == record["expected_ids"])
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError):
+        return False
+
+
+async def _exec_status(profile, plan_id):
+    exec_profile(profile)
+    record = exec_load(plan_id)
+    if record is None:
+        return {"profile": profile, "state": "NOT_STARTED"}
+    path = exec_path(plan_id)
+    state = record["state"]
+    if state == "PENDING":
+        state = await exec_job(record)
+        if state in {"SUCCESS", "FAILED", "ABORTED"}:
+            record["state"] = state
+            save(path, record)
+    verified = None
+    if state in {"SUCCESS", "VERIFIED", "COMPLETE"}:
+        verified = await target_verified(record)
+        if verified and state == "SUCCESS":
+            record.update(state="VERIFIED", verified_at=tn._utc_now().isoformat())
+            save(path, record)
+            state = "VERIFIED"
+    return {"profile": profile, "plan_id": plan_id, "job_id": record["job_id"],
+            "state": state, "runtime_verified": verified,
+            "coverage": "Tracked job, exact private config, mount and owner image identity markers; not login or restore proof. Publish fresh markers after deployment. No retry."}
+
+
+async def finish(profile, plan_id, confirmation, functional_reviewed=False):
+    if not exec_enabled(profile) or functional_reviewed is not True or confirmation != "finish:semaphore:" + plan_id:
+        raise ValueError("Explicit opt-in, exact confirmation and owner functional review required.")
+    async with EXEC_LOCK:
+        status = await _exec_status(profile, plan_id)
+        record = exec_load(plan_id)
+        if status["state"] != "VERIFIED" or status["runtime_verified"] is not True:
+            raise ValueError("Verified updated runtime required.")
+        backup = await tracked_backup()
+        if (not backup or backup["job_id"] == record["backup_job_id"]
+                or tn._utc_parse(backup["submitted_at"]) < tn._utc_parse(record["verified_at"])):
+            raise ValueError("Fresh tracked post-update backup started after runtime verification required.")
+        record.update(state="COMPLETE", postbackup_job_id=backup["job_id"],
+                      post_archive_utc=backup["new_archive_utc"])
+        save(exec_path(plan_id), record)
+        return {"profile": profile, "plan_id": plan_id, "state": "COMPLETE",
+                "postbackup_job_id": backup["job_id"], "coverage": "Owner functional review and new archive metadata; not full restore proof."}
 
 
 def register(mcp):
@@ -427,3 +768,28 @@ def register(mcp):
     async def truenas_rolling_update_plan(profile: str, service: str):
         """Preview digest-bound custom app image-only changes without exposing private Compose or writing."""
         return await update_plan(profile, service)
+
+    @mcp.tool
+    async def truenas_rolling_execute_preflight(profile: str):
+        """Read exact Semaphore application-image execution plan; owner-prepared stopped snapshots and tracked backup required. No writes."""
+        async with EXEC_LOCK:
+            result, _ = await execution_context(profile)
+            return result
+
+    @mcp.tool
+    async def truenas_rolling_execute(profile: str, confirmation: str,
+            release_reviewed: bool = False, recovery_reviewed: bool = False):
+        """Submit one exact opt-in Semaphore application image update; no database or prepare change, no arbitrary Compose, no retry."""
+        return await execute(profile, confirmation, release_reviewed, recovery_reviewed)
+
+    @mcp.tool
+    async def truenas_rolling_execute_status(profile: str, plan_id: str):
+        """Check tracked update and exact running identity; never starts or retries a job."""
+        async with EXEC_LOCK:
+            return await _exec_status(profile, plan_id)
+
+    @mcp.tool
+    async def truenas_rolling_execute_finish(profile: str, plan_id: str, confirmation: str,
+            functional_reviewed: bool = False):
+        """Close verified update after owner functional test and fresh tracked routine post-backup; no restore claim."""
+        return await finish(profile, plan_id, confirmation, functional_reviewed)
