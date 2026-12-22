@@ -155,7 +155,8 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
                "previous_snapshot": "auto-2026-12-21_18-46", "plan_id": "a"*64,
                "policy_hash": "b"*64}
         plan = {"snapshot": "auto-2026-12-21_19-00", "replication_plan_id": "c"*64,
-                "replication_confirmation": "snapshot-replicate:sata-appdata:"+"c"*64}
+                "replication_confirmation": "snapshot-replicate:sata-appdata:"+"c"*64,
+                "_source_points": [["src", 1, 2]]}
         with tempfile.TemporaryDirectory() as tmp, patch.object(snapshot, "ROOT", Path(tmp)), \
              patch.object(snapshot, "enabled", return_value=True), \
              patch.object(snapshot, "policy", AsyncMock(return_value=({}, {}, "b"*64, []))), \
@@ -184,7 +185,7 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
                "previous_snapshot": "auto-2026-12-21_18-46", "plan_id": "a"*64,
                "policy_hash": "b"*64}
         plan = {"snapshot": "auto-2026-12-21_19-00", "replication_plan_id": "c"*64,
-                "replication_confirmation": "confirm"}
+                "replication_confirmation": "confirm", "_source_points": [["src", 1, 2]]}
         with tempfile.TemporaryDirectory() as tmp, patch.object(snapshot, "ROOT", Path(tmp)), \
              patch.object(snapshot, "enabled", return_value=True), \
              patch.object(snapshot, "policy", AsyncMock(return_value=({}, {}, "b"*64, []))), \
@@ -227,11 +228,13 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
                "submitted_at": now, "previous_snapshot": "auto-2026-12-21_18-46",
                "plan_id": "a"*64, "policy_hash": "b"*64,
                "snapshot": "auto-2026-12-21_19-00", "replication_submitted_at": now,
-               "replication_plan_id": "c"*64, "replication_job_id": 123}
+               "replication_plan_id": "c"*64, "replication_job_id": 123,
+               "source_points": [["src", 1, 2]]}
         with tempfile.TemporaryDirectory() as tmp, patch.object(snapshot, "ROOT", Path(tmp)), \
              patch.object(snapshot, "sata_job_state", AsyncMock(return_value="SUCCESS")), \
              patch.object(snapshot, "policy", AsyncMock(return_value=({}, {}, "b"*64, ["src"]))), \
              patch.object(snapshot, "last_snapshot", return_value=row["snapshot"]), \
+             patch.object(snapshot, "sata_source_points", AsyncMock(return_value=row["source_points"])), \
              patch.object(snapshot, "evidence", AsyncMock(side_effect=[False, True])):
             snapshot.save(snapshot.path_for(snapshot.SATA), row, initial=True)
             self.assertFalse((await snapshot.status(snapshot.SATA))["replication_verified"])
