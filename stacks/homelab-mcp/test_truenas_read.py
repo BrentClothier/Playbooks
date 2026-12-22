@@ -1627,5 +1627,75 @@ class SnapshotRetentionAuditTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(read.call_args.args[1][1]["extra"]["holds"], True)
 
 
+
+class HABackupEvidenceTests(unittest.IsolatedAsyncioTestCase):
+    async def observe(self, *, names=None, stat_changes=None, changed=False,
+                      root_changed=False, old=False):
+        import time
+        if names is None:
+            names = [
+                {"name": "automatic_backup_2026_12_1_2026-12-20_03.00_00006013.tar", "type": "FILE"},
+                {"name": "automatic_backup_2026_12_1_2026-12-21_03.00_00002576.tar", "type": "FILE"},
+                {"name": "private-app-name.tar", "type": "FILE"},
+            ]
+        calls = 0
+        async def read(method, args):
+            nonlocal calls
+            self.assertIn(method, {"filesystem.listdir", "filesystem.stat"})
+            if method == "filesystem.listdir":
+                self.assertEqual(args[0], "/mnt/Backup/homeassistant")
+                self.assertEqual(args[2]["limit"], 65)
+                calls += 1
+                return names if calls == 1 or not changed else names[:-1]
+            path = args[0]
+            self.assertTrue(path.startswith("/mnt/Backup/homeassistant/automatic_backup_"))
+            self.assertNotIn("..", path)
+            row = {"realpath": path, "type": "FILE", "is_mountpoint": False,
+                   "mount_id": 42, "size": 1234, "mtime": time.time() - (48*3600 if old else 60)}
+            row.update(stat_changes or {})
+            return row
+        roots = [{"stat": {"mount_id": 42}}, {"stat": {"mount_id": 43 if root_changed else 42}}]
+        with patch.object(tn, "_dataset_root_stat", AsyncMock(side_effect=roots)) as root, \
+                patch.object(tn, "_read", side_effect=read):
+            result = await tn._ha_backup_evidence()
+            self.assertEqual(root.call_args_list[0].args, ("Backup/homeassistant",))
+            self.assertNotIn("private-app-name", json.dumps(result))
+            self.assertNotIn("00002576", json.dumps(result))
+            for key in ("outer_tar_verified", "decryption_verified", "restore_tested"):
+                self.assertFalse(result[key])
+            return result
+
+    async def test_verified_metadata_and_stale_mtime(self):
+        result = await self.observe()
+        self.assertTrue(result["archive_metadata_verified"])
+        self.assertTrue(result["fresh_within_36h"])
+        self.assertEqual(result["automatic_archive_count"], 2)
+        self.assertEqual(result["distinct_filename_dates"], 2)
+        self.assertEqual(result["latest_filename_local_time"], "2026-12-21T03:00:00")
+        self.assertEqual(result["latest_bytes"], 1234)
+        self.assertFalse((await self.observe(old=True))["fresh_within_36h"])
+
+    async def test_no_candidates_or_truncated_inventory(self):
+        self.assertEqual((await self.observe(names=[]))["state"], "NO_MATCHING_ARCHIVES")
+        self.assertEqual((await self.observe(names=[{"name": "ignored"}]*65))["state"],
+                         "INVENTORY_INCOMPLETE")
+
+    async def test_invalid_file_and_mount_metadata(self):
+        for changes in ({"type": "SYMLINK"}, {"realpath": "/tmp/outside"},
+                        {"mount_id": 43}, {"is_mountpoint": True},
+                        {"size": 0}, {"mtime": float("nan")}, {"mtime": None}):
+            self.assertFalse((await self.observe(stat_changes=changes))["archive_metadata_verified"])
+        self.assertFalse((await self.observe(root_changed=True))["archive_metadata_verified"])
+        self.assertFalse((await self.observe(changed=True))["archive_metadata_verified"])
+
+    async def test_unknown_or_duplicate_filename_rejected(self):
+        for names in ([{"name": "automatic_backup_../../secret", "type": "FILE"}],
+                      [{"name": "automatic_backup_2026_12_1_2026-12-21_03.00_00002576.tar",
+                        "type": "SYMLINK"}],
+                      [{"name": "automatic_backup_2026_12_1_2026-12-21_03.00_00002576.tar",
+                        "type": "FILE"}]*2):
+            self.assertFalse((await self.observe(names=names))["archive_metadata_verified"])
+
+
 if __name__ == "__main__":
     unittest.main()
