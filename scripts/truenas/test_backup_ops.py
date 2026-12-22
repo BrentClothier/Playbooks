@@ -304,7 +304,8 @@ class RommAppRestoreSmokeTests(unittest.TestCase):
         host = {"NetworkMode": "none", "IpcMode": "private", "Memory": smoke.MEMORY_BYTES,
                 "MemorySwap": smoke.MEMORY_BYTES, "RestartPolicy": {"Name": "no"},
                 "LogConfig": {"Type": "none"}, "Tmpfs": {"/tmp": "rw"},
-                "ReadonlyRootfs": True}
+                "ReadonlyRootfs": True, "SecurityOpt": ["no-new-privileges:true"],
+                "PidsLimit": 256, "NanoCpus": 1000000000}
         info = {"Image": image, "HostConfig": host, "Mounts": []}
         smoke.isolated(info, image, "none", {"/tmp"})
         for key, value in (("NetworkMode", "host"), ("Privileged", True),
