@@ -174,5 +174,105 @@ class RommRecoveryDiagnosticTests(unittest.TestCase):
         self.assertNotIn("private error", str(result))
 
 
+
+class RommPrivateConfigTests(unittest.TestCase):
+    def test_raw_env_and_explicit_override(self):
+        import romm_recovery_diagnostic as romm
+        data = b"DB_NAME=romm\nDB_USER=user\nDB_PASSWD=a=$literal\nROMM_AUTH_SECRET_KEY='raw'\n"
+        entry = {"path": str(romm.APPDATA / "private/romm.env"), "format": "raw"}
+        config = {"env_file": [entry], "environment": {"DB_HOST": "romm-db"}}
+        values = romm.expected_env("romm", config, data)
+        self.assertEqual(values["DB_PASSWD"], "a=$literal")
+        self.assertEqual(values["ROMM_AUTH_SECRET_KEY"], "'raw'")
+        self.assertEqual(values["DB_HOST"], "romm-db")
+        for bad in (data + b"DB_NAME=duplicate\n", data + b"unset OTHER\n", b"X=a\r\n"):
+            with self.assertRaises(ValueError):
+                romm.raw_env(bad)
+        for changed in (dict(entry, path="/etc/passwd"), dict(entry, format="dotenv"),
+                        dict(entry, required=False)):
+            with self.assertRaises(ValueError):
+                romm.expected_env("romm", {"env_file": [changed]}, data)
+        with self.assertRaises(ValueError):
+            romm.expected_env("romm", dict(config, environment={"DB_HOST": "$UNKNOWN"}), data)
+        with self.assertRaises(ValueError):
+            romm.runtime_env(["A=1", "A=2"])
+
+    def test_pin_requires_actual_matching_image_and_retained_digest(self):
+        import romm_recovery_diagnostic as romm
+        image = "sha256:" + "a" * 64
+        digest = "sha256:" + "b" * 64
+        info = {"id": image, "os": "linux", "architecture": "amd64",
+                "digests": ["docker.io/rommapp/romm@" + digest]}
+        self.assertEqual(romm.retained_image_pin("romm", "rommapp/romm:latest", image, info),
+                         "rommapp/romm:latest@" + digest)
+        for bad in (dict(info, id=digest), dict(info, architecture="arm64"),
+                    dict(info, digests=[]),
+                    dict(info, digests=info["digests"] + ["rommapp/romm@" + image])):
+            with self.assertRaises(ValueError):
+                romm.retained_image_pin("romm", "rommapp/romm:latest", image, bad)
+        with self.assertRaises(ValueError):
+            romm.retained_image_pin("romm", "rommapp/romm:latest@" + image, image, info)
+
+    def test_bundle_preserves_original_and_changes_only_images(self):
+        import json
+        import copy
+        import romm_recovery_diagnostic as romm
+        config = {"services": {"romm": {"image": romm.SERVICE_REFS["romm"],
+                                        "environment": {"SECRET": "never-output"}},
+                               "romm-db": {"image": romm.SERVICE_REFS["romm-db"]}}}
+        files = {"romm.env": b"private", "database.env": b"private-db"}
+        identities = {s: {"retained_pin": ref + "@sha256:" + "a" * 64}
+                      for s, ref in romm.SERVICE_REFS.items()}
+        original = copy.deepcopy(config)
+        payload = romm.bundle_payload(config, files, identities)
+        self.assertEqual(json.loads(payload["compose-original.json"]), original)
+        pinned = copy.deepcopy(original)
+        for s in identities:
+            pinned["services"][s]["image"] = identities[s]["retained_pin"]
+        self.assertEqual(json.loads(payload["compose-pinned.json"]), pinned)
+        self.assertEqual(config, original)
+        self.assertEqual(payload["romm.env"], files["romm.env"])
+        with patch.object(romm, "collect_config", return_value=(config, files, identities)), \
+             patch.object(romm, "publish_bundle", return_value="private-bundle") as publish:
+            result = romm.capture_configuration()
+        publish.assert_called_once_with(payload)
+        self.assertTrue(result["private_bundle_readback_verified"])
+        self.assertFalse(result["execution_ready"])
+        self.assertFalse(result["full_application_restore_verified"])
+        self.assertNotIn("never-output", str(result))
+        self.assertNotIn("private-db", str(result))
+
+    def test_changed_replica_or_runtime_blocks_capture_before_publication(self):
+        import romm_recovery_diagnostic as romm
+        config = {"services": {"romm": {}, "romm-db": {}}}
+        mounts = lambda p, rows: (1, 1, 1) if p == romm.APPDATA else (2, 2, 2)
+        with patch.object(romm, "runtime", return_value=("a", "b", "c")), \
+             patch.object(romm, "mount_rows", return_value=[]), \
+             patch.object(romm, "mounted_dataset", side_effect=mounts), \
+             patch.object(romm, "read_private_compose", return_value=config), \
+             patch.object(romm, "env_bytes", side_effect=lambda p, n, rows:
+                          b"source" if p == romm.APPDATA else b"replica"), \
+             patch.object(romm, "collect_service") as service:
+            with self.assertRaises(ValueError):
+                romm.collect_config()
+            service.assert_not_called()
+        with patch.object(romm, "collect_config", side_effect=ValueError("secret")), \
+             patch.object(romm, "publish_bundle") as publish:
+            with self.assertRaises(ValueError):
+                romm.capture_configuration()
+            publish.assert_not_called()
+
+    def test_default_diagnostic_does_not_publish(self):
+        import romm_recovery_diagnostic as romm
+        with patch.object(romm.os, "geteuid", return_value=0), \
+             patch.object(romm.os, "umask"), \
+             patch.object(romm.sys, "argv", ["diagnostic"]), \
+             patch.object(romm, "inspect_all", return_value={"diagnostic_completed": True}), \
+             patch.object(romm, "capture_configuration") as capture, \
+             patch("builtins.print"):
+            self.assertEqual(romm.main(), 0)
+        capture.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
