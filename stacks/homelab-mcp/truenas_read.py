@@ -2082,7 +2082,7 @@ async def _ha_backup_evidence():
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc)
     result = {"observed_at": now.isoformat(), "archive_metadata_verified": False,
-              "fresh_within_36h": None, "outer_tar_verified": False,
+              "mtime_fresh_within_36h": None, "outer_tar_verified": False,
               "decryption_verified": False, "restore_tested": False,
               "coverage": "Fixed HA destination, automatic archive filename dates, regular file size and mtime only. Not archive contents, checksum, retention policy, backup completion or restore proof."}
     try:
@@ -2144,7 +2144,7 @@ async def _ha_backup_evidence():
                 "latest_filename_local_time": latest_stamp.isoformat(),
                 "latest_mtime_utc": datetime.fromtimestamp(mtime, timezone.utc).isoformat(),
                 "latest_bytes": size, "mtime_age_hours": round(age, 2),
-                "fresh_within_36h": age <= 36}
+                "mtime_fresh_within_36h": age <= 36}
     except (RuntimeError, ValueError, OSError, KeyError, TypeError, OverflowError):
         return {**result, "state": "UNAVAILABLE"}
 
