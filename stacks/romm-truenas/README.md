@@ -42,3 +42,33 @@ any copy or mount replacement. Current env byte equality does not establish
 private Compose or effective runtime recovery. A complete isolated app
 recovery remains unverified. No upgrade, migration, deletion or cleanup is
 authorized by this diagnostic.
+
+### Owner private configuration recovery capture (candidate)
+
+After the read-only diagnostic verifies both env files match their replica,
+run the reviewed hash-verified diagnostic with the explicit argument
+`capture-config` as root (Python isolated mode). With no arguments it is
+still the read-only inventory. The new operation captures the actual native
+custom app's structured private Compose via the fixed local app.query call,
+checks the two expected running services and actual image config IDs,
+retained repository digests, fixed runtime mounts, protected source/replica
+env files, and configured raw env values including explicit environment
+overrides against the effective running container environments. No shell
+sourcing, no compose execution, no pulls or container lifecycle actions.
+Unexpected raw format, dependency, image or environment differences block;
+inspect locally without dumping secrets. Rechecks the inputs before writing.
+
+Writes a new uniquely named mode 0700 directory on mounted independent
+Backup/system/romm-config-recovery, with mode 0600 original structured
+Compose JSON, image-pin-only candidate JSON, two env files, runtime image
+identity JSON and final private manifest. Reads back and checks every file;
+manifest written last. No overwrite, deletion or automatic expiry, and
+incomplete bundles without a valid manifest are not success. All these files,
+including manifest hashes, are private; do not share or commit them. Output
+is limited to bundle identifier, public image references and boolean outcomes.
+Keep the prior images and original source. Backup is a local single drive,
+not offsite, and the bundle does not contain image layers or application data.
+A saved candidate is not a validated Compose deployment or isolated app
+restore; separately review external dependencies (including Authentik),
+matching database archive, recovery copy of legacy data and isolated
+network/storage before any actual restore.
