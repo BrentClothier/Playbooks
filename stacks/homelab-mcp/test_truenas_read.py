@@ -1668,12 +1668,12 @@ class HABackupEvidenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_verified_metadata_and_stale_mtime(self):
         result = await self.observe()
         self.assertTrue(result["archive_metadata_verified"])
-        self.assertTrue(result["fresh_within_36h"])
+        self.assertTrue(result["mtime_fresh_within_36h"])
         self.assertEqual(result["automatic_archive_count"], 2)
         self.assertEqual(result["distinct_filename_dates"], 2)
         self.assertEqual(result["latest_filename_local_time"], "2026-12-21T03:00:00")
         self.assertEqual(result["latest_bytes"], 1234)
-        self.assertFalse((await self.observe(old=True))["fresh_within_36h"])
+        self.assertFalse((await self.observe(old=True))["mtime_fresh_within_36h"])
 
     async def test_no_candidates_or_truncated_inventory(self):
         self.assertEqual((await self.observe(names=[]))["state"], "NO_MATCHING_ARCHIVES")
