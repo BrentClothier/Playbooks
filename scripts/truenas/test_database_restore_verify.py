@@ -51,6 +51,21 @@ class RestoreTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         restore.local_image(app)
 
+    def test_pg18_catalog_rebuild_digest(self):
+        digest = "sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579"
+        ident = "sha256:" + "a" * 64
+        for app in ("authentik", "mealie"):
+            self.assertEqual(restore.PROFILES[app][2], "postgres:18.7-trixie@" + digest)
+            image = {"Id": ident, "RepoDigests": ["postgres@" + digest],
+                     "Config": {"Volumes": {"/var/lib/postgresql": {}}}}
+            with patch.object(restore, "docker", return_value=json.dumps([image])) as call:
+                self.assertEqual(restore.local_image(app), (ident, "/var/lib/postgresql"))
+                call.assert_called_once_with(["image", "inspect", "postgres@" + digest], capture=True)
+            with patch.object(restore, "docker", return_value=json.dumps([
+                    {**image, "RepoDigests": ["postgres@sha256:" + "b" * 64]}])):
+                with self.assertRaises(ValueError):
+                    restore.local_image(app)
+
     def test_command_scope(self):
         for app in restore.PROFILES:
             args = restore.create_args(app, "sha256:" + "a"*64, "/test-data", "token")
