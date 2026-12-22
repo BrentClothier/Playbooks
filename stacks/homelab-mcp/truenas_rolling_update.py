@@ -479,7 +479,9 @@ def exec_load(plan_id):
                 or (r.get("job_id") is not None and (type(r["job_id"]) is not int or r["job_id"] < 1))
                 or (r["state"] != "PENDING" and r.get("job_id") is None)
                 or set(r.get("expected_ids", {})) != {"semaphore", "postgres"}
-                or set(r.get("expected_refs", {})) != {"semaphore", "postgres"}):
+                or set(r.get("expected_refs", {})) != {"semaphore", "postgres"}
+                or set(r.get("source_container_ids", {})) != {"semaphore", "postgres"}
+                or any(not HEX.fullmatch(x) for x in r["source_container_ids"].values())):
             raise ValueError()
         for key, (repo, tag) in PROFILES[EXEC_PROFILE]["services"].items():
             digest(r["expected_ids"][key])
@@ -488,9 +490,18 @@ def exec_load(plan_id):
                 raise ValueError()
         if not re.fullmatch(r"semaphoreui/semaphore:[A-Za-z0-9_.-]+@sha256:[0-9a-f]{64}", r.get("prepare_ref", "")):
             raise ValueError()
+        snaps = r.get("snapshots")
+        if (not isinstance(snaps, list) or len(snaps) != len(EXEC_LEAVES)
+                or any(not isinstance(s, list) or len(s) != 3
+                       or s[0] != ds + "@" + recovery_name({"job_id": r["backup_job_id"]})
+                       or type(s[1]) is not int or s[1] <= 0
+                       or type(s[2]) is not int or s[2] <= 0
+                       for s, ds in zip(snaps, EXEC_LEAVES))):
+            raise ValueError()
         if r["state"] in {"VERIFIED", "COMPLETE"} and tn._utc_parse(r.get("verified_at")) is None:
             raise ValueError()
         if r["state"] == "COMPLETE" and (type(r.get("postbackup_job_id")) is not int
+                or r["postbackup_job_id"] <= 0 or r["postbackup_job_id"] == r["backup_job_id"]
                 or tn._utc_parse(r.get("post_archive_utc")) is None):
             raise ValueError()
         return r
@@ -613,6 +624,9 @@ async def execution_context(profile):
               "required_snapshot_name": recovery_name(backup) if backup else None}
     if private is None:
         result["blockers"].append("DIGEST_BOUND_PLAN_UNAVAILABLE")
+        result["blockers"].extend(x for x in preview["blockers"] if x not in {
+            "OWNER_RELEASE_AND_HELPER_REVIEW_REQUIRED", "TRACKED_BACKUP_AND_CONSISTENT_SNAPSHOTS_REQUIRED",
+            "SEPARATE_EXECUTION_PREFLIGHT_REQUIRED"})
     if backup is None:
         result["blockers"].append("FRESH_TRACKED_ROUTINE_BACKUP_REQUIRED")
     if result["blockers"]:
@@ -633,7 +647,8 @@ async def execution_context(profile):
     record = {"profile": profile, "source_hash": fingerprint(private["before"]),
               "target_hash": fingerprint(private["after"]), "backup_job_id": backup["job_id"],
               "backup_archive_utc": backup["new_archive_utc"], "expected_refs": refs,
-              "expected_ids": ids, "prepare_ref": prepare, "snapshots": snapshots}
+              "expected_ids": ids, "prepare_ref": prepare, "snapshots": snapshots,
+              "source_container_ids": private["container_ids"]}
     plan_id = fingerprint([preview["plan_id"], record])
     record["plan_id"] = plan_id
     result.update(plan_available=True, plan_id=plan_id, confirmation="rolling:semaphore:" + plan_id,
@@ -645,11 +660,26 @@ async def execute(profile, confirmation, release_reviewed=False, recovery_review
     if not exec_enabled(profile) or release_reviewed is not True or recovery_reviewed is not True:
         raise ValueError("Explicit opt-in, release/config and cold recovery review required.")
     tn._write_credentials()
-    async with EXEC_LOCK:
+    async with EXEC_LOCK, routine.LOCK:
         plan, private = await execution_context(profile)
         if private is None or not plan["plan_available"] or confirmation != plan["confirmation"]:
             raise ValueError("Fresh exact execution confirmation required.")
         record, config = private
+        # Recheck recovery identities and the exact private config immediately
+        # before fencing. No broad write scope, no silent source drift.
+        backup = await tracked_backup()
+        if (not backup or backup["job_id"] != record["backup_job_id"]
+                or backup["new_archive_utc"] != record["backup_archive_utc"]
+                or await cold_points(backup) != record["snapshots"]):
+            raise ValueError("Backup or recovery snapshots changed before submission.")
+        rows = await tn._read("app.query", [[["id", "=", EXEC_PROFILE]], {"limit": 2,
+                          "extra": {"retrieve_config": True, "include_app_schema": False}}])
+        if (not isinstance(rows, list) or len(rows) != 1 or rows[0].get("id") != EXEC_PROFILE
+                or fingerprint(rows[0].get("config")) != record["source_hash"]
+                or runtime_ids(rows[0], PROFILES[EXEC_PROFILE]) != record["source_container_ids"]):
+            raise ValueError("Source configuration or containers changed before submission.")
+        runtime_refs(rows[0], PROFILES[EXEC_PROFILE])
+        exact_runtime_mounts(rows[0], record["prepare_ref"])
         # Fence persists before request. No retry, rollback or generic action.
         record.update(state="PENDING", submitted_at=tn._utc_now().isoformat(), job_id=None)
         path = exec_path(record["plan_id"])
