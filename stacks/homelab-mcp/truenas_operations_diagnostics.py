@@ -53,7 +53,7 @@ def sample_summary(row, field, start, end, threshold=None):
     latest = max(samples)
     values = list(samples.values())
     return {
-        "valid_samples": len(values), "returned_samples": len(data),
+        "valid_samples": len(values), "returned_samples": len(row["data"]),
         "min_bytes": min(values), "max_bytes": max(values),
         "mean_bytes": sum(values) / len(values),
         "latest_bytes": samples[latest], "latest_epoch": latest,

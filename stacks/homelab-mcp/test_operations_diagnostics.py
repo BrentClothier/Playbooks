@@ -36,6 +36,7 @@ class OperationsTests(unittest.TestCase):
                "data": [[10, None], [20, ops.GUARD - 1], [30, ops.GUARD], [30, ops.GUARD]]}
         summary = ops.sample_summary(row, "available", 0, 200, ops.GUARD)
         self.assertEqual(summary["valid_samples"], 2)
+        self.assertEqual(summary["returned_samples"], 4)
         self.assertEqual(summary["samples_below_guard"], 1)
         self.assertIsNone(summary["latest_meets_guard"])
         self.assertIsNone(ops.sample_summary({"data": [[10, None]]}, "available", 0, 20))
@@ -148,6 +149,8 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
              patch.object(ops.tn, "_admin_exchange", AsyncMock()) as write:
             result = await ops.memory_readiness(1)
             self.assertEqual(result["restore_guard_bytes"], ops.GUARD)
+            self.assertEqual(result["available_memory"]["returned_samples"], 60)
+            self.assertEqual(result["arc"]["returned_samples"], 60)
             self.assertFalse(result["available_memory"]["latest_meets_guard"])
             self.assertEqual(result["available_memory_windows"]["observed_candidate_hours"], 0)
             self.assertFalse(result["restore_execution_authorized"])
