@@ -12,3 +12,33 @@ The fixed create profile reads the immutable Compose commit and verifies the Git
 
 ### Existing deployment image policy
 The original pinned migration recipe remains a historical fixed-profile contract. For the existing deployment only, docker-compose.rolling-images.yml records the owner-selected image references as of Dec 16, 2026. Do not deploy the historical recipe or overlay blindly: preserve the actual private Compose configuration, mounts and credentials and review each candidate manifest/version before an update. Use the existing TrueNAS dashboard for reviewed updates, not automatic pulls.
+
+### Owner recovery diagnostic (candidate)
+
+Run the reviewed, hash-verified scripts/truenas/romm_recovery_diagnostic.py
+as root with Python isolated mode and no arguments, on the NAS console.
+No MCP image rebuild or permission change. The fixed script only inspects
+the exact running RomM service, expected mounts and generated local /romm
+volume, compares the legacy source to Backup/applications/apps/romm using
+a bounded rsync metadata dry-run (no delete or checksum pass), checks the
+historically reviewed root cron 1 command and recent homelab-backup journal
+markers, and compares the two bounded protected env files on appdata and
+its replica privately. It never runs the cron or enters containers. The
+JSON output includes counts and booleans, not filenames, volume IDs, raw
+commands, hashes of secrets, credentials or configuration contents. Reads
+can update access times; there are no intentional application or backup
+writes. No new schedule or automated execution.
+
+A null result is unavailable (including an unexpected mount, volume layout,
+changed inventory, timeout or output bound). Exact command mismatch must
+be reviewed owner-side without printing or running the stored command; do
+not loosen the check simply to obtain a pass. Journal success is a logged
+marker, not exclusive proof of scheduled execution. A clean rsync dry-run
+does not compare file contents or extra backup files. The script counts
+entries in the backing volume under shadowed bind targets separately from
+unshadowed entries; neither is automatically disposable. Confirm which
+unshadowed contents are application-managed or reproducible before planning
+any copy or mount replacement. Current env byte equality does not establish
+private Compose or effective runtime recovery. A complete isolated app
+recovery remains unverified. No upgrade, migration, deletion or cleanup is
+authorized by this diagnostic.
