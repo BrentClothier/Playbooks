@@ -5,6 +5,7 @@ replay of ambiguous requests. Existing retention can expire older copies;
 owner must review policy before each run. SATA has a separately confirmed fixed
 scheduled replication phase. Snapshot evidence is crash-consistent.
 """
+import asyncio
 import hashlib
 import json
 import os
@@ -65,6 +66,11 @@ def load(profile):
                     not AUTO.fullmatch(row.get("snapshot", ""))
                     or tn._utc_parse(row.get("replication_submitted_at")) is None
                     or not re.fullmatch(r"[0-9a-f]{64}", row.get("replication_plan_id", ""))
+                    or not isinstance(row.get("source_points"), list)
+                    or not 1 <= len(row["source_points"]) <= 65
+                    or any(not isinstance(p, list) or len(p) != 3 or not isinstance(p[0], str)
+                           or type(p[1]) is not int or p[1] <= 0
+                           or type(p[2]) is not int or p[2] <= 0 for p in row["source_points"])
                     or (row["state"] == "REPLICATION_SUBMITTED" and
                         (type(row.get("replication_job_id")) is not int or row["replication_job_id"] < 1))))):
             raise ValueError()
@@ -296,7 +302,8 @@ async def sata_replication_plan(row, task, rep, policy_hash, names):
     points = await sata_source_points(names, snap, row["submitted_at"])
     key = digest([SATA, row["plan_id"], policy_hash, snap, points, rep.get("job")])
     return {"snapshot": snap, "replication_plan_id": key,
-            "replication_confirmation": "snapshot-replicate:" + SATA + ":" + key}
+            "replication_confirmation": "snapshot-replicate:" + SATA + ":" + key,
+            "_source_points": points}
 
 
 async def replicate(profile, confirmation, policy_reviewed=False):
@@ -314,6 +321,7 @@ async def replicate(profile, confirmation, policy_reviewed=False):
         # Persist before dispatch. Unknown response or crash blocks replay.
         row.update(state="REPLICATION_PENDING", snapshot=plan["snapshot"],
                    replication_plan_id=plan["replication_plan_id"],
+                   source_points=plan["_source_points"],
                    replication_submitted_at=tn._utc_now().isoformat())
         save(path_for(profile), row)
         jid = await tn._admin_exchange("replication.run", [spec(SATA)[1]])
@@ -327,13 +335,26 @@ async def replicate(profile, confirmation, policy_reviewed=False):
 
 async def sata_job_state(row):
     jid = row["replication_job_id"]
-    # Use only the exact job ID from our own accepted dispatch. Read account
-    # might not see admin-session jobs; absence never implies success.
-    rows = await tn._read("core.get_jobs", [[["id", "=", jid]], {"limit": 2}])
+    # Read only our exact submitted job using the same existing admin scope.
+    async with asyncio.timeout(20):
+        async with tn._ADMIN_SESSION.use(tn._write_credentials()) as session:
+            rows = await session.call("core.get_jobs", [[["id", "=", jid]], {"limit": 2}])
     job = one(rows, jid)
     if job.get("method") != "replication.run" or job.get("arguments") != [spec(SATA)[1]]:
-        return "UNKNOWN"
-    return job.get("state") if job.get("state") in {"SUCCESS", "FAILED", "ABORTED", "RUNNING", "WAITING"} else "UNKNOWN"
+        return "IDENTITY_UNVERIFIED"
+    state, started = job.get("state"), job.get("time_started")
+    if isinstance(started, dict):
+        millis = started.get("$date")
+        if type(millis) not in (int, float):
+            return "IDENTITY_UNVERIFIED"
+        started = datetime.fromtimestamp(millis / 1000, timezone.utc).isoformat()
+    stamp = tn._utc_parse(started)
+    if state == "WAITING" and stamp is None:
+        return state
+    if (stamp is None or (stamp - tn._utc_parse(row["replication_submitted_at"])).total_seconds() < -5
+            or state not in {"SUCCESS", "FAILED", "ABORTED", "RUNNING", "WAITING"}):
+        return "IDENTITY_UNVERIFIED"
+    return state
 
 
 async def status(profile):
@@ -353,8 +374,10 @@ async def status(profile):
                     row.update(state="COMPLETE", snapshot=snap)
                     save(path_for(profile), row)
                 elif profile == SATA:
-                    replication_plan = await sata_replication_plan(row, task, rep, policy_hash, names)
-            except (ValueError, RuntimeError, OSError, TypeError, KeyError, AttributeError):
+                    plan = await sata_replication_plan(row, task, rep, policy_hash, names)
+                    if plan is not None:
+                        replication_plan = {k: v for k, v in plan.items() if k != "_source_points"}
+            except (ValueError, RuntimeError, OSError, TypeError, KeyError, AttributeError, OverflowError):
                 pass
         elif profile == SATA and row["state"] == "REPLICATION_SUBMITTED":
             try:
@@ -364,6 +387,7 @@ async def status(profile):
                     snap = last_snapshot(profile, task, rep)
                     after = tn._utc_parse(row["submitted_at"]).timestamp()
                     if (policy_hash == row["policy_hash"] and snap == row["snapshot"]
+                            and await sata_source_points(names, snap, row["submitted_at"]) == row["source_points"]
                             and await evidence(profile, names, snap, int(after) - 1)):
                         row["state"] = "COMPLETE"
                         save(path_for(profile), row)
