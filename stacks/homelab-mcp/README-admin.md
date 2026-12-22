@@ -534,3 +534,39 @@ The real owner-installed restore verifier still checks /proc/meminfo MemAvailabl
 `truenas_romm_recovery_preflight()` accepts no arguments and checks the exact reviewed two-service mount inventory before and after other reads. It verifies source dataset roots, recent matching source/Backup snapshot identities for the parent and three leaves, fresh logical archive metadata, recent isolated restore evidence, fixed protected private env metadata on source and replica, legacy bind directory metadata and the existing legacy cron schedule. Missing, changed or ambiguous evidence fails closed. No private file content, arbitrary path, volume identifiers, raw config or cron commands are returned. No new RPC or permissions are required.
 
 The legacy library/assets/config share one large dataset; a local snapshot or configured cron does not establish current independent file coverage. The /romm volume remains unclassified; inspect its actual data owner-side without printing credentials, filenames or contents to MCP. Review the exact existing legacy backup selection and latest successful completion; verify an independent recoverable copy of necessary data, saves and configuration. Verify current private env recovery and preserved Compose/image references privately; metadata on both sides is not proof of matching content or effective runtime settings. Use a separate reviewed owner-side diagnostic if metadata is insufficient. A complete isolated application recovery is still unverified. Even with all metadata checks true, execution_ready remains false and the unresolved gaps remain explicit blockers. Do not update, migrate, delete, prune, or expand permissions based on this inventory.
+
+### Guarded SATA appdata backup (candidate)
+
+The separately opt-in `sata-appdata` profile uses existing recursive snapshot
+task 3 (USB_Storage_Space/appdata, 00:00, 14 days) and replication task 1
+(Backup/appdata, scheduled 04:00, local recursive PUSH, custom 30 days).
+The existing NVMe and Personal automatic paths are unchanged. The raw
+policy must match exactly, including task association, no exclusions and
+no from-scratch replication; the projected live inventory alone does not
+verify all these fields. Preflight requires healthy pools, capacity,
+matching bounded source/replica inventory and recent matching baseline
+GUIDs, clear receipts, and no session-visible maintenance. Owner checks
+external work and retention before each phase; existing policy can expire
+old snapshots. Do not change policy to force a pass.
+
+After owner deploys the reviewed image and refreshes approved actions,
+test the read-only SATA preflight before enabling the additional literal
+profile in TRUENAS_SNAPSHOT_BACKUP_PROFILES (preserve existing profiles).
+No new credential or privilege grants. Run with fresh confirmation and
+policy_reviewed=true. Null snapshot acceptance is not completion.
+Status either verifies automatic completion or returns a separate exact
+replication_confirmation only after all newer source snapshot GUIDs
+and the preceding replicated baseline are verified. The new fixed
+truenas_snapshot_backup_replicate action accepts only sata-appdata,
+rechecks policy and the confirmation, records the exact source points and
+durable pending receipt, and dispatches replication.run [1]. Status
+checks the exact returned job ID/method/arguments/start time through the
+existing admin session and requires SUCCESS, unchanged policy, unchanged
+confirmed source GUID/creation pairs, matching replica GUID/creation pairs
+and matching finished task state before COMPLETE. If automatic replication
+already finishes, no additional replication is needed. Failed or ambiguous
+submission, missing job metadata, drift or conflicting maintenance blocks
+replay; owner review only. No generic RPC, arbitrary task ID, retention
+edit, direct deletion or self-redeployment. Backup is local and
+crash-consistent, not an application restore. A scheduled/external job
+can race the checks; do not infer exclusive causal attribution.

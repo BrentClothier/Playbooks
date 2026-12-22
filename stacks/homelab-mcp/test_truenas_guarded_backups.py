@@ -80,6 +80,8 @@ def fixture(profile):
            "periodic_snapshot_tasks": [sid], "schedule": None, "restrict_schedule": None,
            "allow_from_scratch": False, "only_from_scratch": False,
            "retention_policy": retention, "lifetime_value": 30, "lifetime_unit": "DAY"}
+    if profile == snapshot.SATA:
+        rep["schedule"] = dict(snapshot.SATA_REPLICATION_SCHEDULE)
     return task, rep
 
 
@@ -131,6 +133,112 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await snapshot.submit("personal", "anything", True)
             call.assert_not_awaited()
+
+
+
+    def test_sata_policy_exact_schedule_and_opt_in(self):
+        profile = snapshot.SATA
+        self.assertEqual(snapshot.spec(profile)[:4], (3, 1, "USB_Storage_Space/appdata", "Backup/appdata"))
+        task, rep = fixture(profile)
+        self.assertEqual(len(snapshot.checked_policy(profile, task, rep)), 64)
+        for changed in (dict(rep, schedule=None), dict(rep, lifetime_value=14),
+                        dict(rep, schedule=dict(rep["schedule"], hour="5"))):
+            with self.assertRaises(ValueError):
+                snapshot.checked_policy(profile, task, changed)
+        with patch.dict("os.environ", {"TRUENAS_ADMIN_ENABLED": "true",
+                         "TRUENAS_SNAPSHOT_BACKUP_PROFILES": "nvme-appdata,personal"}, clear=True):
+            self.assertFalse(snapshot.enabled(profile))
+
+    async def test_sata_replication_requires_exact_second_confirmation_and_fence(self):
+        now = datetime.now(timezone.utc).isoformat()
+        row = {"profile": snapshot.SATA, "state": "ACCEPTED", "submitted_at": now,
+               "previous_snapshot": "auto-2026-12-21_18-46", "plan_id": "a"*64,
+               "policy_hash": "b"*64}
+        plan = {"snapshot": "auto-2026-12-21_19-00", "replication_plan_id": "c"*64,
+                "replication_confirmation": "snapshot-replicate:sata-appdata:"+"c"*64,
+                "_source_points": [["src", 1, 2]]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(snapshot, "ROOT", Path(tmp)), \
+             patch.object(snapshot, "enabled", return_value=True), \
+             patch.object(snapshot, "policy", AsyncMock(return_value=({}, {}, "b"*64, []))), \
+             patch.object(snapshot, "sata_replication_plan", AsyncMock(return_value=plan)), \
+             patch.object(snapshot.tn, "_write_credentials"), \
+             patch.object(snapshot.tn, "_admin_exchange", AsyncMock(return_value=123)) as call:
+            snapshot.save(snapshot.path_for(snapshot.SATA), row, initial=True)
+            for profile, confirmation, reviewed in (
+                    ("personal", plan["replication_confirmation"], True),
+                    (snapshot.SATA, "wrong", True),
+                    (snapshot.SATA, plan["replication_confirmation"], False)):
+                with self.assertRaises(ValueError):
+                    await snapshot.replicate(profile, confirmation, reviewed)
+            call.assert_not_awaited()
+            result = await snapshot.replicate(snapshot.SATA, plan["replication_confirmation"], True)
+            self.assertEqual(result["replication_job_id"], 123)
+            self.assertFalse(result["replication_verified"])
+            call.assert_awaited_once_with("replication.run", [1])
+            with self.assertRaises(ValueError):
+                await snapshot.replicate(snapshot.SATA, plan["replication_confirmation"], True)
+            call.assert_awaited_once()
+
+    async def test_sata_unknown_submission_never_replayed(self):
+        now = datetime.now(timezone.utc).isoformat()
+        row = {"profile": snapshot.SATA, "state": "ACCEPTED", "submitted_at": now,
+               "previous_snapshot": "auto-2026-12-21_18-46", "plan_id": "a"*64,
+               "policy_hash": "b"*64}
+        plan = {"snapshot": "auto-2026-12-21_19-00", "replication_plan_id": "c"*64,
+                "replication_confirmation": "confirm", "_source_points": [["src", 1, 2]]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(snapshot, "ROOT", Path(tmp)), \
+             patch.object(snapshot, "enabled", return_value=True), \
+             patch.object(snapshot, "policy", AsyncMock(return_value=({}, {}, "b"*64, []))), \
+             patch.object(snapshot, "sata_replication_plan", AsyncMock(return_value=plan)), \
+             patch.object(snapshot.tn, "_write_credentials"), \
+             patch.object(snapshot.tn, "_admin_exchange", AsyncMock(side_effect=RuntimeError)) as call:
+            snapshot.save(snapshot.path_for(snapshot.SATA), row, initial=True)
+            with self.assertRaises(RuntimeError):
+                await snapshot.replicate(snapshot.SATA, "confirm", True)
+            self.assertEqual((await snapshot.status(snapshot.SATA))["state"],
+                             "REPLICATION_SUBMISSION_UNKNOWN")
+            with self.assertRaises(ValueError):
+                await snapshot.replicate(snapshot.SATA, "confirm", True)
+            call.assert_awaited_once()
+
+    async def test_sata_plan_requires_new_all_leaf_points_and_idle_jobs(self):
+        task, rep = fixture(snapshot.SATA)
+        src = snapshot.spec(snapshot.SATA)[2]
+        old, new = "auto-2026-12-21_18-46", "auto-2026-12-21_19-00"
+        task["state"] = {"state": "FINISHED", "last_snapshot": src + "@" + new}
+        rep["state"] = {"state": "FINISHED", "last_snapshot": src + "/romm@" + old}
+        row = {"state": "ACCEPTED", "previous_snapshot": old, "plan_id": "a"*64,
+               "policy_hash": "b"*64, "submitted_at": datetime.now(timezone.utc).isoformat()}
+        names = [src, src + "/romm"]
+        with patch.object(snapshot, "evidence", AsyncMock(return_value=True)), \
+             patch.object(snapshot, "visible_maintenance_clear", AsyncMock(return_value=False)), \
+             patch.object(snapshot, "sata_source_points", AsyncMock()) as points:
+            self.assertIsNone(await snapshot.sata_replication_plan(row, task, rep, "b"*64, names))
+            points.assert_not_awaited()
+        with patch.object(snapshot, "evidence", AsyncMock(return_value=True)), \
+             patch.object(snapshot, "visible_maintenance_clear", AsyncMock(return_value=True)), \
+             patch.object(snapshot, "sata_source_points", AsyncMock(return_value=[[x, 1, 2] for x in names])):
+            plan = await snapshot.sata_replication_plan(row, task, rep, "b"*64, names)
+            self.assertEqual(plan["snapshot"], new)
+            self.assertIsNone(await snapshot.sata_replication_plan(row, task, rep, "d"*64, names))
+
+    async def test_sata_completion_requires_job_and_matching_replicas(self):
+        now = datetime.now(timezone.utc).isoformat()
+        row = {"profile": snapshot.SATA, "state": "REPLICATION_SUBMITTED",
+               "submitted_at": now, "previous_snapshot": "auto-2026-12-21_18-46",
+               "plan_id": "a"*64, "policy_hash": "b"*64,
+               "snapshot": "auto-2026-12-21_19-00", "replication_submitted_at": now,
+               "replication_plan_id": "c"*64, "replication_job_id": 123,
+               "source_points": [["src", 1, 2]]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(snapshot, "ROOT", Path(tmp)), \
+             patch.object(snapshot, "sata_job_state", AsyncMock(return_value="SUCCESS")), \
+             patch.object(snapshot, "policy", AsyncMock(return_value=({}, {}, "b"*64, ["src"]))), \
+             patch.object(snapshot, "last_snapshot", return_value=row["snapshot"]), \
+             patch.object(snapshot, "sata_source_points", AsyncMock(return_value=row["source_points"])), \
+             patch.object(snapshot, "evidence", AsyncMock(side_effect=[False, True])):
+            snapshot.save(snapshot.path_for(snapshot.SATA), row, initial=True)
+            self.assertFalse((await snapshot.status(snapshot.SATA))["replication_verified"])
+            self.assertTrue((await snapshot.status(snapshot.SATA))["replication_verified"])
 
 
 if __name__ == "__main__":
