@@ -99,6 +99,7 @@ def load_bundle(name, diag):
     if not BUNDLE_ID.fullmatch(name):
         raise ValueError("Invalid exact bundle identifier")
     root = private_dir(ROOT, private=False)
+    diag.mounted_dataset(ROOT, diag.mount_rows())
     if not os.path.ismount(ROOT):
         raise ValueError("Independent backup mount missing")
     for p in ROOT.parents:
@@ -227,6 +228,9 @@ def isolated(info, image, mode, paths):
             or host.get("VolumesFrom") or host.get("Devices") or host.get("DeviceRequests")
             or host.get("PublishAllPorts") or host.get("CapAdd") or host.get("PidMode") == "host"
             or host.get("IpcMode") != "private" or host.get("Memory") != MEMORY_BYTES
+            or not any(x in ("no-new-privileges", "no-new-privileges:true")
+                       for x in host.get("SecurityOpt") or [])
+            or host.get("PidsLimit") != 256 or host.get("NanoCpus") != 1000000000
             or host.get("MemorySwap") != MEMORY_BYTES
             or host.get("RestartPolicy", {}).get("Name") not in ("no", "")
             or host.get("LogConfig", {}).get("Type") != "none"
@@ -314,9 +318,9 @@ def wait_app(cid, token):
         try:
             status = docker(["exec", cid, "curl", "--noproxy", "*", "--silent",
                              "--max-time", "5", "--output", "/dev/null", "--write-out",
-                             "%{http_code}", "http://127.0.0.1:8080/api/heartbeat"],
+                             "%{http_code} %{content_type}", "http://127.0.0.1:8080/api/heartbeat"],
                             capture=True, timeout=8)
-            if status == "200":
+            if status.split(";", 1)[0].strip().lower() == "200 application/json":
                 return
         except subprocess.SubprocessError:
             pass
