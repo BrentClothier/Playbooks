@@ -788,7 +788,152 @@ async def finish(profile, plan_id, confirmation, functional_reviewed=False):
                 "postbackup_job_id": backup["job_id"], "coverage": "Owner functional review and new archive metadata; not full restore proof."}
 
 
+
+# Fixed recovery inventory, not an update authorization or generic path reader.
+ROMM_ROOT = PARENT + "/romm"
+ROMM_LEGACY = "USB_Storage_Space/subvol-105-disk-1"
+ROMM_LIBRARY = "/mnt/" + ROMM_LEGACY + "/data/apps/romm"
+ROMM_MOUNTS = {
+    "romm": (
+        ("bind", "/mnt/" + ROMM_ROOT + "/resources", "/romm/resources"),
+        ("bind", "/mnt/" + ROMM_ROOT + "/redis", "/redis-data"),
+        ("bind", ROMM_LIBRARY, "/romm/library"),
+        ("bind", ROMM_LIBRARY + "/assets", "/romm/assets"),
+        ("bind", ROMM_LIBRARY + "/config", "/romm/config"),
+        ("volume", None, "/romm"),
+    ),
+    "romm-db": (("bind", "/mnt/" + ROMM_ROOT + "/database", "/var/lib/mysql"),),
+}
+
+
+def romm_layout(app):
+    """Return an internal identity only for the exact reviewed runtime layout."""
+    spec = PROFILES["romm"]
+    refs = runtime_refs(app, spec)
+    ids = runtime_ids(app, spec)
+    for row in app["active_workloads"]["container_details"]:
+        service = row["service_name"]
+        mounts = row.get("volume_mounts")
+        expected = ROMM_MOUNTS[service]
+        if not isinstance(mounts, list) or len(mounts) != len(expected):
+            raise ValueError("Unexpected RomM mount count.")
+        actual = []
+        for raw in mounts:
+            mount = tn._mount_projection(raw)
+            actual.append((mount["type"], mount["source"], mount["destination"]))
+        if len(set(actual)) != len(actual) or set(actual) != set(expected):
+            raise ValueError("Unexpected RomM mount layout.")
+    return ids, refs
+
+
+async def romm_roots():
+    for ds in (ROMM_ROOT, *(ROMM_ROOT + "/" + leaf for leaf in ("database", "resources", "redis"))):
+        await tn._dataset_root_stat(ds)
+    return True
+
+
+async def romm_private_metadata(dataset):
+    # Callers cannot choose paths. Only fixed, nonempty protected env metadata.
+    if dataset not in (ROMM_ROOT, BACKUP + "/romm"):
+        raise ValueError("Unexpected RomM dataset.")
+    root = await tn._dataset_root_stat(dataset)
+    mount_id = root["stat"].get("mount_id")
+    if type(mount_id) is not int:
+        return False
+    base = "/mnt/" + dataset + "/private"
+    for path, kind in ((base, "DIRECTORY"), (base + "/romm.env", "FILE"),
+                       (base + "/database.env", "FILE")):
+        tn._restore_private_stat(await tn._read("filesystem.stat", [path]),
+                                 path, mount_id, kind)
+    return True
+
+
+async def romm_legacy_metadata():
+    root = await tn._dataset_root_stat(ROMM_LEGACY)
+    mount_id = root["stat"].get("mount_id")
+    if type(mount_id) is not int:
+        return False
+    for path in (ROMM_LIBRARY, ROMM_LIBRARY + "/assets", ROMM_LIBRARY + "/config"):
+        row = await tn._read("filesystem.stat", [path])
+        if (not isinstance(row, dict) or row.get("realpath") != path
+                or row.get("type") != "DIRECTORY" or row.get("is_mountpoint") is not False
+                or row.get("mount_id") != mount_id):
+            return False
+    return True
+
+
+async def romm_legacy_cron_metadata():
+    rows = await tn._read("cronjob.query", [[["id", "=", 1]], {"limit": 2}])
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return False
+    row = rows[0]
+    # Schedule alone never establishes command scope or successful copying.
+    return (row.get("id") == 1 and row.get("enabled") is True
+            and row.get("schedule") == {"minute": "0", "hour": "2",
+                                       "dom": "*", "month": "*", "dow": "*"})
+
+
+async def romm_archive_metadata():
+    row = await tn._db_archive_evidence("romm")
+    return row.get("archive_metadata_verified") is True and row.get("fresh_within_36h") is True
+
+
+async def romm_restore_metadata():
+    row = await tn._db_restore_evidence("romm")
+    return (row.get("evidence_metadata_verified") is True
+            and row.get("last_success_within_8d") is True
+            and (row.get("latest_attempt") or {}).get("state") == "RESTORE_VERIFIED")
+
+
+async def romm_recovery_preflight():
+    # No caller arguments, writes, raw config, volume contents, or cron commands.
+    checks = {}
+    async def check(name, awaitable):
+        try:
+            async with asyncio.timeout(60):
+                checks[name] = await awaitable is True
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError, TimeoutError):
+            checks[name] = None  # unavailable/ambiguous, not an affirmative check
+
+    identity = None
+    try:
+        identity = romm_layout(await tn._installed_app("romm"))
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError):
+        pass
+    await check("source_dataset_roots", romm_roots())
+    await check("recent_matching_appdata_replica", replication_evidence(
+        {"datasets": ("romm", *PROFILES["romm"]["datasets"])}))
+    await check("fresh_logical_archive", romm_archive_metadata())
+    await check("recent_isolated_restore_evidence", romm_restore_metadata())
+    await check("private_env_source_metadata", romm_private_metadata(ROMM_ROOT))
+    await check("private_env_replica_metadata", romm_private_metadata(BACKUP + "/romm"))
+    await check("legacy_bind_directory_metadata", romm_legacy_metadata())
+    await check("legacy_cron_schedule_metadata", romm_legacy_cron_metadata())
+    try:
+        checks["stable_exact_runtime_mounts"] = (
+            identity is not None and identity == romm_layout(await tn._installed_app("romm")))
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError):
+        checks["stable_exact_runtime_mounts"] = None
+    blockers = [name.upper() + "_UNVERIFIED" for name, value in checks.items() if value is not True]
+    blockers.extend(("ROMM_VOLUME_CONTENTS_UNCLASSIFIED", "LEGACY_COPY_SCOPE_AND_COMPLETION_UNVERIFIED",
+                     "PRIVATE_CONFIG_RECOVERY_UNVERIFIED", "FULL_APPLICATION_RESTORE_UNVERIFIED",
+                     "WRITE_WORKFLOW_NOT_IMPLEMENTED"))
+    return {"profile": "romm", "observed_at": tn._utc_now().isoformat(), "checks": checks,
+            "mount_classes": {"appdata": ["/romm/resources", "/redis-data", "/var/lib/mysql"],
+                              "legacy": ["/romm/library", "/romm/assets", "/romm/config"],
+                              "unclassified_volume": ["/romm"]}
+                             if checks["stable_exact_runtime_mounts"] is True else None,
+            "legacy_copy_verified": False, "private_config_recovery_verified": False,
+            "volume_contents_classified": False, "full_application_restore_verified": False,
+            "execution_ready": False, "blockers": blockers,
+            "coverage": "Fixed runtime mount layout, dataset, logical archive, restore marker, replica and private env metadata only. No contents, copy scope, private configuration equality, quiescence or full recovery proof. Replica is local, not offsite. Owner review required; no write workflow."}
+
 def register(mcp):
+    @mcp.tool
+    async def truenas_romm_recovery_preflight():
+        """Read fixed RomM recovery evidence and explicit unverified volume, legacy copy and configuration gaps. No writes."""
+        return await romm_recovery_preflight()
+
     @mcp.tool
     async def truenas_rolling_image_preflight(profile: str):
         """Compare fixed custom app rolling tags with registry digests and backup evidence. No pull or update."""

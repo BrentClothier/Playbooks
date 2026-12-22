@@ -12,6 +12,104 @@ D1 = "sha256:" + "1" * 64
 D2 = "sha256:" + "2" * 64
 
 
+
+def romm_recovery_fixture():
+    refs = {"romm": "rommapp/romm:latest", "romm-db": "mariadb:13.0"}
+    return {"id": "romm", "custom_app": True, "state": "RUNNING",
+            "active_workloads": {"container_details": [
+                {"service_name": service, "id": str(i + 1) * 64, "state": "running",
+                 "image": ref, "volume_mounts": [
+                     {"type": kind, "source": source or "/private/docker/volume",
+                      "destination": dest}
+                     for kind, source, dest in rolling.ROMM_MOUNTS[service]]}
+                for i, (service, ref) in enumerate(refs.items())]}}
+
+
+class RommRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def test_exact_layout_rejects_changed_missing_duplicate_and_extra_mounts(self):
+        app = romm_recovery_fixture()
+        rolling.romm_layout(app)
+        for change in ("source", "missing", "duplicate", "extra", "volume"):
+            changed = copy.deepcopy(app)
+            mounts = changed["active_workloads"]["container_details"][0]["volume_mounts"]
+            if change == "source":
+                mounts[0]["source"] = "/mnt/unreviewed"
+            elif change == "missing":
+                mounts.pop()
+            elif change == "duplicate":
+                mounts[-1] = mounts[0]
+            elif change == "extra":
+                mounts.append({"type": "bind", "source": "/mnt/unreviewed", "destination": "/extra"})
+            else:
+                mounts[-1]["type"] = "bind"
+            with self.assertRaises(ValueError):
+                rolling.romm_layout(changed)
+
+    async def test_all_metadata_checks_never_authorize_updates(self):
+        app = romm_recovery_fixture()
+        with patch.object(rolling.tn, "_installed_app", AsyncMock(return_value=app)), \
+             patch.object(rolling, "romm_roots", AsyncMock(return_value=True)), \
+             patch.object(rolling, "replication_evidence", AsyncMock(return_value=True)) as replica, \
+             patch.object(rolling, "romm_archive_metadata", AsyncMock(return_value=True)), \
+             patch.object(rolling, "romm_restore_metadata", AsyncMock(return_value=True)), \
+             patch.object(rolling, "romm_private_metadata", AsyncMock(return_value=True)), \
+             patch.object(rolling, "romm_legacy_metadata", AsyncMock(return_value=True)), \
+             patch.object(rolling, "romm_legacy_cron_metadata", AsyncMock(return_value=True)):
+            result = await rolling.romm_recovery_preflight()
+        self.assertTrue(all(result["checks"].values()))
+        replica.assert_awaited_once_with({"datasets": ("romm", *rolling.PROFILES["romm"]["datasets"])})
+        self.assertEqual(result["mount_classes"]["unclassified_volume"], ["/romm"])
+        self.assertFalse(result["execution_ready"])
+        self.assertFalse(result["volume_contents_classified"])
+        self.assertFalse(result["legacy_copy_verified"])
+        self.assertFalse(result["private_config_recovery_verified"])
+        self.assertFalse(result["full_application_restore_verified"])
+        self.assertIn("ROMM_VOLUME_CONTENTS_UNCLASSIFIED", result["blockers"])
+        self.assertNotIn("/private/docker/volume", str(result))
+
+    async def test_unavailable_evidence_and_changed_container_fail_closed(self):
+        app = romm_recovery_fixture()
+        changed = copy.deepcopy(app)
+        changed["active_workloads"]["container_details"][0]["id"] = "a" * 64
+        with patch.object(rolling.tn, "_installed_app", AsyncMock(side_effect=[app, changed])), \
+             patch.object(rolling, "romm_roots", AsyncMock(return_value=True)), \
+             patch.object(rolling, "replication_evidence", AsyncMock(return_value=False)), \
+             patch.object(rolling, "romm_archive_metadata", AsyncMock(return_value=True)), \
+             patch.object(rolling, "romm_restore_metadata", AsyncMock(return_value=True)), \
+             patch.object(rolling, "romm_private_metadata", AsyncMock(side_effect=RuntimeError("private exception"))), \
+             patch.object(rolling, "romm_legacy_metadata", AsyncMock(return_value=True)), \
+             patch.object(rolling, "romm_legacy_cron_metadata", AsyncMock(return_value=True)):
+            result = await rolling.romm_recovery_preflight()
+        self.assertFalse(result["checks"]["stable_exact_runtime_mounts"])
+        self.assertIsNone(result["mount_classes"])
+        self.assertIsNone(result["checks"]["private_env_source_metadata"])
+        self.assertIn("RECENT_MATCHING_APPDATA_REPLICA_UNVERIFIED", result["blockers"])
+        self.assertNotIn("private exception", str(result))
+        self.assertFalse(result["execution_ready"])
+
+    async def test_private_metadata_is_fixed_and_requires_same_mount(self):
+        base = "/mnt/" + rolling.ROMM_ROOT + "/private"
+        async def read(method, params):
+            self.assertEqual(method, "filesystem.stat")
+            path = params[0]
+            self.assertIn(path, (base, base + "/romm.env", base + "/database.env"))
+            directory = path == base
+            return {"realpath": path, "type": "DIRECTORY" if directory else "FILE",
+                    "is_mountpoint": False, "uid": 0, "acl": False,
+                    "mode": 0o700 if directory else 0o600, "mount_id": 1,
+                    "size": 100, "nlink": 1, "mtime": 1}
+        with patch.object(rolling.tn, "_dataset_root_stat", AsyncMock(return_value={"stat": {"mount_id": 1}})), \
+             patch.object(rolling.tn, "_read", AsyncMock(side_effect=read)) as rpc:
+            self.assertTrue(await rolling.romm_private_metadata(rolling.ROMM_ROOT))
+            self.assertEqual(rpc.await_count, 3)
+            with self.assertRaises(ValueError):
+                await rolling.romm_private_metadata("arbitrary")
+        with patch.object(rolling.tn, "_dataset_root_stat", AsyncMock(return_value={"stat": {"mount_id": 2}})), \
+             patch.object(rolling.tn, "_read", AsyncMock(side_effect=read)):
+            with self.assertRaises(ValueError):
+                await rolling.romm_private_metadata(rolling.ROMM_ROOT)
+
+
 class RollingImageTests(unittest.TestCase):
     def test_cache_matches_exact_tag_not_old_version(self):
         rows = [
