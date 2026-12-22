@@ -72,3 +72,43 @@ A saved candidate is not a validated Compose deployment or isolated app
 restore; separately review external dependencies (including Authentik),
 matching database archive, recovery copy of legacy data and isolated
 network/storage before any actual restore.
+
+### Isolated application smoke test (candidate)
+
+Owner capture succeeded Dec 21 18:52 Pacific. The next stage is an explicit
+root-only `romm_app_restore_smoke.py smoke-test <exact-bundle-id>` invocation.
+Stage all three reviewed Python files (this runner, romm_recovery_diagnostic.py
+and database_restore_verify.py) in a fresh root-private temporary directory,
+verify their exact Git blob hashes and run with Python isolated mode. The
+runner also checks the two helper hashes and the installed database restore
+verifier inode/hash, takes its exclusive lock, refuses existing test
+containers, and enforces the existing 4 GiB MemAvailable guard. Do not lower
+the guard or tune ARC to force admission. Do not retry automatically.
+
+The runner checks the private bundle manifest and original/pinned Compose
+relationship; uses only the reviewed exact cached Linux/amd64 app and DB
+images by ID, no pulls. It imports the recent bounded logical dump into
+scratch MariaDB, reads restored table counts using the recovered application
+DB login, and starts RomM with only recovered DB credentials/signing key
+and explicit local overrides. DB network none, app shares only that scratch
+loopback namespace; no external network, published ports, production
+binds, volumes from other containers, privileged mode, device access or
+production Compose deployment. OIDC is disabled and external provider
+credentials omitted. Test scratch storage is bounded tmpfs (app writable
+image layer has no separate disk quota); combined container memory limits
+3 GiB, no swap beyond limit, per-container CPU/PID caps and bounded
+subprocess/readiness steps. Verify exact scratch identity and limits before
+start and after start. Require loopback-only network interfaces, HTTP 200
+JSON from /api/heartbeat, and a subsequent DB login. Cleanup only containers
+created by the invocation after identity/label checks; verify cleanup and
+unchanged archive. No output of private files, env values, raw logs or
+response bodies. If cleanup cannot be verified, inspect locally before
+another test; never prune production volumes or unrelated containers.
+
+This first stage deliberately uses empty scratch library, assets, config,
+resources and Redis, not recovered file data. A pass establishes an
+isolated app boot against restored DB and recovered DB login, NOT full
+Compose recovery, authentication/login, OIDC recovery, media/save recovery
+or offsite coverage. A blocked or failed result is not proof of production
+corruption. Further independent file recovery and controlled functional
+testing require separate review. No upgrade or migration authority.
