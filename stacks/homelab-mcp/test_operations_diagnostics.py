@@ -43,6 +43,38 @@ class OperationsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ops.sample_summary(row, "available", 0, 200)
 
+
+    def test_memory_windows_no_arc_credit_or_missing_data_inference(self):
+        samples = {t: ops.GUARD + 1 for t in range(0, 7200, 60)}
+        samples[3660] = ops.GUARD - 1
+        windows = ops.memory_windows(samples, 0, 7200)
+        self.assertEqual(len(windows["full_utc_hours"]), 2)
+        self.assertEqual(windows["observed_candidate_hours"], 1)
+        first, second = windows["full_utc_hours"]
+        self.assertTrue(first["all_reported_samples_meet_guard"])
+        self.assertFalse(second["all_reported_samples_meet_guard"])
+        self.assertEqual(second["samples_below_guard"], 1)
+        self.assertEqual(second["min_reported_bytes"], ops.GUARD - 1)
+        self.assertTrue(windows["recent_15_minutes"]["all_reported_samples_meet_guard"])
+        for t in (180, 240, 300):
+            del samples[t]
+        first = ops.memory_windows(samples, 0, 7200)["full_utc_hours"][0]
+        self.assertFalse(first["observation_coverage_ok"])
+        self.assertIsNone(first["all_reported_samples_meet_guard"])
+        self.assertEqual(first["largest_observation_gap_seconds"], 240)
+
+    def test_memory_windows_empty_partial_and_boundary(self):
+        self.assertIsNone(ops.memory_windows(None, 0, 7200))
+        empty = ops.memory_windows({}, 0, 7200)
+        self.assertEqual(empty["observed_candidate_hours"], 0)
+        self.assertIsNone(empty["full_utc_hours"][0]["all_reported_samples_meet_guard"])
+        self.assertIsNone(empty["recent_15_minutes"]["min_reported_bytes"])
+        samples = {t: ops.GUARD for t in range(60, 7260, 60)}
+        partial = ops.memory_windows(samples, 60, 7260)
+        self.assertEqual(len(partial["full_utc_hours"]), 1)
+        self.assertEqual(partial["observed_candidate_hours"], 1)
+        self.assertEqual(ops.memory_windows(samples, 60, 600)["observed_candidate_hours"], 0)
+
     def test_task_order_and_unknown_status(self):
         rows = [{"id": 20, "status": "running"}, {"id": 1, "status": "success"}]
         summary = functional.task_summary(rows)
@@ -103,6 +135,23 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await backup.submit("semaphore", "expected", True)
             call.assert_awaited_once()
+
+
+    async def test_readiness_does_not_add_arc_or_authorize_restore(self):
+        now = 7200
+        data = [{"name": "memory", "legend": ["time", "available"],
+                 "data": [[t, ops.GUARD - 1] for t in range(3600, now, 60)]},
+                {"name": "arcsize", "legend": ["time", "size"],
+                 "data": [[t, 20 * 1024**3] for t in range(3600, now, 60)]}]
+        with patch.object(ops.time, "time", return_value=now), \
+             patch.object(ops.tn, "_read", AsyncMock(return_value=data)), \
+             patch.object(ops.tn, "_admin_exchange", AsyncMock()) as write:
+            result = await ops.memory_readiness(1)
+            self.assertEqual(result["restore_guard_bytes"], ops.GUARD)
+            self.assertFalse(result["available_memory"]["latest_meets_guard"])
+            self.assertEqual(result["available_memory_windows"]["observed_candidate_hours"], 0)
+            self.assertFalse(result["restore_execution_authorized"])
+            write.assert_not_awaited()
 
     async def test_unknown_migration_and_acl_scope(self):
         with self.assertRaises(ValueError):

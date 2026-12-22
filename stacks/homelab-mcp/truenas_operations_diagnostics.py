@@ -22,8 +22,8 @@ MIGRATIONS = {
 MEDIA = "USB_Storage_Space/subvol-105-disk-1"
 
 
-def sample_summary(row, field, start, end, threshold=None):
-    """Summarize valid in-window samples; counts are not elapsed time."""
+def valid_samples(row, field, start, end):
+    """Parse bounded reported samples without filling missing observations."""
     if not isinstance(row, dict) or not isinstance(row.get("data"), list):
         return None
     data = row["data"]
@@ -42,6 +42,12 @@ def sample_summary(row, field, start, end, threshold=None):
         if stamp in samples and samples[stamp] != value:
             raise ValueError("Conflicting reporting samples.")
         samples[stamp] = value
+    return samples
+
+
+def sample_summary(row, field, start, end, threshold=None):
+    """Summarize valid in-window samples; counts are not elapsed time."""
+    samples = valid_samples(row, field, start, end)
     if not samples:
         return None
     latest = max(samples)
@@ -59,6 +65,53 @@ def sample_summary(row, field, start, end, threshold=None):
     }
 
 
+
+# This is a scheduling diagnostic, not an alternative memory admission rule.
+# Allow up to two minutes between observations or at the window boundaries;
+# averaged reporting points cannot establish a continuous minimum.
+MAX_OBSERVATION_GAP = 120
+
+
+def memory_window(samples, start, end):
+    times = sorted(t for t in samples if start <= t < end)
+    values = [samples[t] for t in times]
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    if times:
+        gaps.extend((times[0] - start, end - times[-1]))
+    largest = max(gaps) if gaps else None
+    covered = bool(times and largest <= MAX_OBSERVATION_GAP)
+    below = sum(v < GUARD for v in values)
+    return {
+        "start_utc": datetime.fromtimestamp(start, timezone.utc).isoformat(),
+        "end_utc": datetime.fromtimestamp(end, timezone.utc).isoformat(),
+        "valid_samples": len(values),
+        "min_reported_bytes": min(values) if values else None,
+        "samples_below_guard": below if values else None,
+        "largest_observation_gap_seconds": largest,
+        "observation_coverage_ok": covered,
+        "all_reported_samples_meet_guard": (below == 0 if covered else None),
+    }
+
+
+def memory_windows(samples, start, end):
+    if samples is None:
+        return None
+    # Use full UTC hours only; do not mistake a partial hour for a safe hour.
+    first = ((start + 3599) // 3600) * 3600
+    hourly = [memory_window(samples, t, t + 3600)
+              for t in range(first, end - 3599, 3600)]
+    return {
+        "recent_15_minutes": memory_window(samples, max(start, end - 900), end),
+        "full_utc_hours": hourly,
+        "observed_candidate_hours": sum(w["all_reported_samples_meet_guard"] is True
+                                        for w in hourly),
+        "max_observation_gap_seconds": MAX_OBSERVATION_GAP,
+        "coverage": "Observed reporting windows only, not guaranteed continuous headroom, "
+                    "a future schedule recommendation, or a restore authorization. "
+                    "No ARC bytes are added to available memory.",
+    }
+
+
 async def memory_readiness(hours):
     if type(hours) is not int or not 1 <= hours <= 24:
         raise ValueError("Hours must be 1-24.")
@@ -70,13 +123,18 @@ async def memory_readiness(hours):
     if not isinstance(rows, list) or len(rows) > 2:
         raise ValueError("Unexpected memory reporting result.")
     result = {}
+    windows = None
     for name, field, threshold in (("memory", "available", GUARD),
                                     ("arcsize", "size", None)):
         matching = [r for r in rows if isinstance(r, dict) and r.get("name") == name]
         result[name] = sample_summary(matching[0], field, start, end, threshold) if len(matching) == 1 else None
+        if name == "memory" and len(matching) == 1:
+            windows = memory_windows(valid_samples(matching[0], field, start, end), start, end)
     return {"observed_at": datetime.now(timezone.utc).isoformat(),
             "hours_requested": hours, "restore_guard_bytes": GUARD,
             "available_memory": result["memory"], "arc": result["arcsize"],
+            "available_memory_windows": windows,
+            "restore_execution_authorized": False,
             "coverage": "Reported samples only; not continuous durations, actual restore preflight, "
                         "OOM, swap or per-process attribution. ARC size is not application memory pressure."}
 
