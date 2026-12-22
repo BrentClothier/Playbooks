@@ -302,7 +302,7 @@ def journal():
     return journal_review(output, time.time())
 
 
-def env_digest(root, name, rows):
+def env_bytes(root, name, rows):
     if root not in (APPDATA, REPLICA) or name not in ("romm.env", "database.env"):
         raise ValueError("Unreviewed env path")
     before = mounted_dataset(root, rows)
@@ -327,9 +327,13 @@ def env_digest(root, name, rows):
             identity = lambda f: (f.st_dev, f.st_ino, f.st_size, f.st_mtime_ns, f.st_ctime_ns)
             if len(data) != st.st_size or identity(st) != identity(after) or identity(st) != identity(current):
                 raise ValueError("Private file changed")
-            return hashlib.sha256(data).digest()
+            return data
     finally:
         os.close(directory)
+
+
+def env_digest(root, name, rows):
+    return hashlib.sha256(env_bytes(root, name, rows)).digest()
 
 
 def config_comparison():
@@ -378,10 +382,300 @@ def inspect_all():
     return result
 
 
+
+# Explicit owner-only configuration capture. The default diagnostic remains
+# read-only. No raw configuration or secret-bearing digest is sent to stdout.
+RECOVERY_ROOT = Path("/mnt/Backup/system")
+RECOVERY_PARENT = RECOVERY_ROOT / "romm-config-recovery"
+SERVICE_FILES = {"romm": "romm.env", "romm-db": "database.env"}
+SERVICE_REFS = {"romm": "rommapp/romm:latest", "romm-db": "mariadb:13.0"}
+REQUIRED_KEYS = {
+    "romm": {"DB_NAME", "DB_USER", "DB_PASSWD", "ROMM_AUTH_SECRET_KEY"},
+    "romm-db": {"MARIADB_ROOT_PASSWORD", "MARIADB_DATABASE", "MARIADB_USER",
+                "MARIADB_PASSWORD"},
+}
+ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def canonical_ref(ref):
+    if not isinstance(ref, str):
+        raise ValueError("Unexpected image reference")
+    return ref.removeprefix("docker.io/").removeprefix("index.docker.io/").removeprefix("library/")
+
+
+def raw_env(data):
+    """Only the fixed raw KEY=value format, no sourcing or interpolation."""
+    if not isinstance(data, bytes) or b"\x00" in data or b"\r" in data:
+        raise ValueError("Unsupported raw env encoding")
+    values = {}
+    for line in data.decode("utf-8").split("\n"):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        if not sep or not ENV_KEY.fullmatch(key) or key in values:
+            raise ValueError("Unsupported raw env entry")
+        values[key] = value
+    return values
+
+
+def runtime_env(entries):
+    if not isinstance(entries, list) or len(entries) > 1024:
+        raise ValueError("Unexpected environment inventory")
+    values = {}
+    for entry in entries:
+        if not isinstance(entry, str):
+            raise ValueError("Unexpected environment entry")
+        key, sep, value = entry.partition("=")
+        if not sep or not ENV_KEY.fullmatch(key) or key in values:
+            raise ValueError("Ambiguous effective environment")
+        values[key] = value
+    return values
+
+
+def expected_env(service, config, data):
+    # Support only the already reviewed absolute private raw env_file form.
+    expected = str(APPDATA / "private" / SERVICE_FILES[service])
+    files = config.get("env_file")
+    if not isinstance(files, list) or len(files) != 1 or not isinstance(files[0], dict):
+        raise ValueError("Unreviewed env_file definition")
+    entry = files[0]
+    if (set(entry) - {"path", "format", "required"} or entry.get("path") != expected
+            or entry.get("format") != "raw" or entry.get("required", True) is not True):
+        raise ValueError("Unreviewed env_file definition")
+    values = raw_env(data)
+    overrides = config.get("environment", {})
+    if not isinstance(overrides, dict):
+        raise ValueError("Unreviewed environment definition")
+    for key, value in overrides.items():
+        if (not ENV_KEY.fullmatch(key) or not isinstance(value, str)
+                or "$" in value or "\x00" in value):
+            raise ValueError("Unreviewed environment override")
+        values[key] = value
+    if any(not values.get(key) for key in REQUIRED_KEYS[service]):
+        raise ValueError("Required recovery setting absent")
+    return values
+
+
+def read_private_compose():
+    rows = json.loads(capture(["/usr/bin/midclt", "call", "app.query",
+        '[["id","=","romm"]]',
+        '{"limit":2,"extra":{"retrieve_config":true,"include_app_schema":false}}']))
+    if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+            or rows[0].get("id") != "romm" or rows[0].get("custom_app") is not True
+            or rows[0].get("state") != "RUNNING"):
+        raise ValueError("Expected running native custom app")
+    config = rows[0].get("config")
+    services = config.get("services") if isinstance(config, dict) else None
+    if not isinstance(services, dict) or set(services) != set(SERVICE_FILES):
+        raise ValueError("Unexpected private Compose service layout")
+    if any(key in config for key in ("include", "volumes", "configs", "secrets")):
+        raise ValueError("Unreviewed external Compose dependencies")
+    for service in services.values():
+        if (not isinstance(service, dict) or any(k in service for k in
+                ("build", "extends", "volumes_from", "configs", "secrets", "develop"))):
+            raise ValueError("Unreviewed Compose dependency")
+    return config
+
+
+def retained_image_pin(service, configured, image_id, info):
+    ref = canonical_ref(configured)
+    base = SERVICE_REFS[service]
+    if not DIGEST.fullmatch(image_id) or not isinstance(info, dict):
+        raise ValueError("Unverified image identity")
+    if (info.get("id") != image_id or info.get("os") != "linux"
+            or info.get("architecture") != "amd64"):
+        raise ValueError("Unverified image platform")
+    prefix = base.split(":")[0] + "@"
+    refs = info.get("digests")
+    if not isinstance(refs, list) or len(refs) > 32:
+        raise ValueError("Unverified retained digests")
+    digests = {r[len(prefix):] for raw in refs for r in [canonical_ref(raw)]
+               if r.startswith(prefix) and DIGEST.fullmatch(r[len(prefix):])}
+    if ref == base and len(digests) == 1:
+        digest = next(iter(digests))
+    elif ref.startswith(base + "@") and ref[len(base) + 1:] in digests:
+        digest = ref[len(base) + 1:]
+    else:
+        raise ValueError("Unverified exact running image reference")
+    return base + "@" + digest
+
+
+def collect_service(service, config, data):
+    ids = capture(DOCKER + ["ps", "-q", "--no-trunc", "--filter",
+                  "label=com.docker.compose.project=ix-romm",
+                  "--filter", "label=com.docker.compose.service=" + service]).splitlines()
+    if len(ids) != 1 or not HEX.fullmatch(ids[0]):
+        raise ValueError("Expected one exact running service")
+    cid = ids[0]
+    fields = capture(DOCKER + ["inspect", "--format",
+        '{{.Id}} {{index .Config.Labels "com.docker.compose.project"}} '
+        '{{index .Config.Labels "com.docker.compose.service"}} {{.State.Running}} '
+        '{{.Image}} {{.Config.Image}}', cid]).split()
+    if len(fields) != 6 or fields[:4] != [cid, "ix-romm", service, "true"]:
+        raise ValueError("Runtime service identity mismatch")
+    image_id, configured = fields[4:]
+    if canonical_ref(config.get("image")) != canonical_ref(configured):
+        raise ValueError("Private Compose image does not match runtime reference")
+    info = json.loads(capture(DOCKER + ["image", "inspect", "--format",
+        '{"id":{{json .Id}},"os":{{json .Os}},"architecture":{{json .Architecture}},'
+        '"digests":{{json .RepoDigests}}}', image_id]))
+    pin = retained_image_pin(service, configured, image_id, info)
+    if service == "romm-db":
+        mounts = json.loads(capture(DOCKER + ["inspect", "--format", "{{json .Mounts}}", cid]))
+        if (not isinstance(mounts, list) or len(mounts) != 1
+                or (mounts[0].get("Type"), mounts[0].get("Source"), mounts[0].get("Destination"))
+                   != ("bind", str(APPDATA / "database"), "/var/lib/mysql")):
+            raise ValueError("Unexpected database mount")
+    actual = runtime_env(json.loads(capture(DOCKER + ["inspect", "--format",
+                                                      "{{json .Config.Env}}", cid])))
+    expected = expected_env(service, config, data)
+    if any(actual.get(key) != value for key, value in expected.items()):
+        raise ValueError("Effective environment differs from recovery configuration")
+    # Image-provided environment defaults are not separately exported.
+    return {"container_id": cid, "image_config_id": image_id, "configured_reference": configured,
+            "retained_pin": pin}
+
+
+def collect_config():
+    layout = runtime()
+    rows = mount_rows()
+    source, replica = (mounted_dataset(p, rows) for p in (APPDATA, REPLICA))
+    if source[1] == replica[1]:
+        raise ValueError("Expected independent source and replica")
+    config = read_private_compose()
+    files = {name: env_bytes(APPDATA, name, rows) for name in SERVICE_FILES.values()}
+    if any(env_bytes(REPLICA, name, rows) != data for name, data in files.items()):
+        raise ValueError("Private env replica differs")
+    identities = {service: collect_service(service, config["services"][service], files[name])
+                  for service, name in SERVICE_FILES.items()}
+    if identities["romm"]["container_id"] != layout[0]:
+        raise ValueError("RomM identity changed")
+    # Recheck source configuration, replica, service identity and effective
+    # values before publication; no claim of cross-service quiescence.
+    after = mount_rows()
+    if (runtime() != layout or read_private_compose() != config
+            or (mounted_dataset(APPDATA, after), mounted_dataset(REPLICA, after)) != (source, replica)
+            or any(env_bytes(p, name, after) != data for name, data in files.items()
+                   for p in (APPDATA, REPLICA))
+            or any(collect_service(service, config["services"][service], files[name]) != identities[service]
+                   for service, name in SERVICE_FILES.items())):
+        raise ValueError("Recovery inputs changed during capture")
+    return config, files, identities
+
+
+def json_bytes(value):
+    return (json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
+def bundle_payload(config, files, identities):
+    # Preserve the original exactly as structured API data; the derived
+    # candidate changes only image references. It is NOT a tested restore.
+    pinned = json.loads(json_bytes(config))
+    for service, row in identities.items():
+        pinned["services"][service]["image"] = row["retained_pin"]
+    return {"compose-original.json": json_bytes(config), "compose-pinned.json": json_bytes(pinned),
+            "runtime-images.json": json_bytes(identities), **files}
+
+
+def private_directory(path, device, mode_private=True):
+    st = canonical_dir(path)
+    if (st.st_dev != device or st.st_uid != 0 or st.st_mode & 0o022
+            or (mode_private and (stat.S_IMODE(st.st_mode) != 0o700))):
+        raise ValueError("Unsafe recovery directory")
+    return st
+
+
+def publish_bundle(payload):
+    """Create a new private local backup bundle; no overwrite or cleanup."""
+    import tempfile
+    roots = mount_rows()
+    mount = mounted_dataset(RECOVERY_ROOT, roots)
+    private_directory(RECOVERY_ROOT, mount[1], mode_private=False)
+    for parent in RECOVERY_ROOT.parents:
+        st = canonical_dir(parent)
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            raise ValueError("Unsafe backup ancestor")
+    RECOVERY_PARENT.mkdir(mode=0o700, exist_ok=True)
+    private_directory(RECOVERY_PARENT, mount[1])
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    directory = Path(tempfile.mkdtemp(prefix=stamp + "-", dir=RECOVERY_PARENT))
+    private_directory(directory, mount[1])
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    dirfd = os.open(directory, flags)
+    try:
+        if os.fstat(dirfd).st_dev != mount[1] or mounted_dataset(RECOVERY_ROOT, mount_rows()) != mount:
+            raise ValueError("Backup mount changed")
+
+        def write(name, data):
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dirfd)
+            with os.fdopen(fd, "wb") as out:
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)
+            with os.fdopen(fd, "rb") as inp:
+                st = os.fstat(inp.fileno())
+                if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_dev != mount[1]
+                        or stat.S_IMODE(st.st_mode) != 0o600 or st.st_nlink != 1
+                        or inp.read(len(data) + 1) != data):
+                    raise ValueError("Private recovery file verification failed")
+
+        for name, data in payload.items():
+            write(name, data)
+        os.fsync(dirfd)
+        if mounted_dataset(RECOVERY_ROOT, mount_rows()) != mount:
+            raise ValueError("Backup mount changed")
+        # Manifest contains private content hashes; keep it private too.
+        # Its presence indicates completed local read-back, not an app restore.
+        manifest = {"schema": 1, "operation": "romm-private-config-capture",
+                    "captured_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "files": {name: {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                              for name, data in payload.items()},
+                    "full_application_restore_verified": False}
+        write("manifest.json", json_bytes(manifest))
+        os.fsync(dirfd)
+        for path in (RECOVERY_PARENT, RECOVERY_ROOT):
+            fd = os.open(path, flags)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        return directory.name
+    finally:
+        os.close(dirfd)
+
+
+def capture_configuration():
+    config, files, identities = collect_config()
+    bundle = publish_bundle(bundle_payload(config, files, identities))
+    return {"operation": "romm-private-config-capture", "passed": True,
+            "private_bundle": bundle, "source_replica_env_equal": True,
+            "configured_env_matches_runtime": True,
+            "compose_original_and_pinned_candidate_saved": True,
+            "running_image_pins": {name: row["retained_pin"] for name, row in identities.items()},
+            "private_bundle_readback_verified": True, "compose_restore_tested": False,
+            "full_application_restore_verified": False, "execution_ready": False,
+            "coverage": "Private local independent copy of original structured Compose, two env files and exact "
+                        "retained running image references. No image blobs, database restore, external "
+                        "provider recovery or full application test. No deployment or update authority."}
+
+
 def main():
-    if os.geteuid() != 0 or len(sys.argv) != 1:
-        print(json.dumps({"diagnostic_completed": False, "error": "Owner root invocation only"}))
+    os.umask(0o077)
+    if os.geteuid() != 0 or sys.argv[1:] not in ([], ["capture-config"]):
+        print(json.dumps({"passed": False, "error": "Owner root invocation only"}))
         return 2
+    if sys.argv[1:] == ["capture-config"]:
+        try:
+            result = capture_configuration()
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError,
+                subprocess.SubprocessError, TimeoutError):
+            result = {"operation": "romm-private-config-capture", "passed": False,
+                      "error": "Recovery capture blocked; inspect locally. No raw config printed.",
+                      "execution_ready": False}
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result["passed"] else 1
     result = inspect_all()
     print(json.dumps(result, sort_keys=True))
     return 0 if result["diagnostic_completed"] else 1
