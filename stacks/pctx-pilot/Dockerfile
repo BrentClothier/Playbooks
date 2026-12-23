@@ -27,9 +27,9 @@ with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
 PY
 # Match the deployed HomeLab framework's major-version range; CI reports exact
 # installed versions. This pilot is not a fully locked production build.
-RUN pip install --no-cache-dir 'fastmcp>=4,<5'
+RUN pip install --no-cache-dir 'fastmcp>=4,<5' 'websockets>=15,<16' 'httpx>=0.28,<1'
 WORKDIR /pilot
-COPY fixture.py smoke.py pctx.json ./
+COPY fixture.py smoke.py pctx.json diagnostics.py diagnostic_fixture.py diagnostic_smoke.py pctx-diagnostics.json ./
 ENV HOME=/tmp/pctx-home PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 USER 10001:10001
 CMD ["python", "/pilot/smoke.py"]
