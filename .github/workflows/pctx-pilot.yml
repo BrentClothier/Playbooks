@@ -1,0 +1,36 @@
+name: PCTX isolated compatibility pilot
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'stacks/pctx-pilot/**'
+      - '.github/workflows/pctx-pilot.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'stacks/pctx-pilot/**'
+      - '.github/workflows/pctx-pilot.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build verified upstream release with synthetic fixture
+        run: |
+          set -euo pipefail
+          docker pull python:3.13-slim
+          base="$(docker image inspect --format '{{index .RepoDigests 0}}' python:3.13-slim)"
+          echo "Base: $base"
+          docker build --build-arg "PYTHON_BASE=$base" -t pctx-pilot:ci stacks/pctx-pilot
+      - name: Exercise Code Mode without host or network access
+        run: |
+          timeout 180s docker run --rm --init --network none --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,size=256m --cap-drop ALL \
+            --security-opt no-new-privileges --memory 2g --cpus 2 --pids-limit 128 \
+            pctx-pilot:ci
