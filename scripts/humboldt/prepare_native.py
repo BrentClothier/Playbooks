@@ -86,8 +86,9 @@ def render(v):
             and db["environment"]["HUMBOLDT_INGEST_PASSWORD"] == v["HUMBOLDT_INGEST_PASSWORD"]
             and db["environment"]["HUMBOLDT_READER_PASSWORD"] == v["HUMBOLDT_READER_PASSWORD"])
     require(api["environment"] == {
-        "DATABASE_HOST": "db", "DATABASE_PORT": "5432", "DATABASE_NAME": "humboldt",
-        "DATABASE_USER": "humboldt_reader", "DATABASE_PASSWORD": v["HUMBOLDT_READER_PASSWORD"]})
+        "RESEARCH_DB_PASSWORD": v["HUMBOLDT_READER_PASSWORD"]})
+    require(api["entrypoint"] == ["python", "-m", "uvicorn", "humboldt_etl.research_api:app",
+                                 "--host", "0.0.0.0", "--port", "8780"])
     for service in (db, api):
         require(not service.get("privileged") and set(service["networks"]) == {"backend"})
     # Let the TrueNAS application manager supply the Compose project name.
