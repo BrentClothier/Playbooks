@@ -1,7 +1,10 @@
 """Authenticated host readiness, distinct from GPU/workload readiness."""
+import errno
+import ipaddress
 import json
 import os
 import re
+import socket
 import subprocess
 import time
 
@@ -124,3 +127,128 @@ def wake_main():
                       request_outcome="not_requested", outcome="readiness_unverified")
     print(json.dumps(result, sort_keys=True))
     return 0 if result["host_ready"] else 1
+
+
+# Phase 2: observed shutdown, never physical power-off proof.
+SHUTDOWN_WAIT_SECONDS = 60
+SHUTDOWN_MISSES = 3
+SSH_CONNECT_SECONDS = 3
+
+
+def ssh_endpoint_unreachable(host, timeout):
+    """A fixed TCP/22 observation, not authentication or power telemetry."""
+    try:
+        with socket.create_connection((host, 22), timeout=timeout):
+            return False
+    except (TimeoutError, ConnectionRefusedError):
+        return True
+    except OSError as exc:
+        # An unanswered LAN neighbor can report EHOSTUNREACH. A broken
+        # local route, DNS, permission or other diagnostic error is unknown.
+        return True if exc.errno == errno.EHOSTUNREACH else None
+
+
+def wait_shutdown(connection, previous_boot):
+    # Require three consecutive TCP failures separated by the polling interval.
+    # An open endpoint with a failed authentication or malformed status is
+    # not evidence of disappearance. A new boot is an explicit conflict.
+    deadline = time.monotonic() + SHUTDOWN_WAIT_SECONDS
+    misses = 0
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(POLL_SECONDS, remaining))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        unreachable = ssh_endpoint_unreachable(connection[0],
+                                              min(SSH_CONNECT_SECONDS, remaining))
+        if unreachable is True:
+            misses += 1
+            if misses >= SHUTDOWN_MISSES and time.monotonic() <= deadline:
+                return True, None, "shutdown_acknowledged_ssh_unreachable"
+            continue
+        misses = 0
+        remaining = deadline - time.monotonic()
+        if unreachable is False and remaining > 0:
+            sample = probe(connection, timeout=min(15, remaining))
+            if sample is not None and sample["boot_id"] != previous_boot:
+                return False, sample, "different_boot_observed"
+    return False, None, "shutdown_observation_unverified"
+
+
+def shutdown_result(sample=None):
+    result = public(sample)
+    result.update(operation="shutdown", accepted=False, host_acknowledged=None,
+                  shutdown_requested=False, status_preflight_verified=False,
+                  request_outcome="not_requested", shutdown_observed=False,
+                  ssh_unreachable=None, physical_off_verified=False,
+                  outcome="shutdown_preflight_unverified",
+                  coverage="Authenticated pre-shutdown status, host acknowledgement "
+                           "and bounded TCP/22 observations only; no physical-off proof.")
+    return result
+
+
+def shutdown(env):
+    result = shutdown_result()
+    op, host, pin, private = settings(env)
+    connection = connection_settings(env, "HOMELAB_STATUS")
+    # The two credentials must identify the same literal LAN IPv4 endpoint,
+    # but remain distinct keys. No DNS ambiguity or additional scan targets.
+    if (op != "shutdown" or connection[:2] != (host, pin)
+            or private == connection[2]):
+        raise ValueError("Shutdown/status identity mismatch")
+    address = ipaddress.IPv4Address(host)
+    if not address.is_private or address.is_loopback or address.is_unspecified:
+        raise ValueError("Expected fixed private LAN IPv4 endpoint")
+    first = probe(connection)
+    if first is None or first["system_state"] not in {"running", "degraded"}:
+        return result
+    result["status_preflight_verified"] = True
+    # No overlapping status SSH session while the host checks logind.
+    result["shutdown_requested"] = True
+    try:
+        request = run(env, "shutdown")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        request = {"accepted": False, "host_acknowledged": None,
+                   "outcome": "outcome_unknown"}
+    result.update(accepted=request["accepted"],
+                  host_acknowledged=request["host_acknowledged"],
+                  request_outcome=request["outcome"], outcome=request["outcome"])
+    if "blocker" in request:
+        result["blocker"] = request["blocker"]
+    if request["host_acknowledged"] is not True:
+        if result["outcome"] != "blocked":
+            result["next_step"] = "Verify actual power state before retrying."
+        return result
+    # A valid affirmative response survives a nonzero SSH exit, but no
+    # success is possible without a separate bounded disappearance check.
+    try:
+        observed, sample, outcome = wait_shutdown(connection, first["boot_id"])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        observed, sample, outcome = False, None, "shutdown_observation_unverified"
+    evidence = public(sample)
+    for key in ("power_state", "state_verified", "system_state", "host_ready"):
+        result[key] = evidence[key]
+    result.update(shutdown_observed=observed,
+                  ssh_unreachable=True if observed else None, outcome=outcome,
+                  next_step=("Physical power-off remains unverified; "
+                             "verify independently before any retry."))
+    return result
+
+
+def shutdown_main():
+    flag = os.environ.get("HOMELAB_SHUTDOWN_VERIFY", "false")
+    if flag == "false":
+        return main("shutdown")
+    try:
+        if flag != "true":
+            raise ValueError("Invalid shutdown verification gate")
+        result = shutdown(os.environ)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        result = shutdown_result()
+    print(json.dumps(result, sort_keys=True))
+    # Success means acknowledged shutdown + observed SSH disappearance,
+    # not verified physical off. Unknown acknowledgement never passes.
+    return 0 if result["shutdown_observed"] else 1
