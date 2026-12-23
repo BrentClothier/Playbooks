@@ -139,6 +139,11 @@ class PreparationTests(unittest.TestCase):
             run.return_value.stdout = json.dumps(model).encode()
             with self.assertRaises(ValueError):
                 prep.render(v)
+            old_api = copy.deepcopy(good)
+            old_api["services"]["api"]["entrypoint"][3] = "humboldt_etl.api:app"
+            run.return_value.stdout = json.dumps(old_api).encode()
+            with self.assertRaises(ValueError):
+                prep.render(v)
             good["services"]["api"]["environment"]["RESEARCH_DB_PASSWORD"] = v["HUMBOLDT_ADMIN_PASSWORD"]
             run.return_value.stdout = json.dumps(good).encode()
             with self.assertRaises(ValueError):
