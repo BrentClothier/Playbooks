@@ -1,0 +1,71 @@
+"""CI-only external client for the actual two release-candidate images."""
+import asyncio
+import json
+import os
+import socket
+import re
+
+import httpx
+from fastmcp import Client
+from fastmcp.client.transports import StreamableHttpTransport
+
+URL = "http://pctx:18081/mcp"
+
+def text(result):
+    return "\n".join(part.text for part in result.content if part.type == "text")
+
+async def main():
+    # From a separate container, the raw PCTX socket must not be reachable.
+    try:
+        sock = socket.create_connection(("pctx", 18080), timeout=2)
+    except OSError:
+        pass
+    else:
+        sock.close()
+        raise AssertionError("Raw PCTX exposed on the execution network")
+    token = os.environ["PCTX_INGRESS_TOKEN"]
+    async with httpx.AsyncClient(timeout=5, trust_env=False) as http:
+        for headers in ({}, {"Authorization": "Bearer invalid"},
+                        {"Authorization": "Bearer " + os.environ["DIAGNOSTICS_BEARER_TOKEN"]}):
+            r = await http.post(URL, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                                headers=headers)
+            assert r.status_code == 401
+        r = await http.post(URL, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                            headers=[("Authorization", "Bearer " + token),
+                                     ("Authorization", "Bearer invalid")])
+        assert r.status_code == 401
+    transport = StreamableHttpTransport(URL, headers={"Authorization": "Bearer " + token})
+    async with Client(transport, timeout=100) as client:
+        assert {tool.name for tool in await client.list_tools()} == {
+            "list_functions", "get_function_details", "execute_typescript"}
+        listing = text(await client.call_tool("list_functions", {}))
+        assert all(name in listing for name in ("pools", "apps", "alerts"))
+        details = text(await client.call_tool("get_function_details", {"functions": ["Diagnostics.pools"]}))
+        assert "pools" in details
+        for name, args in (
+            ("execute_bash", {"command": "true"}),
+            ("get_function_details", {"functions": ["Diagnostics.app_stop"]}),
+            ("execute_typescript", {"code": "x" * 16385}),
+        ):
+            result = await client.call_tool(name, args, raise_on_error=False)
+            assert result.is_error, name
+        output = text(await client.call_tool("execute_typescript", {"code": """
+async function run() {
+    const p = await Diagnostics.pools();
+    const a = await Diagnostics.apps();
+    const t = await Diagnostics.alerts();
+    return {
+        passed: JSON.stringify(p).includes("fixture-pool") &&
+                JSON.stringify(a).includes("fixture-app") &&
+                JSON.stringify(t).includes("FixtureAlert"),
+        leaked: [p,a,t].some(x => JSON.stringify(x).includes("DO_NOT_RETURN_FIXTURE"))
+    };
+}
+"""}))
+        assert "Code Executed Successfully: true" in output, output[:1000]
+        match = re.search(r"# Return Value\s*```json\s*(.*?)\s*```", output, re.S)
+        assert match and json.loads(match.group(1)) == {"passed": True, "leaked": False}
+    print("Release images: authenticated ingress, denied calls, raw port isolation and batched diagnostics passed")
+
+if __name__ == "__main__":
+    asyncio.run(asyncio.wait_for(main(), timeout=150))
