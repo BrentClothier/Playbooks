@@ -90,3 +90,64 @@ TLS handshake, PCTX sandbox escape testing, or end-to-end tunnel security.
 PCTX's own inbound authorization, egress isolation, output/concurrency
 limits, separate production image and deployment configuration remain
 required before deployment. No new permission or runtime change here.
+
+## Separate release-candidate images and native Compose
+
+The release workflow builds two targets from the same reviewed Dockerfile:
+`ghcr.io/brentclothier/homelab-diagnostics` and
+`ghcr.io/brentclothier/homelab-pctx`. It tests the exact images again in
+disposable CI before publication on main and reports immutable digests.
+Use the verified digest references, not floating tags. Major tested
+Python packages and the PCTX release archive are pinned; the full
+transitive dependency lock, SBOM and independent vulnerability review
+are still required for a production security assessment.
+
+The new compose.production.yml is for a separate pilot app, NOT a
+replacement for homelab-mcp. No tunnel is included. Neither service
+publishes a host port or mounts host data. PCTX attaches only to a
+dedicated internal execution network. The diagnostics service also
+attaches to a separate bridge for the fixed verified-TLS NAS read
+connection. Do not join either service to the administrative app's
+network. The internal network is a design control, not proof of actual
+host/firewall isolation; verify host/LAN/Internet and other app
+reachability on TrueNAS before connecting live services. The diagnostic
+bridge does not itself restrict outbound traffic to one IP.
+
+PCTX listens only on 127.0.0.1:18080 within its container. A separate
+FastMCP gateway process listens on 18081 and registers only three
+Code Mode tools. It requires its own bearer on all HTTP requests and
+rejects extra discovery targets. It uses a fixed loopback upstream,
+permits one gateway tool invocation at a time, limits code to 16 KiB
+and returned text to 64 KiB, and applies a 100-second outer deadline.
+These limits apply after request/response decoding; they are not hard
+wire-size or memory guarantees, and timeout/cancellation does not prove
+an upstream execution stopped. The two processes share a container and
+UID, so distinct process environments are not a privilege boundary.
+The Docker CPU/memory/PID caps are starting test values, not measured
+production requirements. Healthchecks establish TCP listening only.
+
+Use distinct privately generated bearer tokens for gateway ingress
+(PCTX_INGRESS_TOKEN) and the PCTX-to-diagnostics connection
+(DIAGNOSTICS_BEARER_TOKEN); neither is a TrueNAS key or tunnel secret.
+The read-only NAS credential is held only by diagnostics, not PCTX.
+All settings are owner-provisioned. Resolve the reviewed Compose file
+privately with the immutable references and distinct secrets; do not
+commit or print the rendered configuration. Keep private recovery
+copies. Never copy the administrative MCP environment. Deployment
+requires verifying effective non-admin API permissions, certificate
+trust, actual network boundaries, ingress access, and the intended
+NVMe backup scope. Do not reuse the existing tunnel identity. Confirm
+the new connector's ability to pass the required authenticated header
+(or review a dedicated authenticated transport design) before adding a
+new tunnel. Do not weaken the bearer gate to obtain connectivity.
+
+Release CI exercises the actual separate images using a mounted
+synthetic fixture, both networks internal, no NAS connectivity,
+no published ports, and no real secrets. It checks the rendered
+production Compose boundary, inaccessible raw PCTX port from a peer
+container, unauthorized/duplicate/incorrect bearer rejection, denied
+tool and detail requests, code/result limits, and a three-tool batch.
+These are compatibility and targeted boundary tests, not exhaustive
+sandbox or network penetration tests. TrueNAS deployment, the distinct
+private connector, and live workload benchmarking remain separate
+owner-reviewed milestones.

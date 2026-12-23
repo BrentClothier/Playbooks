@@ -1,8 +1,20 @@
 # Synthetic CI pilot only. Not the production HomeLab PCTX image.
 ARG PYTHON_BASE=python:3.13-slim
-FROM ${PYTHON_BASE}
+FROM ${PYTHON_BASE} AS common
 LABEL org.opencontainers.image.source="https://github.com/BrentClothier/Playbooks"
-LABEL org.opencontainers.image.description="Isolated PCTX compatibility pilot; no real MCP connections"
+
+RUN pip install --no-cache-dir 'fastmcp==4.2.11' 'mcp==2.4.1' 'websockets==15.0.1' 'httpx>=0.28,<1'
+WORKDIR /pilot
+COPY diagnostics.py ./
+ENV HOME=/tmp/pctx-home PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+
+FROM common AS diagnostics
+LABEL org.opencontainers.image.description="Restricted HomeLab diagnostic MCP"
+USER 10001:10001
+CMD ["python", "/pilot/diagnostics.py"]
+
+FROM common AS pctx
+LABEL org.opencontainers.image.description="Authenticated HomeLab PCTX gateway"
 # Exact official Linux x86_64 release asset and published SHA-256.
 RUN python - <<'PY'
 import hashlib
@@ -25,11 +37,11 @@ with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
         target.write_bytes(source.read())
     target.chmod(0o755)
 PY
-# Match the deployed HomeLab framework's major-version range; CI reports exact
-# installed versions. This pilot is not a fully locked production build.
-RUN pip install --no-cache-dir 'fastmcp>=4,<5' 'websockets>=15,<16' 'httpx>=0.28,<1'
-WORKDIR /pilot
-COPY fixture.py smoke.py pctx.json diagnostics.py diagnostic_fixture.py diagnostic_smoke.py pctx-diagnostics.json ./
-ENV HOME=/tmp/pctx-home PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+COPY gateway.py run_gateway.py pctx-production.json ./
 USER 10001:10001
+CMD ["python", "/pilot/run_gateway.py"]
+
+FROM pctx AS pilot
+LABEL org.opencontainers.image.description="Isolated PCTX compatibility pilot; no real MCP connections"
+COPY fixture.py smoke.py pctx.json diagnostic_fixture.py diagnostic_smoke.py pctx-diagnostics.json ./
 CMD ["python", "/pilot/smoke.py"]

@@ -1,0 +1,54 @@
+# Candidate for a NEW isolated pilot app. Never replace the active MCP stack.
+services:
+  diagnostics:
+    image: ${HOMELAB_DIAGNOSTICS_IMAGE:?approved digest required}
+    restart: unless-stopped
+    init: true
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=64m"]
+    mem_limit: 512m
+    cpus: 1
+    pids_limit: 64
+    environment:
+      DIAGNOSTICS_TRUENAS_URL: ${DIAGNOSTICS_TRUENAS_URL:?private verified origin required}
+      DIAGNOSTICS_TRUENAS_USERNAME: ${DIAGNOSTICS_TRUENAS_USERNAME:?dedicated reader required}
+      DIAGNOSTICS_TRUENAS_API_KEY: ${DIAGNOSTICS_TRUENAS_API_KEY:?private read-only key required}
+      DIAGNOSTICS_BEARER_TOKEN: ${DIAGNOSTICS_BEARER_TOKEN:?distinct private token required}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1',18000),2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    networks: [execution, nas_read]
+  pctx:
+    image: ${HOMELAB_PCTX_IMAGE:?approved digest required}
+    restart: unless-stopped
+    init: true
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=256m"]
+    mem_limit: 2g
+    cpus: 2
+    pids_limit: 128
+    environment:
+      DIAGNOSTICS_BEARER_TOKEN: ${DIAGNOSTICS_BEARER_TOKEN:?distinct private token required}
+      PCTX_INGRESS_TOKEN: ${PCTX_INGRESS_TOKEN:?distinct private ingress token required}
+    depends_on:
+      diagnostics:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1',18081),2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    networks: [execution]
+networks:
+  execution:
+    internal: true
+  nas_read:
+    driver: bridge

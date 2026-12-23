@@ -1,0 +1,60 @@
+name: PCTX release candidate
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'stacks/pctx-pilot/**'
+      - '.github/workflows/pctx-release.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'stacks/pctx-pilot/**'
+      - '.github/workflows/pctx-release.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test actual release candidate images
+        run: bash stacks/pctx-pilot/release-ci.sh
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test exact images to publish
+        run: bash stacks/pctx-pilot/release-ci.sh
+      - name: Publish tested images and verify digests
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          for component in diagnostics pctx; do
+            repo="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/homelab-$component"
+            ref="$repo:$GITHUB_SHA"
+            docker tag "homelab-$component:ci" "$ref"
+            log="$(mktemp)"
+            docker push "$ref" | tee "$log"
+            digest="$(sed -nE 's/.*digest: (sha256:[a-f0-9]{64}).*/\1/p' "$log" | tail -1)"
+            rm -f "$log"
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            docker pull "$repo@$digest"
+            test "$(docker image inspect --format '{{.Id}}' "homelab-$component:ci")" = "$(docker image inspect --format '{{.Id}}' "$repo@$digest")"
+            printf '%s\n' "$repo@$digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
