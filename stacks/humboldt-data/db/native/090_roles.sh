@@ -24,7 +24,7 @@ ALTER ROLE humboldt_research LOGIN PASSWORD :'reader_password';
 REVOKE ALL ON DATABASE humboldt FROM PUBLIC;
 GRANT CONNECT ON DATABASE humboldt TO humboldt_ingest, humboldt_research;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-GRANT USAGE ON SCHEMA public TO humboldt_ingest, humboldt_reader;
+GRANT USAGE ON SCHEMA public TO humboldt_ingest, humboldt_research;
 GRANT USAGE ON SCHEMA core, gov, gis, audit, raw, search TO humboldt_ingest;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA core, gov, gis, audit, raw, search
     TO humboldt_ingest;
