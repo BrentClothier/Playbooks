@@ -14,14 +14,26 @@ D2 = "sha256:" + "2" * 64
 
 
 def romm_recovery_fixture():
-    refs = {"romm": "rommapp/romm:latest", "romm-db": "mariadb:13.0"}
+    refs = {"romm": "rommapp/romm:latest@" + D1, "romm-db": "mariadb:13.0@" + D2}
+    # Independent fixture: do not derive expected paths from implementation.
+    appdata = "/mnt/NVMe/appdata/romm"
+    library = "/mnt/USB_Storage_Space/subvol-105-disk-1/data/apps/romm"
+    mounts = {
+        "romm": [("bind", appdata + "/resources", "/romm/resources"),
+                 ("bind", appdata + "/redis", "/redis-data"),
+                 ("bind", library, "/romm/library"),
+                 ("bind", library + "/assets", "/romm/assets"),
+                 ("bind", library + "/config", "/romm/config"),
+                 ("volume", None, "/romm")],
+        "romm-db": [("bind", appdata + "/database", "/var/lib/mysql")],
+    }
     return {"id": "romm", "custom_app": True, "state": "RUNNING",
             "active_workloads": {"container_details": [
                 {"service_name": service, "id": str(i + 1) * 64, "state": "running",
                  "image": ref, "volume_mounts": [
                      {"type": kind, "source": source or "/private/docker/volume",
                       "destination": dest}
-                     for kind, source, dest in rolling.ROMM_MOUNTS[service]]}
+                     for kind, source, dest in mounts[service]]}
                 for i, (service, ref) in enumerate(refs.items())]}}
 
 
@@ -29,11 +41,13 @@ class RommRecoveryTests(unittest.IsolatedAsyncioTestCase):
     def test_exact_layout_rejects_changed_missing_duplicate_and_extra_mounts(self):
         app = romm_recovery_fixture()
         rolling.romm_layout(app)
-        for change in ("source", "missing", "duplicate", "extra", "volume"):
+        for change in ("source", "old_sata", "missing", "duplicate", "extra", "volume"):
             changed = copy.deepcopy(app)
             mounts = changed["active_workloads"]["container_details"][0]["volume_mounts"]
             if change == "source":
                 mounts[0]["source"] = "/mnt/unreviewed"
+            elif change == "old_sata":
+                mounts[0]["source"] = "/mnt/USB_Storage_Space/appdata/romm/resources"
             elif change == "missing":
                 mounts.pop()
             elif change == "duplicate":
@@ -49,7 +63,7 @@ class RommRecoveryTests(unittest.IsolatedAsyncioTestCase):
         app = romm_recovery_fixture()
         with patch.object(rolling.tn, "_installed_app", AsyncMock(return_value=app)), \
              patch.object(rolling, "romm_roots", AsyncMock(return_value=True)), \
-             patch.object(rolling, "replication_evidence", AsyncMock(return_value=True)) as replica, \
+             patch.object(rolling, "romm_replication_evidence", AsyncMock(return_value=True)) as replica, \
              patch.object(rolling, "romm_archive_metadata", AsyncMock(return_value=True)), \
              patch.object(rolling, "romm_restore_metadata", AsyncMock(return_value=True)), \
              patch.object(rolling, "romm_private_metadata", AsyncMock(return_value=True)), \
@@ -57,7 +71,10 @@ class RommRecoveryTests(unittest.IsolatedAsyncioTestCase):
              patch.object(rolling, "romm_legacy_cron_metadata", AsyncMock(return_value=True)):
             result = await rolling.romm_recovery_preflight()
         self.assertTrue(all(result["checks"].values()))
-        replica.assert_awaited_once_with({"datasets": ("romm", *rolling.PROFILES["romm"]["datasets"])})
+        replica.assert_awaited_once_with()
+        self.assertEqual(result["expected_appdata_source"], "NVMe/appdata/romm")
+        self.assertEqual(result["expected_appdata_replica"], "Backup/NVMe-appdata/romm")
+        self.assertEqual(result["expected_replication_task"], 3)
         self.assertEqual(result["mount_classes"]["unclassified_volume"], ["/romm"])
         self.assertFalse(result["execution_ready"])
         self.assertFalse(result["volume_contents_classified"])
@@ -73,7 +90,7 @@ class RommRecoveryTests(unittest.IsolatedAsyncioTestCase):
         changed["active_workloads"]["container_details"][0]["id"] = "a" * 64
         with patch.object(rolling.tn, "_installed_app", AsyncMock(side_effect=[app, changed])), \
              patch.object(rolling, "romm_roots", AsyncMock(return_value=True)), \
-             patch.object(rolling, "replication_evidence", AsyncMock(return_value=False)), \
+             patch.object(rolling, "romm_replication_evidence", AsyncMock(return_value=False)), \
              patch.object(rolling, "romm_archive_metadata", AsyncMock(return_value=True)), \
              patch.object(rolling, "romm_restore_metadata", AsyncMock(return_value=True)), \
              patch.object(rolling, "romm_private_metadata", AsyncMock(side_effect=RuntimeError("private exception"))), \
@@ -86,6 +103,44 @@ class RommRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("RECENT_MATCHING_APPDATA_REPLICA_UNVERIFIED", result["blockers"])
         self.assertNotIn("private exception", str(result))
         self.assertFalse(result["execution_ready"])
+
+    async def test_replication_requires_current_nvme_task_and_all_four_matches(self):
+        snap = "auto-2026-12-24_04-15"
+        nvme = {"id": 3, "source_datasets": ["NVMe/appdata"],
+                "target_dataset": "Backup/NVMe-appdata", "enabled": True,
+                "recursive": True, "auto": True, "direction": "PUSH",
+                "transport": "LOCAL", "state": {"state": "FINISHED",
+                    "last_snapshot": "NVMe/appdata/qbittorrent@" + snap},
+                "job": {"state": "SUCCESS"}}
+        sata = dict(nvme, id=1, source_datasets=["USB_Storage_Space/appdata"],
+                    target_dataset="Backup/appdata", state={"state": "FINISHED",
+                        "last_snapshot": "USB_Storage_Space/appdata/romm@" + snap})
+        leaves = ["romm", "romm/database", "romm/resources", "romm/redis"]
+        expected = [("NVMe/appdata/" + leaf, "Backup/NVMe-appdata/" + leaf, snap)
+                    for leaf in leaves]
+        with patch.object(rolling.tn, "_read", AsyncMock(return_value=[sata, nvme])) as read, \
+             patch.object(rolling, "replicated_snapshot", AsyncMock(return_value=True)) as match:
+            self.assertTrue(await rolling.romm_replication_evidence())
+            read.assert_awaited_once_with("replication.query", [])
+            self.assertEqual([c.args for c in match.await_args_list], expected)
+            for missing in range(4):
+                match.reset_mock(side_effect=True)
+                match.side_effect = [i != missing for i in range(4)]
+                self.assertFalse(await rolling.romm_replication_evidence())
+        for tasks in ([sata], [dict(nvme, id=1)], [nvme, nvme],
+                      [dict(nvme, state=sata["state"])],
+                      [dict(nvme, job={"state": "RUNNING"})]):
+            with patch.object(rolling.tn, "_read", AsyncMock(return_value=tasks)), \
+                 patch.object(rolling, "replicated_snapshot", AsyncMock(return_value=True)) as match:
+                self.assertFalse(await rolling.romm_replication_evidence())
+                match.assert_not_awaited()
+
+    async def test_fixed_source_roots_include_parent(self):
+        with patch.object(rolling.tn, "_dataset_root_stat", AsyncMock()) as root:
+            self.assertTrue(await rolling.romm_roots())
+            self.assertEqual([c.args[0] for c in root.await_args_list],
+                             ["NVMe/appdata/romm" + suffix for suffix in
+                              ("", "/database", "/resources", "/redis")])
 
     async def test_private_metadata_is_fixed_and_requires_same_mount(self):
         base = "/mnt/" + rolling.ROMM_ROOT + "/private"
@@ -102,8 +157,13 @@ class RommRecoveryTests(unittest.IsolatedAsyncioTestCase):
              patch.object(rolling.tn, "_read", AsyncMock(side_effect=read)) as rpc:
             self.assertTrue(await rolling.romm_private_metadata(rolling.ROMM_ROOT))
             self.assertEqual(rpc.await_count, 3)
-            with self.assertRaises(ValueError):
-                await rolling.romm_private_metadata("arbitrary")
+            for path in ("arbitrary", "USB_Storage_Space/appdata/romm", "Backup/appdata/romm"):
+                with self.assertRaises(ValueError):
+                    await rolling.romm_private_metadata(path)
+            base = "/mnt/Backup/NVMe-appdata/romm/private"
+            self.assertTrue(await rolling.romm_private_metadata("Backup/NVMe-appdata/romm"))
+            self.assertEqual(rpc.await_count, 6)
+            base = "/mnt/NVMe/appdata/romm/private"
         with patch.object(rolling.tn, "_dataset_root_stat", AsyncMock(return_value={"stat": {"mount_id": 2}})), \
              patch.object(rolling.tn, "_read", AsyncMock(side_effect=read)):
             with self.assertRaises(ValueError):

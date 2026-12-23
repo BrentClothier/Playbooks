@@ -186,18 +186,20 @@ def runtime_refs(app, spec):
     return result
 
 
-async def replication_evidence(spec):
+async def replication_evidence(spec, *, source=PARENT, destination=BACKUP, task_id=None):
+    # Internal fixed profile roots only; no caller-provided paths or task IDs.
     rows = await tn._read("replication.query", [])
     if not isinstance(rows, list):
         return False
     matches = [r for r in rows if isinstance(r, dict)
-               and r.get("source_datasets") == [PARENT]
-               and r.get("target_dataset") == BACKUP]
+               and r.get("source_datasets") == [source]
+               and r.get("target_dataset") == destination]
     if len(matches) != 1:
         return False
     task = matches[0]
     state, job = task.get("state"), task.get("job")
-    if (task.get("enabled") is not True or task.get("recursive") is not True
+    if ((task_id is not None and task.get("id") != task_id)
+            or task.get("enabled") is not True or task.get("recursive") is not True
             or task.get("auto") is not True or task.get("direction") != "PUSH"
             or task.get("transport") != "LOCAL" or not isinstance(state, dict)
             or state.get("state") != "FINISHED"
@@ -208,11 +210,11 @@ async def replication_evidence(spec):
     if not isinstance(last, str) or last.count("@") != 1:
         return False
     ds, snap = last.split("@")
-    if (not ds.startswith(PARENT + "/") and ds != PARENT) or not re.fullmatch(
+    if (not ds.startswith(source + "/") and ds != source) or not re.fullmatch(
             r"auto-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}", snap):
         return False
     for leaf in spec["datasets"]:
-        if not await replicated_snapshot(PARENT + "/" + leaf, BACKUP + "/" + leaf, snap):
+        if not await replicated_snapshot(source + "/" + leaf, destination + "/" + leaf, snap):
             return False
     return True
 
@@ -332,7 +334,12 @@ async def preflight(profile):
     archive = await tn._db_archive_evidence(profile)
     restore = await tn._db_restore_evidence(profile)
     try:
-        replica = await replication_evidence(spec)
+        if profile == "romm":
+            # Never count retained pre-cutover SATA snapshots as live NVMe coverage.
+            romm_layout(app)
+            replica = await romm_replication_evidence()
+        else:
+            replica = await replication_evidence(spec)
     except (ValueError, RuntimeError, OSError):
         replica = False
     return {"profile": profile, "images": images,
@@ -790,7 +797,11 @@ async def finish(profile, plan_id, confirmation, functional_reviewed=False):
 
 
 # Fixed recovery inventory, not an update authorization or generic path reader.
-ROMM_ROOT = PARENT + "/romm"
+ROMM_SOURCE = "NVMe/appdata"
+ROMM_BACKUP = "Backup/NVMe-appdata"
+ROMM_ROOT = ROMM_SOURCE + "/romm"
+ROMM_REPLICA = ROMM_BACKUP + "/romm"
+ROMM_DATASETS = ("romm", "romm/database", "romm/resources", "romm/redis")
 ROMM_LEGACY = "USB_Storage_Space/subvol-105-disk-1"
 ROMM_LIBRARY = "/mnt/" + ROMM_LEGACY + "/data/apps/romm"
 ROMM_MOUNTS = {
@@ -827,14 +838,22 @@ def romm_layout(app):
 
 
 async def romm_roots():
-    for ds in (ROMM_ROOT, *(ROMM_ROOT + "/" + leaf for leaf in ("database", "resources", "redis"))):
-        await tn._dataset_root_stat(ds)
+    for leaf in ROMM_DATASETS:
+        await tn._dataset_root_stat(ROMM_SOURCE + "/" + leaf)
     return True
+
+
+async def romm_replication_evidence():
+    # Only the established local NVMe replication task; all four exact recent
+    # GUID/creation matches must exist, including the private-env parent.
+    return await replication_evidence({"datasets": ROMM_DATASETS},
+                                      source=ROMM_SOURCE, destination=ROMM_BACKUP,
+                                      task_id=3)
 
 
 async def romm_private_metadata(dataset):
     # Callers cannot choose paths. Only fixed, nonempty protected env metadata.
-    if dataset not in (ROMM_ROOT, BACKUP + "/romm"):
+    if dataset not in (ROMM_ROOT, ROMM_REPLICA):
         raise ValueError("Unexpected RomM dataset.")
     root = await tn._dataset_root_stat(dataset)
     mount_id = root["stat"].get("mount_id")
@@ -901,12 +920,11 @@ async def romm_recovery_preflight():
     except (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError):
         pass
     await check("source_dataset_roots", romm_roots())
-    await check("recent_matching_appdata_replica", replication_evidence(
-        {"datasets": ("romm", *PROFILES["romm"]["datasets"])}))
+    await check("recent_matching_appdata_replica", romm_replication_evidence())
     await check("fresh_logical_archive", romm_archive_metadata())
     await check("recent_isolated_restore_evidence", romm_restore_metadata())
     await check("private_env_source_metadata", romm_private_metadata(ROMM_ROOT))
-    await check("private_env_replica_metadata", romm_private_metadata(BACKUP + "/romm"))
+    await check("private_env_replica_metadata", romm_private_metadata(ROMM_REPLICA))
     await check("legacy_bind_directory_metadata", romm_legacy_metadata())
     await check("legacy_cron_schedule_metadata", romm_legacy_cron_metadata())
     try:
@@ -923,10 +941,12 @@ async def romm_recovery_preflight():
                               "legacy": ["/romm/library", "/romm/assets", "/romm/config"],
                               "unclassified_volume": ["/romm"]}
                              if checks["stable_exact_runtime_mounts"] is True else None,
+            "expected_appdata_source": ROMM_ROOT, "expected_appdata_replica": ROMM_REPLICA,
+            "expected_replication_task": 3,
             "legacy_copy_verified": False, "private_config_recovery_verified": False,
             "volume_contents_classified": False, "full_application_restore_verified": False,
             "execution_ready": False, "blockers": blockers,
-            "coverage": "Fixed runtime mount layout, dataset, logical archive, restore marker, replica and private env metadata only. No contents, copy scope, private configuration equality, quiescence or full recovery proof. Replica is local, not offsite. Owner review required; no write workflow."}
+            "coverage": "Fixed NVMe appdata and SATA legacy runtime layout; recent matching NVMe replica identities, logical archive, prior isolated database restore marker and protected env metadata only. Retained SATA appdata is not current coverage. Owner-side volume classification, legacy copy, private configuration and application smoke-test evidence are separate and not ingested here. Unverified fields mean not established by this action, not that an owner test failed. No contents, quiescence, full recovery proof, offsite or write workflow."}
 
 def register(mcp):
     @mcp.tool
