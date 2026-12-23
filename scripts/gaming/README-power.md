@@ -166,6 +166,69 @@ Create a separate private variable group for Gaming Rig - Status with only:
 
 Owner creates one fixed Python template in existing HomeLab project using same reviewed Git repository/main, scripts/gaming/semaphore_status.py, status-only group, no override arguments/branch/inventory/environment, no schedule. Do not enable the previous create-only provisioning flag or widen MCP scopes. Owner verifies exact template and may authorize only that ID if needed. Test with workstation intentionally on; status is read-only. Confirm ONLINE, host_ready=true, compute_ready=null. While workstation is intentionally off, test status returns UNKNOWN and nonzero, not physical OFF. Do not power off merely for this test without explicit owner authorization.
 
-After successful status test, add the same three status variables to the existing wake private group, preserving original wake variables; set HOMELAB_WAKE_VERIFY_READY=true. Do not add status key to shutdown group. Confirm the Semaphore task timeout permits the existing 90-second wake request plus bounded 15-second initial status probe and 180-second readiness wait (allow at least 5 minutes). Invalid gate/config fails closed before any wake. If already reachable, no packet is sent. If unreachable/unknown, invoke the existing fixed wake request once, then poll authenticated status every 5 seconds; no resend or fallback. Two consecutive ready samples with the same boot identity are required: systemd running and multi-user.target active. Degraded systemd is not ready. Timeout, wrong host key, unavailable helper or malformed output cannot report success. Return nonzero unless host readiness is independently observed; separate request_accepted, host_acknowledged and request_outcome from host_ready. A lost/failed wake acknowledgement can coexist with independently observed host readiness. No claim of causation.
+After successful status test, add the same three status variables to the existing wake private group, preserving original wake variables; set HOMELAB_WAKE_VERIFY_READY=true. Do not add status key to shutdown group during Phase 1; Phase 2 below requires a separate explicit opt-in. Confirm the Semaphore task timeout permits the existing 90-second wake request plus bounded 15-second initial status probe and 180-second readiness wait (allow at least 5 minutes). Invalid gate/config fails closed before any wake. If already reachable, no packet is sent. If unreachable/unknown, invoke the existing fixed wake request once, then poll authenticated status every 5 seconds; no resend or fallback. Two consecutive ready samples with the same boot identity are required: systemd running and multi-user.target active. Degraded systemd is not ready. Timeout, wrong host key, unavailable helper or malformed output cannot report success. Return nonzero unless host readiness is independently observed; separate request_accepted, host_acknowledged and request_outcome from host_ready. A lost/failed wake acknowledgement can coexist with independently observed host readiness. No claim of causation.
 
-This phase establishes host readiness only; compute_ready is null until separate reviewed GPU/Docker/storage/lease checks and dispatch authority exist. ONLINE does not imply idle, safe shutdown or workload readiness. No authenticated response means UNKNOWN; no network-only probe proves physical OFF. Status polls must finish before shutdown session checks (the additional SSH session could correctly block shutdown). Shutdown verification and leases are future separate work; no scheduled or autonomous shutdown. To revert wake to legacy request-only semantics, remove or set the readiness gate to false and clearly treat task success as request acknowledgement, not ready. Revoke status key and remove only the new template/group when no longer needed.
+This phase establishes host readiness only; compute_ready is null until separate reviewed GPU/Docker/storage/lease checks and dispatch authority exist. ONLINE does not imply idle, safe shutdown or workload readiness. No authenticated response means UNKNOWN; no network-only probe proves physical OFF. Status polls must finish before shutdown session checks (the additional SSH session could correctly block shutdown). Shutdown observation is covered by Phase 2 below; leases are future separate work; no scheduled or autonomous shutdown. To revert wake to legacy request-only semantics, remove or set the readiness gate to false and clearly treat task success as request acknowledgement, not ready. Revoke status key and remove only the new template/group when no longer needed.
+
+
+## Phase 2: acknowledged shutdown with independent endpoint observation
+
+December 23 live Phase 1 evidence: project 1 template 6 status task 28
+reported authenticated ONLINE and host_ready=true. Wake task 29 reported
+host_ready=true and wake_requested=false on an already running host.
+Shutdown task 30 was blocked by gpu_encoder_active; owner closed Moonlight
+and explicitly authorized task 31, which received host acknowledgement
+but lost the SSH exit exchange. Status task 32 reported UNKNOWN, not OFF;
+owner physically confirmed power-off. Cold boot task 33 completed in 66
+seconds with wake_requested=true, request_accepted=true and verified
+host_ready=true. All used the reviewed PR 120 merge. GPU/Docker/workload
+readiness is still unverified.
+
+The Phase 2 client is opt-in; no Mint helper, sudo, SSH policy, template,
+MCP image, allowlist or action changes are required. After review/merge,
+owner adds the three existing read-only HOMELAB_STATUS_* variables to the
+existing private Gaming Rig - Power Off group and explicitly sets
+HOMELAB_SHUTDOWN_VERIFY=true. Preserve original shutdown credentials and
+operation. The two HOST values must be the same fixed private LAN IPv4
+address, both host key pins must match, and keys must remain distinct.
+This is a deliberate change to Phase 1's status-group distribution; do
+not grant any new remote command or sudo authority. No secrets in Git,
+chat or logs. Allow at least 3 minutes for the initial authenticated
+probe, existing 90-second command and 60-second observation budget.
+Absent/false gate preserves legacy request-only behavior; invalid gate
+or missing/mismatched configuration fails closed before shutdown.
+
+The runner authenticates to the status account first and requires a valid
+running/degraded sample. The read-only SSH session ends before the one
+existing guarded shutdown request, so it does not intentionally overlap
+the logind session checks. Existing safety guards are unchanged; a
+blocked or unknown acknowledgement is nonzero, with no retry. After a
+valid affirmative host acknowledgement (even if the SSH exit exchange
+failed), the runner checks only the same literal address on fixed TCP
+port 22. Three consecutive timeouts/refusals/host-unreachable observations
+spaced by five-second waits within the 60-second window establish the
+limited milestone shutdown_acknowledged_ssh_unreachable. A reachable TCP
+endpoint resets the count, even if status authentication fails; an
+unknown diagnostic resets the count too. A newly authenticated different
+boot is a conflict, not successful shutdown. No raw boot IDs or
+credentials are emitted. Timeout or missing acknowledgement remains
+nonzero. The milestone is not an atomic observation or proof of physical
+off: SSH service stop, firewall changes or network failures can produce
+the same result. The task exits zero only for that explicitly named
+milestone, retains the original accepted/host_acknowledged and
+request_outcome fields, reports shutdown_observed=true and
+ssh_unreachable=true, and leaves physical_off_verified=false,
+power_state=UNKNOWN and state_verified=false. Never label a green task
+as physically OFF. Even an acknowledged request may not complete;
+verify independently before retrying.
+
+Live validation after owner opt-in: save work, close Steam/Moonlight and
+explicitly authorize one shutdown. Confirm the exact request outcome,
+observation and physical power state independently; run status after
+shutdown (UNKNOWN), then owner-authorized verified wake from cold.
+An active encoder or other known blocker must still prevent shutdown.
+Never start a second shutdown automatically. Phase 2 does not authorize
+scheduled shutdown, compute dispatch, lease bypass or power cycling a
+running job. Roll back by removing the gate and the three status
+variables from the shutdown group only, retaining wake and status
+configuration. No new host software installation.
