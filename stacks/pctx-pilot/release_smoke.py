@@ -46,6 +46,7 @@ async def main():
             ("execute_bash", {"command": "true"}),
             ("get_function_details", {"functions": ["Diagnostics.app_stop"]}),
             ("execute_typescript", {"code": "x" * 16385}),
+            ("execute_typescript", {"code": 'async function run() { return "x".repeat(70000); }'}),
         ):
             result = await client.call_tool(name, args, raise_on_error=False)
             assert result.is_error, name
