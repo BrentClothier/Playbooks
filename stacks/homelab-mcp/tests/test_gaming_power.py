@@ -365,6 +365,133 @@ class ReadinessTests(unittest.TestCase):
             legacy.assert_called_once_with("wake")
 
 
+
+class ShutdownObservationTests(unittest.TestCase):
+    connection = ("192.168.5.20", "public", b"status-key")
+    power = ("shutdown", "192.168.5.20", "public", b"shutdown-key")
+    sample = {"schema": 1, "operation": "status",
+              "boot_id": "11111111-1111-1111-1111-111111111111",
+              "system_state": "running", "multi_user_active": True}
+
+    def test_preflight_mismatch_or_missing_status_never_shuts_down(self):
+        for conn in [("192.168.5.21", "public", b"status-key"),
+                     ("192.168.5.20", "different-pin", b"status-key"),
+                     ("192.168.5.20", "public", b"shutdown-key")]:
+            with patch.object(readiness, "settings", return_value=self.power), \
+                 patch.object(readiness, "connection_settings", return_value=conn), \
+                 patch.object(readiness, "run") as request:
+                with self.assertRaises(ValueError):
+                    readiness.shutdown({})
+                request.assert_not_called()
+        for sample in [None, {**self.sample, "system_state": "stopping"}]:
+            with patch.object(readiness, "settings", return_value=self.power), \
+                 patch.object(readiness, "connection_settings", return_value=self.connection), \
+                 patch.object(readiness, "probe", return_value=sample), \
+                 patch.object(readiness, "run") as request:
+                result = readiness.shutdown({})
+                self.assertFalse(result["shutdown_requested"])
+                request.assert_not_called()
+
+    def test_acknowledged_transport_error_and_observed_disappearance(self):
+        for accepted in (False, True):
+            with patch.object(readiness, "settings", return_value=self.power), \
+                 patch.object(readiness, "connection_settings", return_value=self.connection), \
+                 patch.object(readiness, "probe", return_value=self.sample), \
+                 patch.object(readiness, "run", return_value={
+                     "accepted": accepted, "host_acknowledged": True,
+                     "outcome": "request_accepted" if accepted else "host_acknowledged_transport_error"}) as request, \
+                 patch.object(readiness, "wait_shutdown", return_value=(
+                     True, None, "shutdown_acknowledged_ssh_unreachable")) as wait:
+                result = readiness.shutdown({})
+                request.assert_called_once_with({}, "shutdown")
+                wait.assert_called_once_with(self.connection, self.sample["boot_id"])
+                self.assertTrue(result["shutdown_observed"])
+                self.assertTrue(result["ssh_unreachable"])
+                self.assertEqual(result["power_state"], "UNKNOWN")
+                self.assertFalse(result["state_verified"])
+                self.assertFalse(result["physical_off_verified"])
+                self.assertIs(result["accepted"], accepted)
+                self.assertNotIn("boot_id", result)
+
+    def test_blocked_unknown_and_exception_never_pass_or_retry(self):
+        cases = [
+            {"accepted": False, "host_acknowledged": False,
+             "outcome": "blocked", "blocker": "gpu_encoder_active"},
+            {"accepted": False, "host_acknowledged": None, "outcome": "outcome_unknown"},
+            ValueError("private error"),
+        ]
+        for response in cases:
+            with patch.object(readiness, "settings", return_value=self.power), \
+                 patch.object(readiness, "connection_settings", return_value=self.connection), \
+                 patch.object(readiness, "probe", return_value=self.sample), \
+                 patch.object(readiness, "run", side_effect=[response]) as request, \
+                 patch.object(readiness, "wait_shutdown") as wait:
+                result = readiness.shutdown({})
+                self.assertTrue(result["shutdown_requested"])
+                self.assertFalse(result["shutdown_observed"])
+                if isinstance(response, dict) and "blocker" in response:
+                    self.assertEqual(result["blocker"], response["blocker"])
+                request.assert_called_once()
+                wait.assert_not_called()
+
+    def test_three_consecutive_tcp_failures_required(self):
+        with patch.object(readiness.time, "monotonic", side_effect=range(100)), \
+             patch.object(readiness.time, "sleep"), \
+             patch.object(readiness, "ssh_endpoint_unreachable",
+                          side_effect=[True, True, False, True, None, True, True, True]) as check, \
+             patch.object(readiness, "probe", return_value=None):
+            result = readiness.wait_shutdown(self.connection, self.sample["boot_id"])
+            self.assertTrue(result[0])
+            self.assertEqual(check.call_count, 8)
+
+    def test_reachable_ssh_without_valid_status_does_not_pass(self):
+        with patch.object(readiness, "SHUTDOWN_WAIT_SECONDS", 10), \
+             patch.object(readiness.time, "monotonic", side_effect=range(100)), \
+             patch.object(readiness.time, "sleep"), \
+             patch.object(readiness, "ssh_endpoint_unreachable", return_value=False), \
+             patch.object(readiness, "probe", return_value=None):
+            self.assertFalse(readiness.wait_shutdown(self.connection, self.sample["boot_id"])[0])
+
+    def test_new_boot_is_conflict(self):
+        new = {**self.sample, "boot_id": "22222222-2222-2222-2222-222222222222"}
+        with patch.object(readiness.time, "monotonic", side_effect=range(100)), \
+             patch.object(readiness.time, "sleep"), \
+             patch.object(readiness, "ssh_endpoint_unreachable", return_value=False), \
+             patch.object(readiness, "probe", return_value=new):
+            self.assertEqual(readiness.wait_shutdown(self.connection, self.sample["boot_id"]),
+                             (False, new, "different_boot_observed"))
+
+    def test_tcp_check_only_fixed_port_and_bounded_errors(self):
+        import errno
+        with patch.object(readiness.socket, "create_connection") as connect:
+            self.assertFalse(readiness.ssh_endpoint_unreachable(self.connection[0], 3))
+            connect.assert_called_once_with((self.connection[0], 22), timeout=3)
+        for error, expected in [(TimeoutError(), True), (ConnectionRefusedError(), True),
+                                (OSError(errno.EHOSTUNREACH, "unreachable"), True),
+                                (OSError(errno.ENETUNREACH, "no route"), None),
+                                (PermissionError(), None)]:
+            with patch.object(readiness.socket, "create_connection", side_effect=error):
+                self.assertIs(readiness.ssh_endpoint_unreachable(self.connection[0], 3), expected)
+
+    def test_gate_and_exit_status(self):
+        import json
+        from io import StringIO
+        for observed in (True, False):
+            with patch.dict(os.environ, {"HOMELAB_SHUTDOWN_VERIFY": "true"}, clear=True), \
+                 patch.object(readiness, "shutdown", return_value={
+                     **readiness.shutdown_result(), "shutdown_observed": observed}), \
+                 patch("sys.stdout", new_callable=StringIO) as output:
+                self.assertEqual(readiness.shutdown_main(), 0 if observed else 1)
+                self.assertFalse(json.loads(output.getvalue())["physical_off_verified"])
+        with patch.dict(os.environ, {"HOMELAB_SHUTDOWN_VERIFY": "invalid"}, clear=True), \
+             patch.object(readiness, "shutdown") as execute, patch("sys.stdout", new_callable=StringIO):
+            self.assertEqual(readiness.shutdown_main(), 1)
+            execute.assert_not_called()
+        with patch.dict(os.environ, {}, clear=True), patch.object(readiness, "main", return_value=0) as legacy:
+            self.assertEqual(readiness.shutdown_main(), 0)
+            legacy.assert_called_once_with("shutdown")
+
+
 class TemplateTests(unittest.IsolatedAsyncioTestCase):
     async def test_creation_disabled(self):
         with patch.dict(os.environ, {}, clear=True):
