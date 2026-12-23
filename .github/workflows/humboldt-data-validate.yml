@@ -54,3 +54,27 @@ jobs:
             done
             dpkg-query -W postgresql-17 postgresql-17-postgis-3 postgresql-17-pgvector
           '
+
+      - name: Verify restricted research boundary (disposable CI database)
+        working-directory: stacks/humboldt-data
+        run: |
+          set -euo pipefail
+          docker compose -p humboldt-boundary-ci up -d --wait db
+          docker compose -p humboldt-boundary-ci exec -T db psql -X -v ON_ERROR_STOP=1 -U humboldt_admin -d humboldt < native/research-role.sql
+          docker compose -p humboldt-boundary-ci exec -T db psql -X -v ON_ERROR_STOP=1 -U humboldt_admin -d humboldt <<'SQL'
+          ALTER ROLE humboldt_research LOGIN PASSWORD 'ci-reader-only-placeholder';
+          INSERT INTO core.sources (id, source_key, name, source_type)
+            VALUES (900000, 'synthetic', 'Synthetic fixture', 'test');
+          INSERT INTO gov.meetings (event_id, source_id, body_name, event_date)
+            VALUES (900001, 900000, 'Synthetic fixture', CURRENT_DATE);
+          INSERT INTO gov.agenda_items (event_item_id, meeting_event_id, title)
+            VALUES (900002, 900001, 'Synthetic fixture');
+          INSERT INTO audit.ingest_runs (source_id, finished_at, status, error_message)
+            VALUES (900000, now(), 'success', 'Synthetic private diagnostic');
+          SQL
+          docker compose -p humboldt-boundary-ci run --rm -T --no-deps -e RESEARCH_DB_PASSWORD=ci-reader-only-placeholder --entrypoint python api - < native/test_research_boundary.py
+
+      - name: Remove disposable CI database
+        if: always()
+        working-directory: stacks/humboldt-data
+        run: docker compose -p humboldt-boundary-ci down --volumes
