@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 
-SOURCE = Path("/mnt/USB_Storage_Space/appdata/romm/database")
+SOURCE = Path("/mnt/NVMe/appdata/romm/database")
 BACKUP = Path("/mnt/Backup/system")
 DEST = BACKUP / "romm-db"
 PROJECT = "ix-romm"
