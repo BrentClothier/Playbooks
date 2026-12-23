@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 
-SOURCE = Path("/mnt/USB_Storage_Space/appdata/mealie/database")
+SOURCE = Path("/mnt/NVMe/appdata/mealie/database")
 BACKUP = Path("/mnt/Backup/system")
 DEST = BACKUP / "mealie-db"
 PROJECT = "ix-mealie"
