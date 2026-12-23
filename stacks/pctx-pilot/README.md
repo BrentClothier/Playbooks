@@ -56,3 +56,37 @@ No new write authority, runtime installation, or actual security proof
 of PCTX is claimed by this candidate. Do not run the synthetic fixture
 as a production service. The existing Humboldt deployment remains a
 separate project and requires its own recovery and release gates.
+
+## Restricted diagnostic endpoint candidate
+
+The separate diagnostics.py process registers exactly three tools (pools,
+apps, alerts) on its own FastMCP server. Its backend uses three fixed
+TrueNAS read RPCs and verified TLS, no redirects/proxy, no generic query
+or administrative MCP connection. Returns bounded scalar fields only,
+explicit coverage, timestamp, possibly_more, or an unavailable result.
+The persistent upstream session serializes requests (busy rather than
+queue), has a 20-second operation deadline, and rate-limits login/reconnect
+without automatic retry. Pool capacity and app state are not full health
+or recovery evidence. Alert free text, private configuration, credentials
+and filesystem reads are excluded.
+
+For eventual production, provision a *new* dedicated non-admin read-only
+TrueNAS identity and independently verify its effective permissions.
+DIAGNOSTICS_TRUENAS_URL, DIAGNOSTICS_TRUENAS_USERNAME and
+DIAGNOSTICS_TRUENAS_API_KEY belong only to the diagnostic service.
+DIAGNOSTICS_BEARER_TOKEN is a separate random URL-safe secret shared only
+with the designated PCTX client, not the TrueNAS key or tunnel secret.
+The endpoint refuses missing/invalid bearer tokens on all HTTP methods.
+Never publish the HTTP port or attach it to the administrative network.
+The owner must verify TLS, private network and actual role restrictions
+before any live credential is supplied. Never copy the old MCP env file.
+
+CI uses a synthetic injected backend and mock WebSocket transport, verifies
+fixed RPC and credential/header handling, checks denied direct access and
+unregistered mutation calls, and exercises authenticated PCTX execution
+against the real restricted MCP application in a network-none container.
+This is not live TrueNAS authorization, physical network separation,
+TLS handshake, PCTX sandbox escape testing, or end-to-end tunnel security.
+PCTX's own inbound authorization, egress isolation, output/concurrency
+limits, separate production image and deployment configuration remain
+required before deployment. No new permission or runtime change here.
