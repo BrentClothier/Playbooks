@@ -1,5 +1,5 @@
-"""Fixed wake entry point for the reviewed Semaphore task."""
-from semaphore_power import main
+"""Fixed wake entrypoint with owner-enabled readiness verification."""
+from semaphore_readiness import wake_main
 
 if __name__ == "__main__":
-    raise SystemExit(main("wake"))
+    raise SystemExit(wake_main())
