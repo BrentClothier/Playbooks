@@ -34,3 +34,10 @@ jobs:
             --tmpfs /tmp:rw,nosuid,nodev,size=256m --cap-drop ALL \
             --security-opt no-new-privileges --memory 2g --cpus 2 --pids-limit 128 \
             pctx-pilot:ci
+
+      - name: Exercise restricted authenticated diagnostic endpoint
+        run: |
+          timeout 180s docker run --rm --init --network none --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,size=256m --cap-drop ALL \
+            --security-opt no-new-privileges --memory 2g --cpus 2 --pids-limit 128 \
+            pctx-pilot:ci python /pilot/diagnostic_smoke.py
