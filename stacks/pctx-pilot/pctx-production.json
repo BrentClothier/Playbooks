@@ -1,0 +1,28 @@
+{
+  "name": "homelab-pctx",
+  "version": "1.0.0",
+  "description": "Restricted HomeLab diagnostic pilot",
+  "disclosure": "catalog",
+  "servers": [
+    {
+      "name": "diagnostics",
+      "url": "http://diagnostics:18000/mcp",
+      "auth": {
+        "type": "bearer",
+        "token": "${env:DIAGNOSTICS_BEARER_TOKEN}"
+      }
+    }
+  ],
+  "logger": {
+    "level": "warn",
+    "colors": false
+  },
+  "telemetry": {
+    "traces": {
+      "enabled": false
+    },
+    "metrics": {
+      "enabled": false
+    }
+  }
+}
