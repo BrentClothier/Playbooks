@@ -8,7 +8,7 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    tmpfs: [/tmp:rw,nosuid,nodev,size=64m]
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=64m"]
     mem_limit: 512m
     cpus: 1
     pids_limit: 64
@@ -31,7 +31,7 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    tmpfs: [/tmp:rw,nosuid,nodev,size=256m]
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=256m"]
     mem_limit: 2g
     cpus: 2
     pids_limit: 128
