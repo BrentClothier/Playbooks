@@ -1,0 +1,28 @@
+{
+  "name": "homelab-pctx-diagnostics-ci",
+  "version": "0.1.0",
+  "description": "Synthetic restricted diagnostic compatibility test",
+  "disclosure": "catalog",
+  "servers": [
+    {
+      "name": "diagnostics",
+      "url": "http://127.0.0.1:18000/mcp",
+      "auth": {
+        "type": "bearer",
+        "token": "${env:DIAGNOSTICS_BEARER_TOKEN}"
+      }
+    }
+  ],
+  "logger": {
+    "level": "warn",
+    "colors": false
+  },
+  "telemetry": {
+    "traces": {
+      "enabled": false
+    },
+    "metrics": {
+      "enabled": false
+    }
+  }
+}
