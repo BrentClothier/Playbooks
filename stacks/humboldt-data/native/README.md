@@ -24,13 +24,14 @@ research-role.sql only to a newly initialized, isolated Humboldt database
 as its bootstrap owner after reviewing role/schema ownership and PUBLIC
 privileges. It removes PUBLIC connection/temp/create privileges in
 that database and fails if the named reader already exists. It intentionally
-creates a NOLOGIN role; the native bootstrap enables LOGIN with the separately generated private
-reader password. No password in source or chat. The existing native
-bootstrap separately provisions the non-admin ingestion login. Never attach the legacy shared .env to the new
-research service. Do not publish the database or unauthenticated research API.
+creates a NOLOGIN role; the native bootstrap enables LOGIN with the
+separately generated private reader password. No password in source or chat.
+The existing native bootstrap separately provisions the non-admin ingestion
+login. Never attach the legacy shared .env to the new research service. Do not publish the database or unauthenticated research API.
 
-CI uses synthetic fixtures and the old image in a disposable runner only.
-It checks the four routes and actual denied privileges using a separate
+Both the historical and native CI suites use synthetic fixtures in disposable
+runners. Only the native workflow builds production candidates. Both suites
+check the four routes and actual denied privileges using a separate
 database login with the transaction read-only default disabled for denial
 tests. No production data is needed. A passing CI job is not proof of a
 secure production network, backup or end-to-end PCTX behavior.
