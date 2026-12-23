@@ -19,4 +19,4 @@ class Fixture:
 
 if __name__ == "__main__":
     uvicorn.run(build_app(Fixture(), os.environ["DIAGNOSTICS_BEARER_TOKEN"]),
-                host="127.0.0.1", port=18000, access_log=False)
+                host=os.getenv("CI_FIXTURE_BIND", "127.0.0.1"), port=18000, access_log=False)
