@@ -148,3 +148,24 @@ for any failure, not a bypass of the guard.
 Rollback: revoke the two public keys, remove only the corresponding sudo
 grants and exact template execution permissions, disable the new accounts
 and create flag; leave backups, NAS and game data untouched.
+
+## Phase 1: authenticated host readiness (owner staged opt-in)
+
+The existing wake and shutdown templates remain unchanged in Semaphore. The Git-backed wake entrypoint defaults to the old request-only behavior until the owner explicitly enables the new readiness check. The shutdown helper, credential and safeguards are unchanged. No new MCP tool, image, admin grant or action refresh is required to use this script revision.
+
+Install reviewed status_host.py on Mint in a root-owned non-writable directory, mode 0755, with protected ancestors. Create a dedicated unprivileged homelab-status account (no admin, sudo, docker group, password or other keys). Use native persistent account configuration, a non-privileged shell and a separate new ed25519 key. Restrict the only authorized key to the exact command, with restrict (no PTY/forwarding/user rc), e.g.:
+
+    restrict,command="/usr/bin/python3 -I /ABSOLUTE/STATUS/PATH/status_host.py" ssh-ed25519 STATUS_PUBLIC_KEY
+
+No sudo grant is needed. Verify key policy, account groups, host key from trusted console, route from Semaphore and absence of unrestricted access. Do not reuse shutdown or wake keys. Private key must remain in the private Semaphore variable groups, never Git or chat. Status helper runs only two fixed systemctl reads and reads current boot ID; no Docker, GPU, filesystem listing, power command or arbitrary shell. Raw boot ID is only used internally for correlation and not emitted in task output.
+
+Create a separate private variable group for Gaming Rig - Status with only:
+- HOMELAB_STATUS_HOST (Mint LAN hostname/address; owner verified)
+- HOMELAB_STATUS_HOST_KEY (trusted Mint ed25519 public host key, same format as power keys)
+- HOMELAB_STATUS_KEY_B64 (base64 of separate dedicated private OpenSSH key; secret)
+
+Owner creates one fixed Python template in existing HomeLab project using same reviewed Git repository/main, scripts/gaming/semaphore_status.py, status-only group, no override arguments/branch/inventory/environment, no schedule. Do not enable the previous create-only provisioning flag or widen MCP scopes. Owner verifies exact template and may authorize only that ID if needed. Test with workstation intentionally on; status is read-only. Confirm ONLINE, host_ready=true, compute_ready=null. While workstation is intentionally off, test status returns UNKNOWN and nonzero, not physical OFF. Do not power off merely for this test without explicit owner authorization.
+
+After successful status test, add the same three status variables to the existing wake private group, preserving original wake variables; set HOMELAB_WAKE_VERIFY_READY=true. Do not add status key to shutdown group. Confirm the Semaphore task timeout permits the existing 90-second wake request plus bounded 15-second initial status probe and 180-second readiness wait (allow at least 5 minutes). Invalid gate/config fails closed before any wake. If already reachable, no packet is sent. If unreachable/unknown, invoke the existing fixed wake request once, then poll authenticated status every 5 seconds; no resend or fallback. Two consecutive ready samples with the same boot identity are required: systemd running and multi-user.target active. Degraded systemd is not ready. Timeout, wrong host key, unavailable helper or malformed output cannot report success. Return nonzero unless host readiness is independently observed; separate request_accepted, host_acknowledged and request_outcome from host_ready. A lost/failed wake acknowledgement can coexist with independently observed host readiness. No claim of causation.
+
+This phase establishes host readiness only; compute_ready is null until separate reviewed GPU/Docker/storage/lease checks and dispatch authority exist. ONLINE does not imply idle, safe shutdown or workload readiness. No authenticated response means UNKNOWN; no network-only probe proves physical OFF. Status polls must finish before shutdown session checks (the additional SSH session could correctly block shutdown). Shutdown verification and leases are future separate work; no scheduled or autonomous shutdown. To revert wake to legacy request-only semantics, remove or set the readiness gate to false and clearly treat task success as request acknowledgement, not ready. Revoke status key and remove only the new template/group when no longer needed.
