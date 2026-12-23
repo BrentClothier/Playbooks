@@ -20,6 +20,9 @@ def load(name):
 
 host = load("power_host")
 client = load("semaphore_power")
+sys.modules["semaphore_power"] = client
+status_host = load("status_host")
+readiness = load("semaphore_readiness")
 
 
 class HostTests(unittest.TestCase):
@@ -258,6 +261,108 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(result["outcome"], "outcome_unknown")
             self.assertIsNone(result["host_acknowledged"])
             self.assertFalse(result["state_verified"])
+
+
+
+class ReadinessTests(unittest.TestCase):
+    def sample(self, state="running", active=True, boot="1"):
+        return {"schema": 1, "operation": "status",
+                "boot_id": boot * 8 + "-1111-1111-1111-" + boot * 12,
+                "system_state": state, "multi_user_active": active}
+
+    def test_status_host_unprivileged_fixed_queries(self):
+        with patch.object(status_host.os, "geteuid", return_value=1000), \
+             patch.object(status_host.Path, "read_text", return_value=self.sample()["boot_id"]), \
+             patch.object(status_host, "systemctl", side_effect=[(0, "running"), (0, "active")]) as query:
+            self.assertEqual(status_host.observe(), self.sample())
+            self.assertEqual([c.args for c in query.call_args_list],
+                             [("is-system-running",), ("is-active", "multi-user.target")])
+        with patch.object(status_host.os, "geteuid", return_value=0):
+            with self.assertRaises(ValueError):
+                status_host.observe()
+        with self.assertRaises(ValueError):
+            status_host.systemctl("poweroff")
+
+    def test_degraded_is_not_ready_and_invalid_response_rejected(self):
+        with patch.object(status_host.os, "geteuid", return_value=1000), \
+             patch.object(status_host.Path, "read_text", return_value=self.sample()["boot_id"]), \
+             patch.object(status_host, "systemctl", side_effect=[(1, "degraded"), (0, "active")]):
+            self.assertFalse(readiness.ready(status_host.observe()))
+        with patch.object(status_host.os, "geteuid", return_value=1000), \
+             patch.object(status_host.Path, "read_text", return_value=self.sample()["boot_id"]), \
+             patch.object(status_host, "systemctl", return_value=(1, "running")):
+            with self.assertRaises(ValueError):
+                status_host.observe()
+
+    def test_probe_strict_schema_transport_and_redaction(self):
+        import json
+        from types import SimpleNamespace
+        sample = self.sample()
+        for obj, rc, valid in [(sample, 0, True), (sample, 255, False),
+            ({**sample, "system_state": "private error"}, 0, False),
+            ({**sample, "multi_user_active": 1}, 0, False),
+            ({**sample, "extra": "secret"}, 0, False),
+            ({**sample, "boot_id": "bad"}, 0, False),
+            ({**sample, "schema": True}, 0, False)]:
+            with patch.object(readiness, "ssh_request", return_value=SimpleNamespace(
+                    stdout=json.dumps(obj).encode(), returncode=rc)) as req:
+                result = readiness.probe(("host", "public", b"private"))
+                self.assertEqual(result is not None, valid)
+                req.assert_called_once_with("host", "public", b"private", "homelab-status", "status", 15)
+        self.assertEqual(readiness.public(None)["power_state"], "UNKNOWN")
+        self.assertNotIn("boot_id", readiness.public(sample, confirmed=True))
+        self.assertIsNone(readiness.public(sample, confirmed=True)["compute_ready"])
+
+    def test_two_samples_same_boot_required(self):
+        a, b = self.sample(), self.sample(boot="2")
+        with patch.object(readiness.time, "monotonic", side_effect=range(100)), \
+             patch.object(readiness.time, "sleep"), \
+             patch.object(readiness, "probe", side_effect=[b, b]) as probe:
+            result = readiness.wait_ready(("host", "public", b"private"), initial=a)
+            self.assertTrue(result["host_ready"])
+            self.assertEqual(probe.call_count, 2)
+        with patch.object(readiness, "WAIT_SECONDS", 8), \
+             patch.object(readiness.time, "monotonic", side_effect=range(100)), \
+             patch.object(readiness.time, "sleep"), \
+             patch.object(readiness, "probe", return_value=None):
+            self.assertFalse(readiness.wait_ready(("host", "public", b"private"), initial=a)["host_ready"])
+
+    def test_wake_once_only_and_independent_readiness(self):
+        for first, sent in [(None, True), (self.sample("starting", False), False),
+                            (self.sample(), False)]:
+            with patch.object(readiness, "settings", return_value=("wake", "nas", "public", b"key")), \
+                 patch.object(readiness, "connection_settings", return_value=("mint", "public", b"key")), \
+                 patch.object(readiness, "probe", return_value=first), \
+                 patch.object(readiness, "run", return_value={"accepted": False,
+                     "host_acknowledged": None, "outcome": "outcome_unknown"}) as send, \
+                 patch.object(readiness, "wait_ready", return_value=readiness.public(self.sample(), True)):
+                result = readiness.wake({})
+                self.assertEqual(send.call_count, int(sent))
+                self.assertEqual(result["wake_requested"], sent)
+                self.assertTrue(result["host_ready"])
+                self.assertIsNone(result["compute_ready"])
+                self.assertEqual(result["request_accepted"], False if sent else None)
+
+    def test_invalid_status_config_never_wakes(self):
+        with patch.object(readiness, "settings", return_value=("wake", "nas", "public", b"key")), \
+             patch.object(readiness, "connection_settings", side_effect=ValueError("private")), \
+             patch.object(readiness, "run") as send:
+            with self.assertRaises(ValueError):
+                readiness.wake({})
+            send.assert_not_called()
+
+    def test_opt_in_exit_requires_readiness_not_ack(self):
+        from io import StringIO
+        import json
+        with patch.dict(os.environ, {"HOMELAB_WAKE_VERIFY_READY": "true"}, clear=True), \
+             patch.object(readiness, "wake", return_value={**readiness.public(None),
+                                                          "request_accepted": True}), \
+             patch("sys.stdout", new_callable=StringIO) as output:
+            self.assertEqual(readiness.wake_main(), 1)
+            self.assertFalse(json.loads(output.getvalue())["host_ready"])
+        with patch.dict(os.environ, {}, clear=True), patch.object(readiness, "main", return_value=0) as legacy:
+            self.assertEqual(readiness.wake_main(), 0)
+            legacy.assert_called_once_with("wake")
 
 
 class TemplateTests(unittest.IsolatedAsyncioTestCase):
