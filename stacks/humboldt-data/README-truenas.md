@@ -1,7 +1,7 @@
 # Humboldt native TrueNAS base application
 
 This is a proposed fresh deployment of the public-records database and
-existing read-only API. It does not deploy anything by itself. The old VM
+restricted structured research API. It does not deploy anything by itself. The old VM
 Compose, Ansible and OpenTofu definitions remain historical recovery
 references; do not run them against the replacement.
 
@@ -57,8 +57,12 @@ The runbook supersedes manual password/template preparation for that path.
 
 The database initialization script is embedded in the image and runs only
 for a new cluster. It creates non-superuser ingestion and reader logins
-after the existing schemas. The reader has SELECT only on current query
-tables plus read-only transaction defaults and timeouts. The ingestion
+after the existing schemas. The reader is `humboldt_research`, created from the same column-level
+policy tested in PR #122. The API receives only `RESEARCH_DB_PASSWORD`
+(mapped from the private `HUMBOLDT_READER_PASSWORD`). The original broad
+reader role and legacy API are not used in this fresh deployment. Parcel
+queries, raw records, diagnostic errors and document contents are excluded.
+Read-only transaction defaults and timeouts supplement actual grants. The ingestion
 login has schema-scoped DML and sequence privileges, not database/schema
 creation, role administration or TRUNCATE. New migrations require explicit
 review of grants; no automatic privilege expansion. The API never receives
@@ -95,7 +99,7 @@ cluster rather than deleting or restarting it blindly.
 .github/workflows/humboldt-native-truenas.yml builds the native database
 and existing ETL/API image, starts a temporary stack, verifies extensions,
 actual non-admin credentials and role restrictions, seeds synthetic
-records, checks the existing HTTP endpoints and validates port bindings.
+records, checks the restricted HTTP endpoints, real-login SQL denials and port bindings.
 The separate publish job only runs on main pushes after validation and
 rebuilds and tests the precise local images before pushing them to GHCR.
 The reported digests must be verified before deployment. CI fixture

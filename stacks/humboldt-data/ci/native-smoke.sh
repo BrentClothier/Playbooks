@@ -19,7 +19,7 @@ docker pull python:3.13-slim
 db_base="$(docker image inspect --format '{{index .RepoDigests 0}}' postgis/postgis:17-3.7)"
 app_base="$(docker image inspect --format '{{index .RepoDigests 0}}' python:3.13-slim)"
 printf 'Build inputs: %s\n%s\n' "$db_base" "$app_base"
-docker build --build-arg "POSTGIS_BASE=$db_base" -f db/Dockerfile.truenas -t humboldt-native-db:ci db
+docker build --build-arg "POSTGIS_BASE=$db_base" -f db/Dockerfile.truenas -t humboldt-native-db:ci .
 docker build --build-arg "PYTHON_BASE=$app_base" -t humboldt-native-app:ci etl
 
 docker run --rm --network none --read-only \
@@ -66,12 +66,13 @@ BEGIN
      OR (SELECT extversion FROM pg_extension WHERE extname='postgis') NOT LIKE '3.7%'
      OR (SELECT count(*) FROM pg_extension WHERE extname IN ('postgis','vector','pg_trgm','pgcrypto')) <> 4
   THEN RAISE EXCEPTION 'unexpected extensions or PostgreSQL version'; END IF;
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname IN ('humboldt_reader','humboldt_ingest')
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname IN ('humboldt_research','humboldt_ingest')
       AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls))
   THEN RAISE EXCEPTION 'unsafe application role'; END IF;
-  IF NOT has_table_privilege('humboldt_reader','gov.meetings','SELECT')
-     OR has_table_privilege('humboldt_reader','gov.meetings','INSERT,UPDATE,DELETE,TRUNCATE')
-     OR has_schema_privilege('humboldt_reader','core','CREATE')
+  IF NOT has_column_privilege('humboldt_research','gov.meetings','event_id','SELECT')
+     OR has_table_privilege('humboldt_research','gov.meetings','SELECT')
+     OR has_table_privilege('humboldt_research','gov.meetings','INSERT,UPDATE,DELETE,TRUNCATE')
+     OR has_schema_privilege('humboldt_research','core','CREATE')
      OR has_schema_privilege('humboldt_ingest','core','CREATE')
      OR has_table_privilege('humboldt_ingest','gov.meetings','TRUNCATE')
      OR NOT has_table_privilege('humboldt_ingest','gov.meetings','INSERT')
@@ -93,7 +94,7 @@ VALUES (900001,(SELECT id FROM core.sources WHERE source_key='ci-fixture'),
         'CI Fixture Board',CURRENT_DATE,'https://example.invalid/agenda')
 ON CONFLICT (event_id) DO UPDATE SET body_name=EXCLUDED.body_name;
 INSERT INTO gov.agenda_items(event_item_id,meeting_event_id,title)
-VALUES (900002,900001,'CI fixture public records marker')
+VALUES (900002,900001,'Synthetic fixture public records marker')
 ON CONFLICT (event_item_id) DO UPDATE SET title=EXCLUDED.title;
 INSERT INTO audit.ingest_runs(source_id,finished_at,status,records_seen,records_written)
 VALUES ((SELECT id FROM core.sources WHERE source_key='ci-fixture'),now(),'success',1,1);
@@ -103,9 +104,9 @@ SQL
 # Reader can SELECT but cannot bypass its grants by turning off read-only mode.
 "${compose[@]}" exec -T db bash -ec '
 export PGPASSWORD="$HUMBOLDT_READER_PASSWORD"
-p=(psql -X -h 127.0.0.1 -U humboldt_reader -d humboldt -v ON_ERROR_STOP=1)
+p=(psql -X -h 127.0.0.1 -U humboldt_research -d humboldt -v ON_ERROR_STOP=1)
 test "$("${p[@]}" -Atq -c "SHOW default_transaction_read_only")" = on
-test "$("${p[@]}" -Atq -c "SELECT count(*) FROM gov.meetings")" = 1
+test "$("${p[@]}" -Atq -c "SELECT count(event_id) FROM gov.meetings")" = 1
 if "${p[@]}" -c "SET default_transaction_read_only=off" -c "DELETE FROM gov.meetings"; then
   echo "Reader unexpectedly has write access" >&2; exit 1
 fi
@@ -128,13 +129,15 @@ assert health["status"] == "ok" and health["meetings"] == 1, health
 assert health["agenda_items"] == 1 and health["last_successful_ingest"], health
 meetings = get("/v1/meetings?days_back=7")
 assert len(meetings) == 1 and meetings[0]["agenda_url"] == "https://example.invalid/agenda"
-items = get("/v1/agenda/search?q=CI%20fixture")
+items = get("/v1/agenda/search?q=Synthetic%20fixture")
 assert len(items) == 1 and items[0]["event_item_id"] == 900002
 assert items[0]["agenda_url"] == meetings[0]["agenda_url"]
-assert get("/v1/zoning") == []
 assert len(get("/v1/ingest-runs")) == 1
 print("Native PostgreSQL, restricted roles and HTTP query fixture passed")
 PY
+
+# Run the same real-login denial tests as the first research boundary PR.
+"${compose[@]}" exec -T api python - < native/test_research_boundary.py
 
 db_id="$("${compose[@]}" ps -q db)"
 api_id="$("${compose[@]}" ps -q api)"

@@ -120,9 +120,9 @@ class PreparationTests(unittest.TestCase):
                    "volumes": [{"type": "bind", "source": str(prep.DB),
                                 "target": "/var/lib/postgresql/data", "bind": {"create_host_path": False}}]},
             "api": {"image": APP_IMAGE, "networks": {"backend": None},
-                    "environment": {"DATABASE_HOST": "db", "DATABASE_PORT": "5432",
-                                    "DATABASE_NAME": "humboldt", "DATABASE_USER": "humboldt_reader",
-                                    "DATABASE_PASSWORD": v["HUMBOLDT_READER_PASSWORD"]},
+                    "entrypoint": ["python", "-m", "uvicorn", "humboldt_etl.research_api:app",
+                                   "--host", "0.0.0.0", "--port", "8780"],
+                    "environment": {"RESEARCH_DB_PASSWORD": v["HUMBOLDT_READER_PASSWORD"]},
                     "ports": [{"host_ip": "127.0.0.1", "published": "8780", "target": 8780}]}},
             "networks": {"backend": {"name": "ix-humboldt_backend", "driver": "bridge"}}}
 
@@ -139,7 +139,12 @@ class PreparationTests(unittest.TestCase):
             run.return_value.stdout = json.dumps(model).encode()
             with self.assertRaises(ValueError):
                 prep.render(v)
-            good["services"]["api"]["environment"]["DATABASE_PASSWORD"] = v["HUMBOLDT_ADMIN_PASSWORD"]
+            old_api = copy.deepcopy(good)
+            old_api["services"]["api"]["entrypoint"][3] = "humboldt_etl.api:app"
+            run.return_value.stdout = json.dumps(old_api).encode()
+            with self.assertRaises(ValueError):
+                prep.render(v)
+            good["services"]["api"]["environment"]["RESEARCH_DB_PASSWORD"] = v["HUMBOLDT_ADMIN_PASSWORD"]
             run.return_value.stdout = json.dumps(good).encode()
             with self.assertRaises(ValueError):
                 prep.render(v)

@@ -19,7 +19,7 @@ Review the complete immutable Git checkout before running it locally as root. Do
 
     /usr/bin/python3 -I scripts/humboldt/prepare_native.py --db-image DB_DIGEST_REFERENCE --app-image APP_DIGEST_REFERENCE
 
-This uses Docker Compose configuration rendering only (no daemon mutation). It generates three distinct random 256-bit passwords locally, validates the resolved images, roles, bind mount and port boundary, then creates a new protected directory:
+This uses Docker Compose configuration rendering only (no daemon mutation). It generates three distinct random 256-bit passwords locally, validates the resolved images, the restricted research API entrypoint and credential, bind mount and port boundary, then creates a new protected directory:
 
     /mnt/NVMe/appdata/humboldt/config/deployment-v1
 

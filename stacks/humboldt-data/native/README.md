@@ -18,18 +18,20 @@ document metadata and object access are excluded. The role has only selected
 column reads; transaction/statement/lock defaults are additional safeguards,
 not hard resource ceilings or a substitute for grants.
 
-Apply research-role.sql only to a newly initialized, isolated Humboldt
-database as its bootstrap owner after reviewing role/schema ownership and
-PUBLIC privileges. It removes PUBLIC connection/temp/create privileges in
+The native TrueNAS database image now copies this exact policy and applies
+it through its fresh-cluster bootstrap. For manual testing, apply
+research-role.sql only to a newly initialized, isolated Humboldt database
+as its bootstrap owner after reviewing role/schema ownership and PUBLIC
+privileges. It removes PUBLIC connection/temp/create privileges in
 that database and fails if the named reader already exists. It intentionally
-creates a NOLOGIN role; enable LOGIN and set a unique password through an
-owner-controlled private administrative session only after validation. No
-password in source or chat. A separate ingestion login and reviewed DML
-grants remain to be designed. Never attach the legacy shared .env to the new
-research service. Do not publish the database or unauthenticated research API.
+creates a NOLOGIN role; the native bootstrap enables LOGIN with the
+separately generated private reader password. No password in source or chat.
+The existing native bootstrap separately provisions the non-admin ingestion
+login. Never attach the legacy shared .env to the new research service. Do not publish the database or unauthenticated research API.
 
-CI uses synthetic fixtures and the old image in a disposable runner only.
-It checks the four routes and actual denied privileges using a separate
+Both the historical and native CI suites use synthetic fixtures in disposable
+runners. Only the native workflow builds production candidates. Both suites
+check the four routes and actual denied privileges using a separate
 database login with the transaction read-only default disabled for denial
 tests. No production data is needed. A passing CI job is not proof of a
 secure production network, backup or end-to-end PCTX behavior.
@@ -38,13 +40,13 @@ secure production network, backup or end-to-end PCTX behavior.
 
 1. Inventory recoverable database archives and existing native S3 objects;
    validate scoped S3 access and read-back without overwriting them.
-2. Replace the retired Debian/archived PostgreSQL image with a supported,
-   tested PostGIS/pgvector build and immutable published image identities.
-   Preserve PostgreSQL compatibility and verify migrations.
-3. Review a native Compose definition with separate private bootstrap,
-   ingestion and reader credentials, NVMe database/config storage and
-   dedicated private networks; verify recovery and capacity. Keep old VM
-   definitions inactive. Do not deploy this branch as-is.
+2. Reuse the existing native PostgreSQL 17/PostGIS 3.7/pgvector build.
+   Verify updated native CI, published immutable digests, registry access,
+   supported base and migration compatibility before deployment.
+3. Review the integrated native Compose definition and owner preparation
+   helper with separate credentials and NVMe database/config datasets.
+   Verify recovery and capacity. Keep old VM definitions inactive.
+   See ../README-truenas.md and the native runner runbook.
 4. Verify least-privilege identities, seed bounded authentic public records,
    idempotency, source provenance, freshness, backups and isolated recovery.
 5. Add a separate research-only MCP endpoint and evaluate PCTX in isolation.
@@ -58,5 +60,6 @@ secure production network, backup or end-to-end PCTX behavior.
    deterministic queries. GPU workers are deferred until a benchmark
    demonstrates benefit. No local LLM service or autonomous power policy.
 
-The current patch does not deploy PCTX, restore old data, build a supported
-production image, provision ingestion credentials or change live systems.
+The integrated source does not deploy PCTX, restore old data, provision
+live credentials or change live systems. The native build/test/publish
+workflow and deployment gates remain distinct.
