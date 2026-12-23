@@ -8,7 +8,7 @@ Reviewed December 23, 2026 (Pacific); dated operating context, not live telemetr
 | Additional storage | Two Samsung 980 PRO 2 TB NVMe in separate ONLINE mirror; recursive snapshot/replication established; RomM post-cutover baseline pending |
 | Backup | Independent 1 TB USB SSD Backup pool; selected files, app data and logical database archives; not full media or offsite backup |
 | Management | Native HomeLab MCP and outbound tunnel, Semaphore/PostgreSQL on TrueNAS; legacy Portainer/Proxmox visibility not proof of availability |
-| Native apps | Plex, qBittorrent, Audiobookshelf, RomM 5.5.2, Authentik, Mealie, Tailscale, Semaphore, HomeLab MCP; all nine reported RUNNING Dec 23; selected appdata migrated to NVMe except MCP pending; legacy RomM library/assets/config on SATA |
+| Native apps | Plex, qBittorrent, Audiobookshelf, RomM 5.5.2, Authentik, Mealie, Tailscale, Semaphore, HomeLab MCP; all nine reported RUNNING Dec 23; selected appdata migrated to NVMe for ABS/qBittorrent/Plex/Mealie/RomM; Authentik, Semaphore and MCP appdata remain SATA (live mounts verified Dec 23); legacy RomM library/assets/config and ABS podcasts on SATA |
 | Home automation | Native Home Assistant OS VM on TrueNAS; intended always-on; legacy guests intentionally stopped; Matter/Thread deferred |
 | Network | UniFi Network/Protect; native Tailscale on NAS and gaming workstation; private KVM; no new public ingress |
 | Personal files | SMB and WebShare on Personal dataset; WebShare auto-start verified; native file MCP deliberately disabled |
