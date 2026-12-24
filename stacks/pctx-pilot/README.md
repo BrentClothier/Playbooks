@@ -186,5 +186,15 @@ private connector audience and installation policy, validate scheduled
 independent NVMe configuration replica, compare equivalent direct and batched
 workloads including discovery overhead and errors. Preserve exact existing
 images/credentials; no public ports, no new privileges, no automatic writes.
-Plugin routing may prefer these three functions only; direct MCP remains
-required for broader diagnostics and guarded changes.
+The private combined HomeLab plugin references both existing apps. Its
+bundled skill and direct reads passed in selected-plugin tests, and the owner
+reported a successful ordinary Chat PCTX-only batch at 18:50:51 Pacific
+December 23 after initial tool exposure failures. All three diagnostic
+reads succeeded with zero direct calls or writes. Static tools enabled,
+dynamic discovery disabled before success; cause of delayed exposure remains
+unproven. Preserve both original app registrations and tunnels, and keep
+original packages for recovery. Primary combined plugin v0.1.28 independently
+verified private and owner-only with both bindings unchanged. Plugin routing
+may prefer these three functions only; direct MCP remains required for broader
+diagnostics and guarded changes. No infrastructure modifications or new
+permissions were required for combined plugin creation.
