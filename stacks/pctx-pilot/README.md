@@ -180,11 +180,19 @@ authorization proof. Original direct MCP and tunnel independently observed
 unchanged. Sample PCTX and diagnostics memory about 264 MiB combined before
 tunnel addition; not peak consumption. No real token benchmark yet.
 
-Remaining admission checks: repeat targeted isolation with actual network
-membership and authenticated gateway after tunnel addition, verify effective
-private connector audience and installation policy, validate scheduled
-independent NVMe configuration replica, compare equivalent direct and batched
-workloads including discovery overhead and errors. Preserve exact existing
+Post-tunnel owner checks passed December 23 at 19:07 Pacific: expected network
+memberships, both internal networks and exact peers, no published ports or
+privileged mode, diagnostic and gateway connectivity, blocked raw port and
+blocked direct admin MCP, NAS API, NAS LAN HTTPS and external TCP target from
+PCTX with reachable host baselines. No config changes. Independent authenticated
+three-diagnostic batch also succeeded at 19:05 Pacific. These tests are targeted,
+not exhaustive security verification. Remaining admission checks: effective
+private connector audience and installation policy, scheduled independent NVMe
+configuration replica, equivalent direct and batched workload benchmarks.
+Recheck isolation after relevant changes. Existing daily Health Watch prompt
+updated and verified saved, daily 20:20 Pacific unchanged; scheduled PCTX access
+and result coverage are not yet verified. Preserve direct backup checks and
+read-only fallback. Preserve exact existing
 images/credentials; no public ports, no new privileges, no automatic writes.
 The private combined HomeLab plugin references both existing apps. Its
 bundled skill and direct reads passed in selected-plugin tests, and the owner
