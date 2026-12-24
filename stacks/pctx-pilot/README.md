@@ -151,3 +151,40 @@ These are compatibility and targeted boundary tests, not exhaustive
 sandbox or network penetration tests. TrueNAS deployment, the distinct
 private connector, and live workload benchmarking remain separate
 owner-reviewed milestones.
+
+## Owner-deployed pilot checkpoint (December 23, 2026 Pacific)
+
+PR 126 merged and tested images published. Exact registry references:
+- ghcr.io/brentclothier/homelab-pctx@sha256:a9a72ed8b2c70ebda880d853cfe118349308ea0a446c723ef1b87837806c6265
+- ghcr.io/brentclothier/homelab-diagnostics@sha256:790d0029d3252b608823b55fb3e9d7dab1badc036cfc33560113b56ca4dcc31a
+
+Owner installed the private standalone Compose pilot with configuration-only
+NVMe appdata dataset (0700) and env/Compose files (0600). Native app conversion
+is separate. Dedicated non-shell READONLY_ADMIN identity (broad read role,
+not granular RPC privilege); fixed diagnostic surface enforced in backend.
+Used previously verified NAS HTTPS listener after native TLS certificate
+failure. No existing admin credential reuse. Owner-generated private tunnel
+override adds a separate internal ingress network and tunnel outbound bridge,
+with static distinct bearer injection for discovery and runtime. No published
+ports. Keep the two existing tunnel identities distinct and do not overwrite
+the owner's reviewed effective override or private recovery files.
+
+Owner reported live TLS, three queries, authenticated gateway and missing
+auth rejection, one live batch 1.042s / 4,100 returned bytes, then successful
+end-to-end connector execution in a separate conversation. Before tunnel
+addition, targeted tests verified execution network internal, raw PCTX port
+blocked from diagnostic peer, allowed diagnostic endpoint reachable, direct
+admin MCP/NAS API/test external IP unreachable from PCTX. After tunnel
+addition, all three containers healthy; health is not egress or tool
+authorization proof. Original direct MCP and tunnel independently observed
+unchanged. Sample PCTX and diagnostics memory about 264 MiB combined before
+tunnel addition; not peak consumption. No real token benchmark yet.
+
+Remaining admission checks: repeat targeted isolation with actual network
+membership and authenticated gateway after tunnel addition, verify effective
+private connector audience and installation policy, validate scheduled
+independent NVMe configuration replica, compare equivalent direct and batched
+workloads including discovery overhead and errors. Preserve exact existing
+images/credentials; no public ports, no new privileges, no automatic writes.
+Plugin routing may prefer these three functions only; direct MCP remains
+required for broader diagnostics and guarded changes.
