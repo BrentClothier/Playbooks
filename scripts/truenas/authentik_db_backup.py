@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 
-SOURCE = Path("/mnt/USB_Storage_Space/appdata/authentik-catalog/database")
+SOURCE = Path("/mnt/NVMe/appdata/authentik-catalog/database")
 BACKUP = Path("/mnt/Backup/system")
 DEST = BACKUP / "authentik-db"
 PROJECT = "ix-authentik-catalog"
