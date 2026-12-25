@@ -88,6 +88,42 @@ class BackupOpsTests(unittest.TestCase):
 
 
 class RommRecoveryDiagnosticTests(unittest.TestCase):
+    def test_fixed_nvme_and_legacy_split(self):
+        import romm_recovery_diagnostic as romm
+        self.assertEqual(romm.APPDATA, Path("/mnt/NVMe/appdata/romm"))
+        self.assertEqual(romm.REPLICA, Path("/mnt/Backup/NVMe-appdata/romm"))
+        self.assertEqual(romm.MOUNTS, {
+            ("bind", "/mnt/NVMe/appdata/romm/resources", "/romm/resources"),
+            ("bind", "/mnt/NVMe/appdata/romm/redis", "/redis-data"),
+            ("bind", "/mnt/USB_Storage_Space/subvol-105-disk-1/data/apps/romm", "/romm/library"),
+            ("bind", "/mnt/USB_Storage_Space/subvol-105-disk-1/data/apps/romm/assets", "/romm/assets"),
+            ("bind", "/mnt/USB_Storage_Space/subvol-105-disk-1/data/apps/romm/config", "/romm/config"),
+        })
+        self.assertEqual(romm.COPY, Path("/mnt/Backup/applications/apps/romm"))
+        for old in (Path("/mnt/USB_Storage_Space/appdata/romm"),
+                    Path("/mnt/Backup/appdata/romm")):
+            with patch.object(romm, "mounted_dataset") as mounted:
+                with self.assertRaises(ValueError):
+                    romm.env_bytes(old, "romm.env", [])
+                mounted.assert_not_called()
+
+    def test_old_sata_env_definition_rejected_for_both_services(self):
+        import romm_recovery_diagnostic as romm
+        for service, name in romm.SERVICE_FILES.items():
+            data = b"".join(key.encode() + b"=fixture\n"
+                            for key in sorted(romm.REQUIRED_KEYS[service]))
+            entry = {"path": str(romm.APPDATA / "private" / name), "format": "raw"}
+            self.assertTrue(romm.expected_env(service, {"env_file": [entry]}, data))
+            entry["path"] = "/mnt/USB_Storage_Space/appdata/romm/private/" + name
+            with self.assertRaises(ValueError):
+                romm.expected_env(service, {"env_file": [entry]}, data)
+
+    def test_smoke_helper_pins_match_reviewed_repository_bytes(self):
+        import romm_app_restore_smoke as smoke
+        directory = Path(__file__).resolve().parent
+        for name, pin in smoke.HELPERS.items():
+            self.assertEqual(smoke.blob((directory / (name + ".py")).read_bytes()), pin)
+
     def test_volume_aggregates_shadowed_and_unshadowed_without_names(self):
         import romm_recovery_diagnostic as romm
         with tempfile.TemporaryDirectory() as tmp:
