@@ -1,14 +1,14 @@
 # Logical Inventory
 
-Reviewed December 23, 2026 (Pacific); dated operating context, not live telemetry.
+Reviewed December 24, 2026 (Pacific); dated operating context, not live telemetry.
 
 | Role | Platform / lifecycle |
 | --- | --- |
 | Primary storage and compute | Bare-metal TrueNAS 27.0.1; i5-14400, ASRock B760M Pro-A/D4, 32 GB DDR4; four 2 TB Crucial BX500 SATA SSD RAIDZ1, separate 256 GB boot NVMe |
-| Additional storage | Two Samsung 980 PRO 2 TB NVMe in separate ONLINE mirror; recursive snapshot/replication established; RomM post-cutover baseline pending |
+| Additional storage | Two Samsung 980 PRO 2 TB NVMe in separate ONLINE mirror; recursive snapshot/replication established; RomM post-cutover baseline verified; Semaphore baseline pending |
 | Backup | Independent 1 TB USB SSD Backup pool; selected files, app data and logical database archives; not full media or offsite backup |
 | Management | Native HomeLab MCP and outbound tunnel, Semaphore/PostgreSQL on TrueNAS; legacy Portainer/Proxmox visibility not proof of availability |
-| Native apps | Plex, qBittorrent, Audiobookshelf, RomM 5.5.2, Authentik, Mealie, Tailscale, Semaphore, HomeLab MCP; all nine reported RUNNING Dec 23; selected appdata migrated to NVMe for ABS/qBittorrent/Plex/Mealie/RomM; Authentik, Semaphore and MCP appdata remain SATA (live mounts verified Dec 23); legacy RomM library/assets/config and ABS podcasts on SATA |
+| Native apps | Plex, qBittorrent, Audiobookshelf, RomM 5.5.2, Authentik, Mealie, Tailscale, Semaphore, HomeLab MCP; all nine reported RUNNING Dec 24 morning; selected appdata migrated to NVMe for ABS/qBittorrent/Plex/Mealie/RomM/Semaphore (Semaphore cutover verified evening); Authentik and MCP appdata remain SATA; Semaphore independent NVMe replica gate pending; legacy RomM library/assets/config and ABS podcasts on SATA |
 | Home automation | Native Home Assistant OS VM on TrueNAS; intended always-on; legacy guests intentionally stopped; Matter/Thread deferred |
 | Network | UniFi Network/Protect; native Tailscale on NAS and gaming workstation; private KVM; no new public ingress |
 | Personal files | SMB and WebShare on Personal dataset; WebShare auto-start verified; native file MCP deliberately disabled |
