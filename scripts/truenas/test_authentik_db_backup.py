@@ -12,6 +12,15 @@ class ContainerTests(unittest.TestCase):
     CID = "a" * 64
     IMAGE = "postgres:18.7-trixie@sha256:" + "a" * 64
 
+    def test_fixed_nvme_source_rejects_old_sata_mount(self):
+        self.assertEqual(b.SOURCE, Path("/mnt/NVMe/appdata/authentik-catalog/database"))
+        mounts = [{"Type": "bind", "Source": "/mnt/USB_Storage_Space/appdata/authentik-catalog/database",
+                   "Destination": "/var/lib/postgresql", "RW": True}]
+        with patch.object(b, "capture", side_effect=[
+                self.CID, self.IMAGE, json.dumps(mounts)]):
+            with self.assertRaises(ValueError):
+                b.container_id()
+
     def test_exact_container(self):
         mounts = [{"Type": "bind", "Source": str(b.SOURCE),
                    "Destination": "/var/lib/postgresql", "RW": True}]
