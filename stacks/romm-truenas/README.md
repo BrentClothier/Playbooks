@@ -15,6 +15,19 @@ The original pinned migration recipe remains a historical fixed-profile contract
 
 ### Owner recovery diagnostic (candidate)
 
+Post-cutover December 24: the fixed current appdata root is
+`/mnt/NVMe/appdata/romm` and its replica is
+`/mnt/Backup/NVMe-appdata/romm`. Database, resources, Redis and both
+private raw env files use NVMe; legacy library/assets/config and the
+legacy file-copy cron remain on SATA with the existing Backup/applications
+destination. Retained SATA appdata is not accepted as current recovery
+evidence. Capture a fresh post-cutover private bundle before using the
+revised smoke runner; the prior SATA bundle and matching old helper
+revisions remain historical recovery evidence and must be preserved.
+The new runner pins the new diagnostic bytes and the unchanged database
+restore verifier. Existing image pins and isolation/memory guards remain
+unchanged. No production redeploy or MCP action refresh is needed.
+
 Run the reviewed, hash-verified scripts/truenas/romm_recovery_diagnostic.py
 as root with Python isolated mode and no arguments, on the NAS console.
 No MCP image rebuild or permission change. The fixed script only inspects
