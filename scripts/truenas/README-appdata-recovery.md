@@ -44,6 +44,17 @@ recovery planning.
 
 ## 3. Semaphore PostgreSQL logical backup
 
+December 24, 2026: Semaphore persistent storage has moved to NVMe.
+The revised fixed backup helper accepts only the database bind at
+`/mnt/NVMe/appdata/semaphore/database`; the former SATA source is rejected.
+The independent archive destination and installed root cron command remain
+unchanged. Verify the merged helper blob before owner installation, retain
+the prior helper privately for rollback, and run a fresh catalog-validated
+backup after installation. Verify the first post-cutover NVMe replica
+separately. Do not delete the original datasets or switch back without
+reconciling subsequent application writes.
+
+
 Use semaphore_db_backup.py from a reviewed commit. Install locally as root
 with mode 0700 in the existing protected runner directory. Do not add a
 generic Docker or root sudo grant to the MCP account. The script only
