@@ -22,6 +22,11 @@ import truenas_routine_backup as routine
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 PARENT = "USB_Storage_Space/appdata"
 BACKUP = "Backup/appdata"
+# Keep the SATA defaults for other migration previews. Semaphore now uses
+# only the verified NVMe layout and its dedicated replication task.
+SEMAPHORE_SOURCE = "NVMe/appdata"
+SEMAPHORE_BACKUP = "Backup/NVMe-appdata"
+SEMAPHORE_REPLICA_DATASETS = ("semaphore", "semaphore/config", "semaphore/database")
 PROFILES = {
     "semaphore": {
         "services": {
@@ -339,8 +344,8 @@ async def preflight(profile):
             romm_layout(app)
             replica = await romm_replication_evidence()
         else:
-            replica = await replication_evidence(spec)
-    except (ValueError, RuntimeError, OSError):
+            replica = await semaphore_replication_evidence(app)
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError):
         replica = False
     return {"profile": profile, "images": images,
             "fresh_archive": archive.get("archive_metadata_verified") is True
@@ -442,7 +447,7 @@ async def update_plan(profile, service):
 EXEC_PROFILE = "semaphore"
 EXEC_ROOT = Path("/data")
 EXEC_LOCK = asyncio.Lock()
-EXEC_LEAVES = tuple(PARENT + "/" + leaf for leaf in PROFILES[EXEC_PROFILE]["datasets"])
+EXEC_LEAVES = tuple(SEMAPHORE_SOURCE + "/" + leaf for leaf in PROFILES[EXEC_PROFILE]["datasets"])
 HEX = re.compile(r"[0-9a-f]{64}")
 
 
@@ -552,11 +557,11 @@ async def cold_points(backup):
     pools = await tn._read("pool.query", [])
     if not isinstance(pools, list) or not all(any(isinstance(p, dict) and p.get("name") == name
             and p.get("status") == "ONLINE" and p.get("healthy") is True for p in pools)
-            for name in ("USB_Storage_Space", "Backup")):
+            for name in ("NVMe", "Backup")):
         raise ValueError("Source and independent backup pools must be healthy.")
     result = []
     for ds in EXEC_LEAVES:
-        for name in (ds, BACKUP + ds[len(PARENT):]):
+        for name in (ds, SEMAPHORE_BACKUP + ds[len(SEMAPHORE_SOURCE):]):
             row = await tn._exact_dataset(name)
             if int(row.get("available", {}).get("rawvalue", 0)) < 2 * 1024**3:
                 raise ValueError("Insufficient recovery headroom.")
@@ -620,6 +625,26 @@ def exact_runtime_mounts(app, prepare):
         if service == "prepare" and (row.get("state") != "exited" or canonical(row.get("image")) != prepare):
             raise ValueError("Prepare service identity changed.")
         seen.add(service)
+
+
+async def semaphore_replication_evidence(app):
+    """Require the exact NVMe runtime mounts and all three recent replica identities."""
+    runtime_refs(app, PROFILES["semaphore"])
+    rows = app.get("active_workloads", {}).get("container_details")
+    if not isinstance(rows, list):
+        return False
+    prepare_rows = [r for r in rows if isinstance(r, dict)
+                    and r.get("service_name") == "prepare"]
+    if len(prepare_rows) != 1:
+        return False
+    prepare = canonical(prepare_rows[0].get("image"))
+    if not isinstance(prepare, str) or not re.fullmatch(
+            r"semaphoreui/semaphore:[A-Za-z0-9_.-]+@sha256:[0-9a-f]{64}", prepare):
+        return False
+    exact_runtime_mounts(app, prepare)
+    return await replication_evidence({"datasets": SEMAPHORE_REPLICA_DATASETS},
+                                      source=SEMAPHORE_SOURCE, destination=SEMAPHORE_BACKUP,
+                                      task_id=3)
 
 
 async def execution_context(profile):

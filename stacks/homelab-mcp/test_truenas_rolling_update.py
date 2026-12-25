@@ -216,11 +216,7 @@ class RollingImageTests(unittest.TestCase):
 
 class PreflightTests(unittest.IsolatedAsyncioTestCase):
     async def test_preflight_never_authorizes_execution(self):
-        app = {"custom_app": True, "state": "RUNNING", "active_workloads": {
-            "container_details": [
-                {"service_name": "postgres", "image": "postgres:16-trixie", "state": "running"},
-                {"service_name": "semaphore", "image": "semaphoreui/semaphore:latest", "state": "running"},
-            ]}}
+        app = pilot_fixture()[1]["app"]
         archive = {"archive_metadata_verified": True, "fresh_within_36h": True}
         restore = {"evidence_metadata_verified": True, "last_success_within_8d": True,
                    "latest_attempt": {"state": "RESTORE_VERIFIED"}}
@@ -252,9 +248,10 @@ def pilot_fixture():
     before["services"]["semaphore"]["environment"] = {"PRIVATE": "do-not-return"}
     after = copy.deepcopy(before)
     after["services"]["semaphore"]["image"] = "semaphoreui/semaphore:latest@" + D3
-    mounts = {"semaphore": (rolling.EXEC_LEAVES[0], "/persistent"),
-              "prepare": (rolling.EXEC_LEAVES[0], "/persistent"),
-              "postgres": (rolling.EXEC_LEAVES[1], "/var/lib/postgresql/data")}
+    # Independent fixture: never derive expected storage paths from the implementation.
+    mounts = {"semaphore": ("NVMe/appdata/semaphore/config", "/persistent"),
+              "prepare": ("NVMe/appdata/semaphore/config", "/persistent"),
+              "postgres": ("NVMe/appdata/semaphore/database", "/var/lib/postgresql/data")}
     ids = {"semaphore": "a" * 64, "postgres": "b" * 64}
     app = {"id": "semaphore", "custom_app": True, "state": "RUNNING", "config": before,
            "active_workloads": {"container_details": [
@@ -270,11 +267,88 @@ def pilot_fixture():
                "container_ids": ids, "app": app}
     backup = {"job_id": 42, "state": "COMPLETE", "new_archive_utc": rolling.tn._utc_now().isoformat()}
     snapshots = [[ds + "@before-rolling-semaphore-42", i + 1, 1900000000]
-                 for i, ds in enumerate(rolling.EXEC_LEAVES)]
+                 for i, ds in enumerate(("NVMe/appdata/semaphore/config",
+                                         "NVMe/appdata/semaphore/database"))]
     preview = {"image_changes": [{"service": "semaphore", "before": refs["semaphore"],
                                  "after": after["services"]["semaphore"]["image"]}],
                "plan_id": "f" * 64, "blockers": []}
     return preview, private, backup, snapshots
+
+
+class SemaphoreStorageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_replica_requires_nvme_task_and_all_three_identities(self):
+        app = pilot_fixture()[1]["app"]
+        snap = "auto-2026-12-25_04-15"
+        nvme = {"id": 3, "source_datasets": ["NVMe/appdata"],
+                "target_dataset": "Backup/NVMe-appdata", "enabled": True,
+                "recursive": True, "auto": True, "direction": "PUSH",
+                "transport": "LOCAL", "state": {"state": "FINISHED",
+                    "last_snapshot": "NVMe/appdata/semaphore@" + snap},
+                "job": {"state": "SUCCESS"}}
+        sata = dict(nvme, id=1, source_datasets=["USB_Storage_Space/appdata"],
+                    target_dataset="Backup/appdata", state={"state": "FINISHED",
+                        "last_snapshot": "USB_Storage_Space/appdata/semaphore@" + snap})
+        expected = [("NVMe/appdata/" + leaf, "Backup/NVMe-appdata/" + leaf, snap)
+                    for leaf in ("semaphore", "semaphore/config", "semaphore/database")]
+        with patch.object(rolling.tn, "_read", AsyncMock(return_value=[sata, nvme])) as read, \
+             patch.object(rolling, "replicated_snapshot", AsyncMock(return_value=True)) as match:
+            self.assertTrue(await rolling.semaphore_replication_evidence(app))
+            read.assert_awaited_once_with("replication.query", [])
+            self.assertEqual([c.args for c in match.await_args_list], expected)
+            for missing in range(3):
+                match.reset_mock(side_effect=True)
+                match.side_effect = [i != missing for i in range(3)]
+                self.assertFalse(await rolling.semaphore_replication_evidence(app))
+        for tasks in ([sata], [dict(nvme, id=1)], [nvme, nvme],
+                      [dict(nvme, state=sata["state"])],
+                      [dict(nvme, job={"state": "RUNNING"})]):
+            with patch.object(rolling.tn, "_read", AsyncMock(return_value=tasks)), \
+                 patch.object(rolling, "replicated_snapshot", AsyncMock(return_value=True)) as match:
+                self.assertFalse(await rolling.semaphore_replication_evidence(app))
+                match.assert_not_awaited()
+
+    async def test_reject_old_or_mixed_mounts_before_replica_lookup(self):
+        for service_index in range(3):
+            app = pilot_fixture()[1]["app"]
+            mount = app["active_workloads"]["container_details"][service_index]["volume_mounts"][0]
+            mount["source"] = mount["source"].replace("/mnt/NVMe/", "/mnt/USB_Storage_Space/")
+            with patch.object(rolling, "replication_evidence", AsyncMock()) as replica:
+                with self.assertRaises(ValueError):
+                    await rolling.semaphore_replication_evidence(app)
+                replica.assert_not_awaited()
+
+    async def test_cold_points_require_nvme_and_backup_not_sata(self):
+        backup = pilot_fixture()[2]
+        created = int(rolling.tn._utc_now().timestamp())
+        backup["new_archive_utc"] = rolling.datetime.fromtimestamp(
+            created - 60, rolling.timezone.utc).isoformat()
+        pools = [{"name": name, "status": "ONLINE", "healthy": True}
+                 for name in ("NVMe", "Backup")]
+        async def read(method, args):
+            if method == "pool.query":
+                return pools
+            if method == "pool.dataset.query":
+                return []
+            if method == "pool.snapshot.query":
+                ident = args[0][0][2]
+                return [{"id": ident, "properties": {"guid": {"rawvalue": 123},
+                                                    "creation": {"rawvalue": created}}}]
+            raise AssertionError(method)
+        with patch.object(rolling.tn, "_read", AsyncMock(side_effect=read)), \
+             patch.object(rolling.tn, "_exact_dataset", AsyncMock(return_value={
+                 "available": {"rawvalue": 3 * 1024**3}})) as dataset:
+            points = await rolling.cold_points(backup)
+            self.assertEqual([p[0] for p in points], [
+                "NVMe/appdata/semaphore/config@before-rolling-semaphore-42",
+                "NVMe/appdata/semaphore/database@before-rolling-semaphore-42"])
+            self.assertEqual([c.args[0] for c in dataset.await_args_list], [
+                "NVMe/appdata/semaphore/config", "Backup/NVMe-appdata/semaphore/config",
+                "NVMe/appdata/semaphore/database", "Backup/NVMe-appdata/semaphore/database"])
+            pools[0]["name"] = "USB_Storage_Space"
+            dataset.reset_mock()
+            with self.assertRaises(ValueError):
+                await rolling.cold_points(backup)
+            dataset.assert_not_awaited()
 
 
 class ExecutionPilotTests(unittest.IsolatedAsyncioTestCase):
