@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 
-SOURCE = Path("/mnt/USB_Storage_Space/appdata/semaphore/database")
+SOURCE = Path("/mnt/NVMe/appdata/semaphore/database")
 BACKUP = Path("/mnt/Backup/system")
 DEST = BACKUP / "semaphore-db"
 PROJECT = "ix-semaphore"
