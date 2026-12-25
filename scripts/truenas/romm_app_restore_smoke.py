@@ -23,7 +23,7 @@ import uuid
 ROOT = Path("/mnt/Backup/system")
 BUNDLES = ROOT / "romm-config-recovery"
 INSTALLED = ROOT / "database_restore_verify.py"
-HELPERS = {"romm_recovery_diagnostic": "5ec715061fdc19a36cfac15837a5f53b12afedc9",
+HELPERS = {"romm_recovery_diagnostic": "c3c57702e3278505d7a0a52a5b8836d7bbadf6ac",
            "database_restore_verify": "2413c0fb4b42da63366cfe6924d9a023dfa32671"}
 NAMES = {"compose-original.json", "compose-pinned.json", "runtime-images.json",
          "romm.env", "database.env"}

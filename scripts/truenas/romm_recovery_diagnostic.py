@@ -17,8 +17,9 @@ import time
 
 SOURCE = Path("/mnt/USB_Storage_Space/subvol-105-disk-1")
 BACKUP = Path("/mnt/Backup/applications")
-APPDATA = Path("/mnt/USB_Storage_Space/appdata/romm")
-REPLICA = Path("/mnt/Backup/appdata/romm")
+# Current post-cutover layout only; retained SATA appdata is not recovery evidence.
+APPDATA = Path("/mnt/NVMe/appdata/romm")
+REPLICA = Path("/mnt/Backup/NVMe-appdata/romm")
 LIBRARY = SOURCE / "data/apps/romm"
 COPY = BACKUP / "apps/romm"
 SHADOWED = frozenset(("assets", "config", "library", "resources"))
