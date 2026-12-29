@@ -78,7 +78,7 @@ async function run() {
         assert groups["pools"]["online"] == 1
         assert groups["apps"]["running"] == 1 and groups["apps"]["updates"] == ["fixture-app"]
         assert groups["alerts"]["active"][0]["level"] == "WARNING"
-        assert groups["snapshot_tasks"]["tasks"][0]["last_snapshot"] == "auto-2026-12-29_04-15"
+        assert groups["snapshot_tasks"]["tasks"][0]["last_snapshot"] == "auto-2025-01-02_04-15"
         assert groups["replication_tasks"]["tasks"][0]["job_state"] == "SUCCESS"
         assert groups["replication_tasks"]["tasks"][0]["job_percent"] == 100
     print("Release images: authenticated ingress, denied calls, raw port isolation, batched diagnostics and fixed health workflow passed")
