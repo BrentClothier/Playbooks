@@ -119,7 +119,7 @@ async def check(token):
         assert {tool.name for tool in await client.list_tools()} == {
             "list_functions", "get_function_details", "execute_typescript"}
         listing = text_result(await client.call_tool("list_functions", {}))
-        assert "Diagnostics" in listing and all(name in listing for name in ("pools", "apps", "alerts", "snapshot_tasks", "replication_tasks", "health_summary"))
+        assert "Diagnostics" in listing and all(name in listing for name in ("pools", "apps", "alerts", "snapshotTasks", "replicationTasks", "healthSummary")), listing
         assert "app_stop" not in listing
         output = text_result(await client.call_tool("execute_typescript", {"code": """
 async function run() {
