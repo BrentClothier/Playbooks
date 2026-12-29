@@ -16,12 +16,12 @@ class Fixture:
                         "dismissed": False, "args": "DO_NOT_RETURN_FIXTURE"}],
             "snapshot_tasks": [{"id": 7, "enabled": True, "recursive": True,
                                 "state": {"state": "FINISHED", "last_snapshot":
-                                          "DO_NOT_RETURN_FIXTURE@auto-2026-12-29_04-15",
+                                          "DO_NOT_RETURN_FIXTURE@auto-2025-01-02_04-15",
                                           "error": "DO_NOT_RETURN_FIXTURE"}}],
             "replication_tasks": [{"id": 3, "enabled": True, "recursive": True,
                                    "state": {"state": "FINISHED", "last_snapshot":
-                                             "DO_NOT_RETURN_FIXTURE@auto-2026-12-29_04-15"},
-                                   "job": {"id": 47150, "state": "SUCCESS",
+                                             "DO_NOT_RETURN_FIXTURE@auto-2025-01-02_04-15"},
+                                   "job": {"id": 42, "state": "SUCCESS",
                                            "progress": {"percent": 100, "description": "DO_NOT_RETURN_FIXTURE"}},
                                    "credentials": "DO_NOT_RETURN_FIXTURE"}],
         }
