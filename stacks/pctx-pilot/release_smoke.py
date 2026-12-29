@@ -39,9 +39,9 @@ async def main():
         assert {tool.name for tool in await client.list_tools()} == {
             "list_functions", "get_function_details", "execute_typescript", "health_summary"}
         listing = text(await client.call_tool("list_functions", {}))
-        assert all(name in listing for name in ("pools", "apps", "alerts", "snapshot_tasks", "replication_tasks", "health_summary"))
-        details = text(await client.call_tool("get_function_details", {"functions": ["Diagnostics.pools", "Diagnostics.snapshot_tasks", "Diagnostics.replication_tasks", "Diagnostics.health_summary"]}))
-        assert all(name in details for name in ("pools", "snapshot_tasks", "replication_tasks", "health_summary"))
+        assert all(name in listing for name in ("pools", "apps", "alerts", "snapshotTasks", "replicationTasks", "healthSummary")), listing
+        details = text(await client.call_tool("get_function_details", {"functions": ["Diagnostics.pools", "Diagnostics.snapshotTasks", "Diagnostics.replicationTasks", "Diagnostics.healthSummary"]}))
+        assert all(name in details for name in ("pools", "snapshotTasks", "replicationTasks", "healthSummary")), details
         for name, args in (
             ("execute_bash", {"command": "true"}),
             ("get_function_details", {"functions": ["Diagnostics.app_stop"]}),
