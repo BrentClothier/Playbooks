@@ -210,3 +210,48 @@ permissions were required for combined plugin creation.
 ## Native TrueNAS cutover (December 28, 2026 Pacific)
 
 Historical pilot preparation above is superseded for current lifecycle. Owner verified scheduled NVMe replication job 43478 and matching source/independent read-only replica snapshot GUIDs; zero written before candidate preparation. Capture actual deployed Compose files and exact local image identities privately, not the historical two-service candidate alone. Render with original private interpolation inputs and exact pinned image refs; compare configured env values with live containers without printing secrets. Initial render without those inputs failed closed. Create separate root-private raw per-service env files in existing NVMe configuration dataset; remove old Compose project/network names, retain all four network definitions and exact memberships. Normalized effective Compose equality passed. Owner stopped all three standalone containers without removing them, installed separate native custom app homelab-pctx using validated YAML. No storage move, new credential, image change, app binding change or action refresh. Direct administrative app unchanged. Live direct reads and independent three-function PCTX batch passed; ten native apps running, three pools ONLINE and no active warning/critical alerts. Owner verified exact old/new image IDs, complete runtime environment sets, resource limits and security flags, no mounts/ports, expected network peers and internal flags. Seven targeted TCP checks passed: diagnostics and gateway listener reachable; raw PCTX blocked from diagnostic peer; administrative MCP, NAS API, NAS LAN HTTPS and external test target blocked from PCTX with host baselines. This is targeted point-in-time verification, not exhaustive isolation or restart/failover proof. Gateway TCP reachability alone is not authentication; authenticated execution separately succeeded. Preserve stopped standalone containers, original private configuration and independent recovery bundle; do not start parallel same-identity tunnel. Rollback requires owner stopping native app and confirming tunnel stopped before starting originals. Verify first scheduled replication of new configuration Dec 29 04:15 and preserve native app definition recovery separately. Next reviewed read-only expansion and real workload benchmark; no write grants or arbitrary RPC.
+
+## Read-only health summary v1 (candidate)
+
+The first reusable workflow is a fixed zero-argument gateway tool,
+`health_summary`, using a constant TypeScript invocation of the versioned
+`Diagnostics.health_summary()` implementation. It uses the same authenticated
+gateway, serialized Code Mode execution and bounded result path as dynamic
+scripts. No generated script, user-controlled RPC, new credential or network
+access is required. Existing discovery/details/execute tools remain available.
+
+Two additional independent diagnostic functions expose bounded metadata from
+`pool.snapshottask.query` and `replication.query` (fixed arguments and 100-row
+limit). Only task ID, enabled/recursive flags, known task state, standard
+snapshot timestamp suffix and selected replication job metadata are returned.
+No dataset paths, error text, scripts, credentials or raw task configuration
+are returned by these new projections. Unavailable or malformed values are
+explicitly unknown. The fixed workflow collects pools, apps, alerts, snapshot
+tasks and replication tasks sequentially, records per-group coverage and
+partial/unavailable status, counts running/online entries and reports
+exceptions, update flags and alert metadata. A 65-second collection deadline
+preserves partial results; existing outer timeout, input/output bounds,
+one-in-flight RPC and gateway serialization remain unchanged. Collection
+completeness is not an overall healthy verdict. Empty inventories do not prove
+expected workloads exist, and reported job success is not matching GUID,
+freshness, application consistency or restore evidence. Direct TestApp remains
+necessary for independent verification, HA, routine database backup and
+recovery evidence, app mounts and exact running image identities. No
+maintenance decisions or writes are enabled.
+
+CI checks fixed RPC arguments, strict metadata projection/redaction, denied
+mutation and unknown requests, partial/truncated and deadline results, original
+dynamic execution, authenticated gateway and the actual fixed summary through
+both release-candidate images. The production app still needs owner-controlled
+deployment of both reviewed image digests together, preserving all current
+network boundaries, env files and separate tunnel. Verify existing credential
+authorization for the two additional read methods; if denied, report unavailable
+and do not broaden the role. Refresh only the existing PCTX app's approved
+action snapshot if needed to expose the new fourth outer tool; preserve audience
+and administrative binding. Recheck the original tools, new functions, fixed
+workflow, targeted isolation and independent direct connector. If the new outer
+tool is not yet exposed, the existing execute tool can call the fixed
+Diagnostics workflow after actual discovery. Benchmark equivalent workloads
+including discovery, execution and output; no token or latency savings claimed.
+Do not use this workflow as a substitute for the existing scheduled Health
+Watch's recovery and freshness gates until live parity is established.
