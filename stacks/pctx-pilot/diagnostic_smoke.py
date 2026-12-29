@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
-from diagnostics import TrueNASReadOnly, project, settings, QUERIES
+from diagnostics import TrueNASReadOnly, project, settings, QUERIES, collect_health, HEALTH_GROUPS
 from smoke import wait_for_port, text_result, FIXTURE, PCTX
 
 
@@ -56,6 +56,37 @@ async def check_transport():
         await reader.close()
     assert project("pools", [{"name": "x", "size": {"secret": "blocked"}}])["items"][0]["size"] is None
     assert project("alerts", [{"klass": "Fixture"}] * 101)["possibly_more"]
+    assert set(QUERIES) == {"pools", "apps", "alerts", "snapshot_tasks", "replication_tasks"}
+    assert QUERIES["snapshot_tasks"] == ("pool.snapshottask.query", [[], {"limit": 100}])
+    assert QUERIES["replication_tasks"] == ("replication.query", [[], {"limit": 100}])
+    row = project("replication_tasks", [{"id": 1, "enabled": "true", "recursive": True,
+                  "state": {"state": "ERROR", "last_snapshot": "private@DO_NOT_RETURN_FIXTURE"},
+                  "job": {"state": "FAILED", "progress": {"percent": 120}, "error": "DO_NOT_RETURN_FIXTURE"}}])["items"][0]
+    assert row["enabled"] is None and row["state"] == "ERROR" and row["job_state"] == "FAILED"
+    assert row["last_snapshot"] is None and row["job_percent"] is None
+    assert "DO_NOT_RETURN_FIXTURE" not in json.dumps(row)
+    assert project("snapshot_tasks", [{"state": "bad", "enabled": True}])["items"][0]["state"] is None
+
+    async def partial(kind):
+        if kind == "replication_tasks":
+            return {"items": None, "error": "unavailable"}
+        if kind == "apps":
+            return project(kind, [{"name": "fixture", "state": "RUNNING"}] * 100)
+        return project(kind, [])
+    summary = await collect_health(partial)
+    assert not summary["collection_complete"]
+    assert summary["groups"]["apps"]["status"] == "partial"
+    assert summary["groups"]["replication_tasks"]["status"] == "unavailable"
+    assert summary["groups"]["pools"]["count"] == 0
+    assert "healthy" not in summary
+
+    async def slow(kind):
+        await asyncio.sleep(1)
+        return project(kind, [])
+    summary = await collect_health(slow, timeout=0.01)
+    assert not summary["collection_complete"]
+    assert set(summary["groups"]) == set(HEALTH_GROUPS)
+    assert all(g["status"] == "unavailable" for g in summary["groups"].values())
 
 
 async def check(token):
@@ -74,10 +105,13 @@ async def check(token):
         assert response.status_code == 401
     transport = StreamableHttpTransport(FIXTURE, headers={"Authorization": "Bearer " + token})
     async with Client(transport, timeout=30) as client:
-        assert {tool.name for tool in await client.list_tools()} == {"pools", "apps", "alerts"}
+        assert {tool.name for tool in await client.list_tools()} == {"pools", "apps", "alerts", "snapshot_tasks", "replication_tasks", "health_summary"}
         for name, marker in (("pools", "fixture-pool"), ("apps", "fixture-app"), ("alerts", "FixtureAlert")):
             output = text_result(await client.call_tool(name, {}))
             assert marker in output and "DO_NOT_RETURN_FIXTURE" not in output
+        for name in ("snapshot_tasks", "replication_tasks", "health_summary"):
+            output = text_result(await client.call_tool(name, {}))
+            assert "auto-2026-12-29_04-15" in output and "DO_NOT_RETURN_FIXTURE" not in output
         result = await client.call_tool("app_stop", {}, raise_on_error=False)
         assert result.is_error, "Unexpected mutation tool available"
 
@@ -85,7 +119,7 @@ async def check(token):
         assert {tool.name for tool in await client.list_tools()} == {
             "list_functions", "get_function_details", "execute_typescript"}
         listing = text_result(await client.call_tool("list_functions", {}))
-        assert "Diagnostics" in listing and all(name in listing for name in ("pools", "apps", "alerts"))
+        assert "Diagnostics" in listing and all(name in listing for name in ("pools", "apps", "alerts", "snapshot_tasks", "replication_tasks", "health_summary"))
         assert "app_stop" not in listing
         output = text_result(await client.call_tool("execute_typescript", {"code": """
 async function run() {
