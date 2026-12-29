@@ -46,17 +46,26 @@ def build_gateway(token):
     @mcp.tool()
     async def get_function_details(functions: list[str]) -> str:
         """Get TypeScript details for selected read-only diagnostic functions."""
-        allowed = {"Diagnostics.pools", "Diagnostics.apps", "Diagnostics.alerts"}
-        if not 1 <= len(functions) <= 3 or any(name not in allowed for name in functions):
+        allowed = {"Diagnostics." + name for name in (
+            "pools", "apps", "alerts", "snapshotTasks", "replicationTasks", "healthSummary"
+        )}
+        if not 1 <= len(functions) <= len(allowed) or any(name not in allowed for name in functions):
             raise ValueError("Unknown or excessive diagnostic function request")
         return await invoke("get_function_details", {"functions": functions})
 
     @mcp.tool()
     async def execute_typescript(code: str) -> str:
-        """Define async function run() using Diagnostics.pools(), apps(), alerts(). Return compact results only."""
+        """Define async function run() using discovered read-only Diagnostics functions. Return compact results only."""
         if not code or len(code.encode("utf-8")) > MAX_CODE:
             raise ValueError("Code Mode input exceeds bounds")
         return await invoke("execute_typescript", {"code": code})
+
+    @mcp.tool()
+    async def health_summary() -> str:
+        """Run the fixed versioned HomeLab health summary without generating TypeScript. Read-only."""
+        return await invoke("execute_typescript", {
+            "code": "async function run() { return await Diagnostics.healthSummary(); }"
+        })
 
     return BearerGate(mcp.http_app(stateless_http=True), token)
 
