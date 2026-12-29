@@ -215,12 +215,12 @@ Historical pilot preparation above is superseded for current lifecycle. Owner ve
 
 The first reusable workflow is a fixed zero-argument gateway tool,
 `health_summary`, using a constant TypeScript invocation of the versioned
-`Diagnostics.health_summary()` implementation. It uses the same authenticated
+`Diagnostics.healthSummary()` implementation. It uses the same authenticated
 gateway, serialized Code Mode execution and bounded result path as dynamic
 scripts. No generated script, user-controlled RPC, new credential or network
 access is required. Existing discovery/details/execute tools remain available.
 
-Two additional independent diagnostic functions expose bounded metadata from
+Two additional independent diagnostic functions (`Diagnostics.snapshotTasks()` and `Diagnostics.replicationTasks()` in TypeScript; snake_case at the MCP server) expose bounded metadata from
 `pool.snapshottask.query` and `replication.query` (fixed arguments and 100-row
 limit). Only task ID, enabled/recursive flags, known task state, standard
 snapshot timestamp suffix and selected replication job metadata are returned.
