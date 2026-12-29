@@ -25,6 +25,8 @@ QUERIES = {
     "apps": ("app.query", [[], {"limit": MAX_ROWS,
         "extra": {"retrieve_config": False, "include_app_schema": False}}]),
     "alerts": ("alert.list", []),
+    "snapshot_tasks": ("pool.snapshottask.query", [[], {"limit": MAX_ROWS}]),
+    "replication_tasks": ("replication.query", [[], {"limit": MAX_ROWS}]),
 }
 
 
@@ -122,11 +124,15 @@ FIELDS = {
     "pools": ("name", "status", "healthy", "warning", "size", "allocated", "free", "fragmentation"),
     "apps": ("name", "state", "version", "human_version", "upgrade_available", "image_updates_available"),
     "alerts": ("klass", "level", "dismissed"),
+    "snapshot_tasks": ("id", "enabled", "recursive"),
+    "replication_tasks": ("id", "enabled", "recursive"),
 }
 COVERAGE = {
     "pools": "Imported pool summary; not a vdev, SMART, or restore test.",
     "apps": "Reported application state and updates; not endpoint health.",
     "alerts": "Alert classes and severity only; no free text or arguments.",
+    "snapshot_tasks": "Reported periodic snapshot task state; not snapshot identity or freshness proof.",
+    "replication_tasks": "Reported replication task/job state; not matching GUID, freshness, or restore proof.",
 }
 
 
@@ -145,9 +151,83 @@ def project(kind, rows):
         raise ValueError("Invalid diagnostic response")
     items = [{field: scalar(row.get(field)) for field in FIELDS[kind]}
              for row in rows[:MAX_ROWS]]
+    if kind in ("snapshot_tasks", "replication_tasks"):
+        for item, row in zip(items, rows[:MAX_ROWS]):
+            state = row.get("state")
+            state = state if isinstance(state, dict) else {}
+            item["state"] = task_state(state.get("state"))
+            # Only the standard snapshot timestamp suffix, never a dataset path.
+            snap = state.get("last_snapshot")
+            suffix = snap.rsplit("@", 1)[-1] if isinstance(snap, str) else ""
+            item["last_snapshot"] = suffix if re.fullmatch(r"auto-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}", suffix) else None
+            if kind == "replication_tasks":
+                job = row.get("job")
+                job = job if isinstance(job, dict) else {}
+                progress = job.get("progress")
+                progress = progress if isinstance(progress, dict) else {}
+                pct = progress.get("percent")
+                item["job_state"] = task_state(job.get("state"))
+                item["job_id"] = job["id"] if type(job.get("id")) is int and 0 <= job["id"] < 2**63 else None
+                item["job_percent"] = pct if type(pct) in (int, float) and 0 <= pct <= 100 else None
+            item["id"] = item["id"] if type(item["id"]) is int and item["id"] >= 0 else None
+            for field in ("enabled", "recursive"):
+                item[field] = item[field] if type(item[field]) is bool else None
     return {"items": items, "possibly_more": len(rows) >= MAX_ROWS,
             "observed_at": datetime.now(timezone.utc).isoformat(),
             "coverage": COVERAGE[kind]}
+
+
+
+def task_state(value):
+    return value if isinstance(value, str) and value in {
+        "FINISHED", "SUCCESS", "RUNNING", "ERROR", "FAILED", "ABORTED",
+        "WAITING", "PENDING", "HOLD", "UNKNOWN", "STOPPED", "LOCKED",
+    } else None
+
+
+HEALTH_GROUPS = ("pools", "apps", "alerts", "snapshot_tasks", "replication_tasks")
+
+
+async def collect_health(read, timeout=65):
+    """Versioned pre-generated assessment; never a maintenance decision or restore gate."""
+    groups = {}
+    try:
+        async with asyncio.timeout(timeout):
+            for kind in HEALTH_GROUPS:
+                result = await read(kind)
+                if not isinstance(result, dict) or not isinstance(result.get("items"), list) or result.get("error"):
+                    groups[kind] = {"status": "unavailable", "coverage": COVERAGE[kind]}
+                    continue
+                rows = result["items"]
+                complete = result.get("possibly_more") is False
+                entry = {"status": "complete" if complete else "partial",
+                         "observed_at": result.get("observed_at"), "count": len(rows),
+                         "possibly_more": result.get("possibly_more"), "coverage": COVERAGE[kind]}
+                if kind == "pools":
+                    entry["online"] = sum(r.get("status") == "ONLINE" for r in rows)
+                    entry["exceptions"] = [r for r in rows if r.get("status") != "ONLINE" or r.get("healthy") is False or r.get("warning") is True]
+                    entry["unknown_health"] = sum(r.get("healthy") is None for r in rows)
+                elif kind == "apps":
+                    entry["running"] = sum(r.get("state") == "RUNNING" for r in rows)
+                    entry["exceptions"] = [r for r in rows if r.get("state") != "RUNNING"]
+                    entry["updates"] = [r["name"] for r in rows if r.get("upgrade_available") is True or r.get("image_updates_available") is True]
+                    entry["unknown_update_flags"] = sum(r.get("upgrade_available") is None or r.get("image_updates_available") is None for r in rows)
+                elif kind == "alerts":
+                    entry["active"] = [r for r in rows if r.get("dismissed") is False]
+                    entry["unknown_dismissal"] = sum(r.get("dismissed") is None for r in rows)
+                else:
+                    entry["tasks"] = rows
+                groups[kind] = entry
+    except TimeoutError:
+        pass
+    for kind in HEALTH_GROUPS:
+        groups.setdefault(kind, {"status": "unavailable", "coverage": COVERAGE[kind],
+                                 "reason": "Workflow deadline or not collected"})
+    return {"workflow": "health_summary", "version": 1,
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+            "collection_complete": all(g["status"] == "complete" for g in groups.values()),
+            "groups": groups,
+            "coverage": "Reported metadata only; no expected-inventory reconciliation, independent replica GUID, backup freshness, database archive, restore, endpoint or maintenance readiness proof."}
 
 
 class BearerGate:
@@ -198,6 +278,21 @@ def build_app(backend, token):
     async def alerts() -> dict:
         """Read alert class, severity, and dismissal metadata. No alert contents."""
         return await read("alerts")
+
+    @mcp.tool()
+    async def snapshot_tasks() -> dict:
+        """Read bounded periodic snapshot task state and standard snapshot timestamp labels."""
+        return await read("snapshot_tasks")
+
+    @mcp.tool()
+    async def replication_tasks() -> dict:
+        """Read bounded replication task and job state. No raw configuration or errors."""
+        return await read("replication_tasks")
+
+    @mcp.tool()
+    async def health_summary() -> dict:
+        """Run the versioned fixed read-only health summary. Not a restore or readiness gate."""
+        return await collect_health(read)
 
     return BearerGate(mcp.http_app(), token)
 
