@@ -37,11 +37,11 @@ async def main():
     transport = StreamableHttpTransport(URL, headers={"Authorization": "Bearer " + token})
     async with Client(transport, timeout=100) as client:
         assert {tool.name for tool in await client.list_tools()} == {
-            "list_functions", "get_function_details", "execute_typescript"}
+            "list_functions", "get_function_details", "execute_typescript", "health_summary"}
         listing = text(await client.call_tool("list_functions", {}))
-        assert all(name in listing for name in ("pools", "apps", "alerts"))
-        details = text(await client.call_tool("get_function_details", {"functions": ["Diagnostics.pools"]}))
-        assert "pools" in details
+        assert all(name in listing for name in ("pools", "apps", "alerts", "snapshot_tasks", "replication_tasks", "health_summary"))
+        details = text(await client.call_tool("get_function_details", {"functions": ["Diagnostics.pools", "Diagnostics.snapshot_tasks", "Diagnostics.replication_tasks", "Diagnostics.health_summary"]}))
+        assert all(name in details for name in ("pools", "snapshot_tasks", "replication_tasks", "health_summary"))
         for name, args in (
             ("execute_bash", {"command": "true"}),
             ("get_function_details", {"functions": ["Diagnostics.app_stop"]}),
@@ -66,7 +66,22 @@ async function run() {
         assert "Code Executed Successfully: true" in output, output[:1000]
         match = re.search(r"# Return Value\s*```json\s*(.*?)\s*```", output, re.S)
         assert match and json.loads(match.group(1)) == {"passed": True, "leaked": False}
-    print("Release images: authenticated ingress, denied calls, raw port isolation and batched diagnostics passed")
+        output = text(await client.call_tool("health_summary", {}))
+        assert "Code Executed Successfully: true" in output, output[:1000]
+        assert "DO_NOT_RETURN_FIXTURE" not in output
+        match = re.search(r"# Return Value\s*```json\s*(.*?)\s*```", output, re.S)
+        assert match, output[:1000]
+        report = json.loads(match.group(1))
+        assert report["workflow"] == "health_summary" and report["version"] == 1
+        assert report["collection_complete"] is True
+        groups = report["groups"]
+        assert groups["pools"]["online"] == 1
+        assert groups["apps"]["running"] == 1 and groups["apps"]["updates"] == ["fixture-app"]
+        assert groups["alerts"]["active"][0]["level"] == "WARNING"
+        assert groups["snapshot_tasks"]["tasks"][0]["last_snapshot"] == "auto-2026-12-29_04-15"
+        assert groups["replication_tasks"]["tasks"][0]["job_state"] == "SUCCESS"
+        assert groups["replication_tasks"]["tasks"][0]["job_percent"] == 100
+    print("Release images: authenticated ingress, denied calls, raw port isolation, batched diagnostics and fixed health workflow passed")
 
 if __name__ == "__main__":
     asyncio.run(asyncio.wait_for(main(), timeout=150))
