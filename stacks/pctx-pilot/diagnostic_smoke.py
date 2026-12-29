@@ -111,7 +111,7 @@ async def check(token):
             assert marker in output and "DO_NOT_RETURN_FIXTURE" not in output
         for name in ("snapshot_tasks", "replication_tasks", "health_summary"):
             output = text_result(await client.call_tool(name, {}))
-            assert "auto-2026-12-29_04-15" in output and "DO_NOT_RETURN_FIXTURE" not in output
+            assert "auto-2025-01-02_04-15" in output and "DO_NOT_RETURN_FIXTURE" not in output
         result = await client.call_tool("app_stop", {}, raise_on_error=False)
         assert result.is_error, "Unexpected mutation tool available"
 
