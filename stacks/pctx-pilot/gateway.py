@@ -47,7 +47,7 @@ def build_gateway(token):
     async def get_function_details(functions: list[str]) -> str:
         """Get TypeScript details for selected read-only diagnostic functions."""
         allowed = {"Diagnostics." + name for name in (
-            "pools", "apps", "alerts", "snapshot_tasks", "replication_tasks", "health_summary"
+            "pools", "apps", "alerts", "snapshotTasks", "replicationTasks", "healthSummary"
         )}
         if not 1 <= len(functions) <= len(allowed) or any(name not in allowed for name in functions):
             raise ValueError("Unknown or excessive diagnostic function request")
@@ -64,7 +64,7 @@ def build_gateway(token):
     async def health_summary() -> str:
         """Run the fixed versioned HomeLab health summary without generating TypeScript. Read-only."""
         return await invoke("execute_typescript", {
-            "code": "async function run() { return await Diagnostics.health_summary(); }"
+            "code": "async function run() { return await Diagnostics.healthSummary(); }"
         })
 
     return BearerGate(mcp.http_app(stateless_http=True), token)
