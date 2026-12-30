@@ -272,6 +272,80 @@ def restricted_ipv6(p, addresses, port):
     return "BASELINE_UNAVAILABLE" if unavailable else "BLOCKED"
 
 
+EXTERNAL_IPV6 = "2606:4700:4700::1111"
+
+
+def admin_ipv6_listener(c):
+    # Read the existing admin network namespace's kernel TCP table. No
+    # entering its mount namespace, no executable from the admin image.
+    pid = c["State"]["Pid"]
+    require(type(pid) is int and pid > 1)
+    with open("/proc/" + str(pid) + "/net/tcp6", "rb") as f:
+        data = f.read(1024 * 1024 + 1)
+    require(0 < len(data) <= 1024 * 1024)
+    rows = data.decode("ascii").splitlines()
+    require(rows and rows[0].split()[:4] == ["sl", "local_address", "remote_address", "st"])
+    found = False
+    for row in rows[1:]:
+        fields = row.split()
+        require(len(fields) >= 4 and re.fullmatch(r"[0-9A-Fa-f]{32}:[0-9A-Fa-f]{4}", fields[1])
+                and re.fullmatch(r"[0-9A-Fa-f]{2}", fields[3]))
+        if fields[1].upper().endswith(":1F40") and fields[3].upper() == "0A":
+            found = True
+    return found
+
+
+def external_route(c=None):
+    # One fixed read-only kernel route lookup. Only a recognized kernel
+    # unreachable response qualifies; failed nsenter or ip is not evidence.
+    args = ["/usr/sbin/ip", "-6", "route", "get", EXTERNAL_IPV6]
+    if c is not None:
+        pid = c["State"]["Pid"]
+        require(type(pid) is int and pid > 1)
+        args = ["/usr/bin/nsenter", "-t", str(pid), "-n", "--"] + args
+    result = subprocess.run(args, env=ENV, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            check=False, timeout=10)
+    if (result.returncode == 2 and not result.stdout.strip()
+            and result.stderr.strip() == b"RTNETLINK answers: Network is unreachable"):
+        return "NO_ROUTE"
+    if result.returncode == 0 and result.stdout.strip() and not result.stderr.strip():
+        return "ROUTE_AVAILABLE"
+    return "UNVERIFIED"
+
+
+def unavailable_admin(p, a, addresses):
+    before = admin_ipv6_listener(a)
+    result = restricted_ipv6(p, addresses, 8000)
+    after = admin_ipv6_listener(a)
+    if result == "REACHABLE":
+        return result
+    if before != after:
+        return "UNVERIFIED"
+    if result == "BASELINE_UNAVAILABLE" and not before and not after:
+        return "NO_LISTENER"
+    # Contradictory positive baseline with no observed listener cannot
+    # certify the expected service. Preserve NO_TARGET for empty addresses.
+    if result == "BLOCKED" and not before:
+        return "UNVERIFIED"
+    return result
+
+
+def unavailable_external(p):
+    before = (external_route(), external_route(p))
+    result = restricted_ipv6(p, [EXTERNAL_IPV6], 443)
+    after = (external_route(), external_route(p))
+    if result == "REACHABLE":
+        return result
+    if before != after or "UNVERIFIED" in before:
+        return "UNVERIFIED"
+    if result == "BASELINE_UNAVAILABLE" and before == ("NO_ROUTE", "NO_ROUTE"):
+        return "NO_ROUTE"
+    if result == "BLOCKED" and before[0] == "NO_ROUTE":
+        return "UNVERIFIED"
+    return result
+
+
 def ipv6_connectivity_checks(cs, nets, lan):
     if not any(n["EnableIPv6"] for n in nets.values()):
         return {"ipv6_scope": "NO_CONFIGURED_IPV6"}
@@ -294,10 +368,10 @@ def ipv6_connectivity_checks(cs, nets, lan):
     require(url.scheme in ("https", "wss") and url.hostname and not url.username
             and not url.password and not url.query and not url.fragment)
     port = url.port or 443
-    checks["ipv6_admin"] = restricted_ipv6(p, admin, 8000)
+    checks["ipv6_admin"] = unavailable_admin(p, a, admin)
     checks["ipv6_nas_api"] = restricted_ipv6(p, resolved_ipv6(url.hostname, port), port)
     checks["ipv6_nas_lan_https"] = restricted_ipv6(p, lan_ipv6(lan), 443)
-    checks["ipv6_external"] = restricted_ipv6(p, ["2606:4700:4700::1111"], 443)
+    checks["ipv6_external"] = unavailable_external(p)
     return checks
 
 
@@ -306,7 +380,7 @@ def assessment(checks):
         return "UNVERIFIED"
     if any(value is False or value == "REACHABLE" for value in checks.values()):
         return "FAIL"
-    if all(value is True or value in ("BLOCKED", "NO_TARGET", "NO_CONFIGURED_IPV6")
+    if all(value is True or value in ("BLOCKED", "NO_TARGET", "NO_CONFIGURED_IPV6", "NO_LISTENER", "NO_ROUTE")
            for value in checks.values()):
         return "PASS"
     return "UNVERIFIED"
