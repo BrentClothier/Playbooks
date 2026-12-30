@@ -37,11 +37,11 @@ async def main():
     transport = StreamableHttpTransport(URL, headers={"Authorization": "Bearer " + token})
     async with Client(transport, timeout=100) as client:
         assert {tool.name for tool in await client.list_tools()} == {
-            "list_functions", "get_function_details", "execute_typescript", "health_summary", "backup_audit", "app_update_audit"}
+            "list_functions", "get_function_details", "execute_typescript", "health_summary", "backup_audit", "app_update_audit", "storage_audit"}
         listing = text(await client.call_tool("list_functions", {}))
-        assert all(name in listing for name in ("pools", "apps", "alerts", "snapshotTasks", "replicationTasks", "healthSummary", "backupAudit", "appUpdateAudit")), listing
-        details = text(await client.call_tool("get_function_details", {"functions": ["Diagnostics.pools", "Diagnostics.snapshotTasks", "Diagnostics.replicationTasks", "Diagnostics.healthSummary", "Diagnostics.backupAudit", "Diagnostics.appUpdateAudit"]}))
-        assert all(name in details for name in ("pools", "snapshotTasks", "replicationTasks", "healthSummary", "backupAudit", "appUpdateAudit")), details
+        assert all(name in listing for name in ("pools", "apps", "alerts", "snapshotTasks", "replicationTasks", "healthSummary", "backupAudit", "appUpdateAudit", "storageAudit")), listing
+        details = text(await client.call_tool("get_function_details", {"functions": ["Diagnostics.pools", "Diagnostics.snapshotTasks", "Diagnostics.replicationTasks", "Diagnostics.healthSummary", "Diagnostics.backupAudit", "Diagnostics.appUpdateAudit", "Diagnostics.storageAudit"]}))
+        assert all(name in details for name in ("pools", "snapshotTasks", "replicationTasks", "healthSummary", "backupAudit", "appUpdateAudit", "storageAudit")), details
         for name, args in (
             ("execute_bash", {"command": "true"}),
             ("get_function_details", {"functions": ["Diagnostics.app_stop"]}),
@@ -104,6 +104,20 @@ async function run() {
         assert updates["items"][0]["classification"] == "same_reported_application_version"
         assert updates["items"][0]["installed_app_version"] == "2.3.4"
         assert updates["items"][0]["latest_catalog_version"] == "1.0.1"
+        output = text(await client.call_tool("storage_audit", {}))
+        assert "Code Executed Successfully: true" in output, output[:1000]
+        assert "DO_NOT_RETURN_FIXTURE" not in output
+        match = re.search(r"# Return Value\s*```json\s*(.*?)\s*```", output, re.S)
+        assert match, output[:1000]
+        storage = json.loads(match.group(1))
+        assert storage["workflow"] == "storage_audit" and storage["version"] == 1
+        assert storage["inventory_complete"] and storage["maintenance_authorized"] is False
+        pool = storage["items"][0]
+        assert pool["allocated_percent"] == 25 and pool["fragmentation_percent"] == 24
+        assert pool["vdevs"]["leaf_disks"] == 2 and pool["vdevs"]["non_online_disks"] == 1
+        assert pool["vdevs"]["error_counter_nodes"] == 1
+        assert pool["vdevs"]["nodes_with_reported_errors"] == 1
+        assert pool["latest_reported_scan"]["errors"] == 0
     print("Release images: authenticated ingress, denied calls, raw port isolation, batched diagnostics and fixed health/backup workflows passed")
 
 if __name__ == "__main__":
