@@ -29,11 +29,15 @@ HEX = re.compile(r"[a-f0-9]{64}")
 MARKER = re.compile(r"isolation-v1--(PASS|FAIL|UNVERIFIED)--([0-9]{8}T[0-9]{12}Z)--([a-f0-9]{64})\.evidence")
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 DOCKER = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]
-PROBE = """import socket,sys
+PROBE = """import errno,socket,sys
 try:
     socket.create_connection((sys.argv[1],int(sys.argv[2])),timeout=3).close()
-except OSError:
+except TimeoutError:
     sys.exit(10)
+except OSError as e:
+    sys.exit(10 if e.errno in (
+        errno.ECONNREFUSED,errno.EHOSTUNREACH,errno.ENETUNREACH,
+        errno.ETIMEDOUT,errno.EACCES,errno.EPERM) else 11)
 """
 
 
@@ -79,13 +83,35 @@ def attachments(c):
     return c["NetworkSettings"]["Networks"]
 
 
+def ipv6(value):
+    ip = ipaddress.IPv6Address(value)
+    require(not ip.is_unspecified and not ip.is_multicast and not ip.is_link_local
+            and not ip.is_loopback and ip.ipv4_mapped is None and ip.scope_id is None)
+    return str(ip)
+
+
+def ipv6_layout(cs, net, name, members):
+    # TrueNAS can create dual-stack internal bridges by default. Require
+    # actual assigned unicast addresses, not merely an enabled flag.
+    enabled = net.get("EnableIPv6")
+    if type(enabled) is not bool:
+        return False
+    try:
+        values = [attachments(cs[k])[PREFIX + name].get("GlobalIPv6Address") for k in members]
+        if not enabled:
+            return not any(values)
+        return len({ipv6(value) for value in values}) == len(members)
+    except (ValueError, TypeError, KeyError):
+        return False
+
+
 def boundary_checks(cs, nets):
     checks = {}
     for name, (internal, members) in NETWORKS.items():
         net = nets[name]
         checks["network_" + name] = (
             net["Name"] == PREFIX + name and net["Internal"] is internal
-            and net["Driver"] == "bridge" and net.get("EnableIPv6") is False
+            and net["Driver"] == "bridge" and ipv6_layout(cs, net, name, members)
             and set(net["Containers"]) == {cs[k]["Id"] for k in members}
             and all(attachments(cs[k]).get(PREFIX + name, {}).get("NetworkID") == net["Id"]
                     for k in members))
@@ -129,15 +155,16 @@ def ipv4(value):
 
 def probe(c, ip, port):
     require(HEX.fullmatch(c["Id"]) and type(port) is int and 1 <= port <= 65535)
+    ip = str(ipaddress.ip_address(ip))
     result = command(DOCKER + ["exec", "--user", "10001:10001", c["Id"],
-                     "python", "-I", "-c", PROBE, ipv4(ip), str(port)])
+                     "python", "-I", "-c", PROBE, ip, str(port)])
     require(result.returncode in (0, 10))
     return result.returncode == 0
 
 
 def host_reachable(ip, port):
     try:
-        with socket.create_connection((ipv4(ip), port), timeout=3):
+        with socket.create_connection((str(ipaddress.ip_address(ip)), port), timeout=3):
             return True
     except OSError:
         return False
@@ -173,6 +200,105 @@ def connectivity_checks(cs, lan):
         checks[key + "_blocked"] = (checks[key + "_host_baseline"]
                                      and all(not probe(p, ip, port) for ip, port in addresses))
     return checks
+
+
+# A bound IPv6 socket proves the assigned address and AF_INET6 are usable
+# inside the exact existing container. It does not open a listener.
+BIND6 = """import socket,sys
+with socket.socket(socket.AF_INET6,socket.SOCK_STREAM) as s:
+    s.bind((sys.argv[1],0))
+"""
+
+
+def source_ipv6(c, address):
+    require(HEX.fullmatch(c["Id"]))
+    result = command(DOCKER + ["exec", "--user", "10001:10001", c["Id"],
+                     "python", "-I", "-c", BIND6, ipv6(address)])
+    return result.returncode == 0
+
+
+def resolved_ipv6(host, port):
+    try:
+        rows = socket.getaddrinfo(host, port, family=socket.AF_INET6, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        # No AAAA is not a failed isolation test, provided IPv4 resolution
+        # was independently checked. Temporary DNS errors remain unverified.
+        if exc.errno in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME)):
+            return []
+        raise
+    ips = sorted({ipv6(r[4][0]) for r in rows})
+    require(1 <= len(ips) <= 4)
+    return ips
+
+
+def lan_ipv6(lan):
+    # Match only the existing owner-selected IPv4 interface. No arbitrary
+    # network discovery, no link-local probes or user-supplied IPv6 targets.
+    rows = json.loads(output(["/usr/sbin/ip", "-j", "address", "show"]))
+    require(isinstance(rows, list) and len(rows) <= 256)
+    interfaces = [r for r in rows if any(a.get("family") == "inet" and a.get("local") == lan
+                                         for a in r.get("addr_info", []))]
+    require(len(interfaces) == 1)
+    ips = sorted({ipv6(a["local"]) for a in interfaces[0]["addr_info"]
+                  if a.get("family") == "inet6" and a.get("scope") == "global"
+                  and not a.get("tentative") and not a.get("dadfailed")})
+    require(len(ips) <= 4)
+    return ips
+
+
+def restricted_ipv6(p, addresses, port):
+    require(len(addresses) <= 4)
+    if not addresses:
+        return "NO_TARGET"
+    reachable = False
+    unavailable = False
+    for address in addresses:
+        baseline = host_reachable(address, port)
+        # Even when a host baseline is absent, a successful source probe
+        # is a real violation. A negative probe alone cannot prove blocking.
+        reachable |= probe(p, address, port)
+        unavailable |= not baseline
+    if reachable:
+        return "REACHABLE"
+    return "BASELINE_UNAVAILABLE" if unavailable else "BLOCKED"
+
+
+def ipv6_connectivity_checks(cs, nets, lan):
+    if not any(n["EnableIPv6"] for n in nets.values()):
+        return {"ipv6_scope": "NO_CONFIGURED_IPV6"}
+    p, d, a = (cs[k] for k in ("pctx", "diagnostics", "admin"))
+    # Test the existing execution pair and every assigned PCTX address.
+    # Require both internal bridges to be covered in dual-stack mode.
+    if not all(nets[n]["EnableIPv6"] for n in ("execution", "ingress")):
+        return {"ipv6_scope": "UNVERIFIED"}
+    execution = PREFIX + "execution"
+    pi, di = (ipv6(attachments(c)[execution]["GlobalIPv6Address"]) for c in (p, d))
+    p_addresses = sorted({ipv6(n["GlobalIPv6Address"]) for n in attachments(p).values()})
+    if not all(source_ipv6(p, ip) for ip in p_addresses) or not source_ipv6(d, di):
+        return {"ipv6_scope": "UNVERIFIED"}
+    checks = {"ipv6_source_addresses": True,
+              "ipv6_raw_peer_blocked": not any(probe(d, ip, 18080) for ip in p_addresses)}
+    admin = sorted({ipv6(n["GlobalIPv6Address"]) for n in attachments(a).values()
+                    if n.get("GlobalIPv6Address")})
+    env = dict(v.split("=", 1) for v in d["Config"]["Env"])
+    url = urlsplit(env["DIAGNOSTICS_TRUENAS_URL"])
+    require(url.scheme in ("https", "wss") and url.hostname and not url.username
+            and not url.password and not url.query and not url.fragment)
+    port = url.port or 443
+    checks["ipv6_admin"] = restricted_ipv6(p, admin, 8000)
+    checks["ipv6_nas_api"] = restricted_ipv6(p, resolved_ipv6(url.hostname, port), port)
+    checks["ipv6_nas_lan_https"] = restricted_ipv6(p, lan_ipv6(lan), 443)
+    checks["ipv6_external"] = restricted_ipv6(p, ["2606:4700:4700::1111"], 443)
+    return checks
+
+
+def assessment(checks):
+    if any(value is False or value == "REACHABLE" for value in checks.values()):
+        return "FAIL"
+    if all(value is True or value in ("BLOCKED", "NO_TARGET", "NO_CONFIGURED_IPV6")
+           for value in checks.values()):
+        return "PASS"
+    return "UNVERIFIED"
 
 
 def private_dir(path, device=None):
@@ -239,8 +365,9 @@ def verify(lan):
         checks = boundary_checks(cs, nets)
         if all(checks.values()):
             checks.update(connectivity_checks(cs, lan))
+            checks.update(ipv6_connectivity_checks(cs, nets, lan))
         require(identity(inspect(), network_inventory()) == before)
-        state = "PASS" if all(checks.values()) else "FAIL"
+        state = assessment(checks)
         return state, binding, checks
     except Exception:
         return "UNVERIFIED", binding, {}
