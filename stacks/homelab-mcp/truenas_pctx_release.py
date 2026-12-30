@@ -613,7 +613,7 @@ async def read_isolation(plan_id):
         return {**base, "state": "UNAVAILABLE_OR_INCONSISTENT"}
 
 
-async def finish(plan_id, confirmation, functional_reviewed, isolation_reviewed):
+async def finish(plan_id, confirmation, functional_reviewed, isolation_reviewed, host_evidence_reviewed=False):
     require(enabled() and functional_reviewed is True and isolation_reviewed is True
             and exact_hex(plan_id) and confirmation == "finish:pctx:" + plan_id,
             "Explicit opt-in, exact confirmation and owner functional/isolation review required.")
@@ -623,6 +623,12 @@ async def finish(plan_id, confirmation, functional_reviewed, isolation_reviewed)
         result = await status(plan_id)
         require(result["state"] == "SUCCESS" and result["runtime_references_verified"] is True,
                 "Tracked successful job and exact saved/running references required.")
+        if host_evidence_reviewed is True:
+            evidence = await read_isolation(plan_id)
+            require(evidence.get("isolation_verified") is True,
+                    "Fresh matching host isolation evidence required.")
+            rec["isolation_evidence"] = {"source": "host-marker-v1",
+                                         "checked_at": evidence["checked_at"]}
         rec.update(phase="COMPLETE", completed_at=tn._utc_now().isoformat())
         save(receipt_path(plan_id), rec)
         return {"app": APP, "plan_id": plan_id, "state": "COMPLETE", "coverage": COVERAGE}
@@ -661,9 +667,11 @@ def register(mcp):
 
     @mcp.tool
     async def pctx_release_finish(plan_id: str, confirmation: str, functional_reviewed: bool = False,
-                                  isolation_reviewed: bool = False):
-        """Close successful PCTX release only after separately approved owner tests."""
-        return await finish(plan_id, confirmation, functional_reviewed, isolation_reviewed)
+                                  isolation_reviewed: bool = False,
+                                  host_evidence_reviewed: bool = False):
+        """Close successful release after owner review. Host evidence mode also rechecks the fresh marker; manual tests remain supported."""
+        return await finish(plan_id, confirmation, functional_reviewed, isolation_reviewed,
+                            host_evidence_reviewed)
 
     @mcp.tool
     async def pctx_release_rollback_plan(plan_id: str):
