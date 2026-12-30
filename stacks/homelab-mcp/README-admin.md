@@ -585,8 +585,9 @@ admin credential gate remains required. No new PCTX network access or privileges
 
 1. Verify the exact reviewed main merge commit, successful PCTX release push
    workflow and its publish logs (both digests). Supply only commit SHA and
-   both sha256 digests to pctx_release_preflight/plan. Fixed public GitHub and
-   GHCR endpoints verify the successful main workflow, both commit tags,
+   both sha256 digests to pctx_release_plan. The no-argument preflight checks
+   the current baseline even when no new release is available. Fixed public GitHub and
+   GHCR endpoints verify the successful main workflow and its successful validation/publication jobs, both commit tags,
    manifest content hashes and Linux amd64 index descriptors. This is not
    signed provenance or proof of immutable tag history. Owner must verify
    the published pair against CI logs and release content. Public package
@@ -616,12 +617,16 @@ admin credential gate remains required. No new PCTX network access or privileges
    forbidden connectivity. Owner approves functional/isolation review
    and exact finish:pctx:<plan_id> to close the receipt. Do not equate
    job success with a verified deployment. No claim of full recovery.
-5. Rollback plan/apply are deliberately limited to a completed release
-   whose exact target config and running refs still match. Check both
+5. Rollback plan/apply are deliberately limited to an exact prior release
+   whose target config and running refs still match. A pending receipt is
+   eligible only when its tracked update job succeeded; do not falsely mark
+   a failed functional/isolation test complete to obtain rollback access. Check both
    previous pinned manifests remain available; reconstruct the exact prior
    config by changing only the two images; require fresh recovery and a
    separately approved rollback confirmation. Track and finish identically.
-   Failure, missing job, drift or uncertain submission requires independent
+   A completed, exact linked rollback resolves the original pending fence
+   without rewriting its historical receipt. Failed update jobs, missing jobs,
+   drift or uncertain submission require independent
    owner UI/console recovery; no automated retry, force, reset, receipt
    deletion or rollback of unknown state. The unresolved receipt blocks
    future writes pending owner investigation. Retain stopped original
