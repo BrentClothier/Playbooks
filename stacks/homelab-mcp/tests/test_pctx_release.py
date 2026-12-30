@@ -46,6 +46,32 @@ class LayoutTests(unittest.TestCase):
             after["services"][name]["image"] = ref
         self.assertEqual(after, cfg)
 
+    def test_truenas_empty_ipam_preserved_without_normalizing_config(self):
+        cfg, _, _, _ = fixture()
+        for net in cfg["networks"].values():
+            net["ipam"] = {}
+        saved = copy.deepcopy(cfg)
+        p.config_layout(cfg)
+        after = p.candidate(cfg, NEW)
+        self.assertEqual(cfg, saved)
+        self.assertEqual(after["networks"], saved["networks"])
+        for name, ref in OLD.items():
+            after["services"][name]["image"] = ref
+        self.assertEqual(after, saved)
+        for invalid in (None, [], {"config": []}, {"driver": "default"},
+                        {"config": [{"subnet": "172.30.0.0/24"}]},
+                        {"config": [{"gateway": "172.30.0.1"}]}):
+            bad = copy.deepcopy(saved)
+            bad["networks"]["execution"]["ipam"] = invalid
+            with self.subTest(ipam=invalid), self.assertRaises(ValueError):
+                p.config_layout(bad)
+        for change in ({"internal": False}, {"external": True},
+                       {"name": "unreviewed"}, {"driver": "host"}):
+            bad = copy.deepcopy(saved)
+            bad["networks"]["execution"].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                p.config_layout(bad)
+
     def test_reject_unsafe_layouts_and_digests(self):
         for key, value in (("privileged", True), ("ports", ["80:80"]),
                            ("volumes", ["/:/host"]), ("environment", {"SECRET": "private"}),
