@@ -37,11 +37,11 @@ async def main():
     transport = StreamableHttpTransport(URL, headers={"Authorization": "Bearer " + token})
     async with Client(transport, timeout=100) as client:
         assert {tool.name for tool in await client.list_tools()} == {
-            "list_functions", "get_function_details", "execute_typescript", "health_summary"}
+            "list_functions", "get_function_details", "execute_typescript", "health_summary", "backup_audit"}
         listing = text(await client.call_tool("list_functions", {}))
-        assert all(name in listing for name in ("pools", "apps", "alerts", "snapshotTasks", "replicationTasks", "healthSummary")), listing
-        details = text(await client.call_tool("get_function_details", {"functions": ["Diagnostics.pools", "Diagnostics.snapshotTasks", "Diagnostics.replicationTasks", "Diagnostics.healthSummary"]}))
-        assert all(name in details for name in ("pools", "snapshotTasks", "replicationTasks", "healthSummary")), details
+        assert all(name in listing for name in ("pools", "apps", "alerts", "snapshotTasks", "replicationTasks", "healthSummary", "backupAudit")), listing
+        details = text(await client.call_tool("get_function_details", {"functions": ["Diagnostics.pools", "Diagnostics.snapshotTasks", "Diagnostics.replicationTasks", "Diagnostics.healthSummary", "Diagnostics.backupAudit"]}))
+        assert all(name in details for name in ("pools", "snapshotTasks", "replicationTasks", "healthSummary", "backupAudit")), details
         for name, args in (
             ("execute_bash", {"command": "true"}),
             ("get_function_details", {"functions": ["Diagnostics.app_stop"]}),
@@ -81,7 +81,19 @@ async function run() {
         assert groups["snapshot_tasks"]["tasks"][0]["last_snapshot"] == "auto-2025-01-02_04-15"
         assert groups["replication_tasks"]["tasks"][0]["job_state"] == "SUCCESS"
         assert groups["replication_tasks"]["tasks"][0]["job_percent"] == 100
-    print("Release images: authenticated ingress, denied calls, raw port isolation, batched diagnostics and fixed health workflow passed")
+        output = text(await client.call_tool("backup_audit", {}))
+        assert "Code Executed Successfully: true" in output, output[:1000]
+        assert all(private not in output for private in ("DO_NOT_RETURN_FIXTURE", "USB_Storage_Space", "12345"))
+        match = re.search(r"# Return Value\s*```json\s*(.*?)\s*```", output, re.S)
+        assert match, output[:1000]
+        audit = json.loads(match.group(1))
+        assert audit["workflow"] == "backup_audit" and audit["version"] == 1
+        assert audit["task_inventory_complete"] is True
+        assert set(audit["profiles"]) == {"nvme-appdata", "personal", "sata-appdata"}
+        assert all(p["root_pair"] == "stale" and p["assessment"] == "root_pair_stale"
+                   and p["expected_layout_matches"] is True and p["snapshot_labels_match"] is True
+                   for p in audit["profiles"].values())
+    print("Release images: authenticated ingress, denied calls, raw port isolation, batched diagnostics and fixed health/backup workflows passed")
 
 if __name__ == "__main__":
     asyncio.run(asyncio.wait_for(main(), timeout=150))
