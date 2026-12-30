@@ -51,8 +51,8 @@ def flag(value):
 
 
 def number(value):
-    return value if (type(value) in (int, float) and math.isfinite(value)
-                     and value >= 0) else None
+    return value if (type(value) in (int, float) and 0 <= value <= 2**64
+                     and math.isfinite(value)) else None
 
 
 def stamp(value):
@@ -167,6 +167,7 @@ def assess(archive, restore, mounts, replicated):
             and restore["last_success_within_8d"] is True
             and (restore["last_success"] or {}).get("state") == "RESTORE_VERIFIED"
             and (restore["last_success"] or {}).get("checked_at_utc") is not None
+            and mounts["reported_running"] is True
             and mounts["expected_mounts_observed"] is True and replicated is True):
         return "FRESH_DATABASE_AND_EXPECTED_REPLICA_EVIDENCE"
     return "INCOMPLETE_OR_UNVERIFIED"
@@ -204,6 +205,10 @@ async def collect(*, budget=50, per_read=12):
     ha["latest_archive_utc"] = stamp(raw.get("latest_mtime_utc")) if isinstance(raw, dict) else None
     ha["age_hours"] = number(raw.get("mtime_age_hours")) if isinstance(raw, dict) else None
     ha["matching_archive_count"] = number(raw.get("automatic_archive_count")) if isinstance(raw, dict) else None
+    ha["latest_mtime_utc"] = ha.pop("latest_archive_utc")
+    ha["mtime_fresh_within_36h"] = ha.pop("fresh_within_36h")
+    ha["mtime_age_hours"] = ha.pop("age_hours")
+    ha["automatic_archive_count"] = ha.pop("matching_archive_count")
     ha["manager_correlation_verified"] = False
     ha["full_restore_verified"] = False
     complete = all(i["archive"]["metadata_verified"] is True
