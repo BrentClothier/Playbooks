@@ -160,7 +160,8 @@ class ReleaseTests(unittest.IsolatedAsyncioTestCase):
         rec = {"plan_id": public["plan_id"], "plan": plan, "phase": "PENDING",
                "job_id": 42, "submitted_at": datetime.now(timezone.utc).isoformat()}
         p.save(p.receipt_path(public["plan_id"]), rec, initial=True)
-        self.assertFalse((await p.preview(rollback_of=public["plan_id"]))["plan_available"])
+        with patch.object(p, "job_state", AsyncMock(return_value="FAILED")):
+            self.assertFalse((await p.preview(rollback_of=public["plan_id"]))["plan_available"])
         new_live = (after, NEW, self.live[2], {n: "a" * 64 for n in IDS})
         with patch.object(p, "job_state", AsyncMock(return_value="SUCCESS")):
             out = await p.status(public["plan_id"])
@@ -178,6 +179,30 @@ class ReleaseTests(unittest.IsolatedAsyncioTestCase):
         drift[0]["services"]["pctx"]["restart"] = "always"
         self.current.return_value = drift
         self.assertFalse((await p.preview(rollback_of=public["plan_id"]))["plan_available"])
+
+    async def test_verified_pending_release_can_be_rolled_back_without_false_finish(self):
+        public, plan, after = await p.context(COMMIT, NEW)
+        original_id = public["plan_id"]
+        rec = {"plan_id": original_id, "plan": plan, "phase": "PENDING",
+               "job_id": 42, "submitted_at": datetime.now(timezone.utc).isoformat()}
+        p.save(p.receipt_path(original_id), rec, initial=True)
+        self.current.return_value = (after, NEW, self.live[2], {n: "a" * 64 for n in IDS})
+        with patch.object(p, "job_state", AsyncMock(return_value="SUCCESS")):
+            rollback, rp, original = await p.context(rollback_of=original_id)
+            self.assertEqual(original, self.live[0])
+            self.assertEqual(p.load(original_id)["phase"], "PENDING")
+            self.assertFalse((await p.preview(COMMIT, OLD))["plan_available"])
+            rid = rollback["plan_id"]
+            rr = {"plan_id": rid, "plan": rp, "phase": "PENDING",
+                  "job_id": 43, "submitted_at": datetime.now(timezone.utc).isoformat()}
+            p.save(p.receipt_path(rid), rr, initial=True)
+            self.current.return_value = self.live
+            with self.assertRaises(ValueError):
+                p.prior_clear()
+            await p.finish(rid, "finish:pctx:" + rid, True, True)
+            p.prior_clear()
+            self.assertEqual(p.load(original_id)["phase"], "PENDING")
+            self.assertEqual(p.load(rid)["phase"], "COMPLETE")
 
     async def test_current_rejects_wrong_application_and_mounts(self):
         self.current.side_effect = None
@@ -223,11 +248,19 @@ class EvidenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_successful_main_release_required(self):
         row = {"head_sha": COMMIT, "head_branch": "main", "event": "push",
                "status": "completed", "conclusion": "success", "id": 42}
-        with patch.object(p, "bounded_json", AsyncMock(return_value=(
-            {"workflow_runs": [row]}, None, None))), \
+        jobs = {"total_count": 2, "jobs": [
+            {"name": name, "status": "completed", "conclusion": "success"}
+            for name in ("validate", "publish")]}
+        async def read(client, url, **kwargs):
+            return (jobs if url.endswith("/jobs") else {"workflow_runs": [row]}, None, None)
+        with patch.object(p, "bounded_json", AsyncMock(side_effect=read)), \
              patch.object(p, "manifest", AsyncMock()) as manifest:
             self.assertEqual(await p.published_pair(COMMIT, NEW), 42)
             self.assertEqual(manifest.await_count, 2)
+            jobs["jobs"][1]["conclusion"] = "skipped"
+            with self.assertRaises(ValueError):
+                await p.published_pair(COMMIT, NEW)
+            jobs["jobs"][1]["conclusion"] = "success"
             row["event"] = "pull_request"
             with self.assertRaises(ValueError):
                 await p.published_pair(COMMIT, NEW)
