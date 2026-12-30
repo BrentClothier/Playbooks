@@ -124,6 +124,7 @@ async def retained_pair(refs):
 def config_layout(config):
     require(isinstance(config, dict) and set(config) <= {"services", "networks", "name", "version"},
             "Unsupported private Compose layout.")
+    require(config.get("name", "ix-homelab-pctx") == "ix-homelab-pctx", "Unexpected Compose project.")
     services = config.get("services")
     networks = config.get("networks")
     require(isinstance(services, dict) and set(services) == set(NETWORKS)
@@ -132,6 +133,7 @@ def config_layout(config):
     for name, net in networks.items():
         require(isinstance(net, dict) and set(net) <= {"driver", "internal", "name", "external"}
                 and net.get("driver", "bridge") == "bridge" and not net.get("external")
+                and net.get("name", "ix-homelab-pctx_" + name) == "ix-homelab-pctx_" + name
                 and net.get("internal", False) is (name in {"execution", "ingress"}),
                 "Unexpected network configuration.")
     paths = {}
@@ -153,7 +155,9 @@ def config_layout(config):
         if name != "tunnel":
             require(s.get("read_only") is True and s.get("cap_drop") == ["ALL"]
                     and s.get("security_opt") == ["no-new-privileges:true"]
-                    and s.get("user") == "10001:10001", "Diagnostic security configuration differs.")
+                    and s.get("user") == "10001:10001"
+                    and not s.get("command") and not s.get("entrypoint"),
+                    "Diagnostic security configuration differs.")
         files = s.get("env_file")
         require(isinstance(files, list) and len(files) == 1 and isinstance(files[0], dict)
                 and set(files[0]) <= {"path", "format", "required"}
@@ -351,6 +355,35 @@ async def context(commit=None, refs=None, rollback_of=None):
     return public, plan, after
 
 
+async def baseline_preflight():
+    """Verify current prerequisites even when no new release exists."""
+    async with LOCK:
+        result = {"app": APP, "enabled": enabled(), "execution_ready": False,
+                  "checks": {"prior_receipts_clear": False, "exact_config_and_runtime_refs": False,
+                             "recent_config_replica": False, "retained_pair_available": False},
+                  "coverage": COVERAGE}
+        try:
+            async with asyncio.timeout(90):
+                prior_clear()
+                result["checks"]["prior_receipts_clear"] = True
+                config, refs, paths, ids = await current()
+                result["checks"]["exact_config_and_runtime_refs"] = True
+                result["current_refs"] = refs
+                baseline = await recovery(paths)
+                result["checks"]["recent_config_replica"] = True
+                result["recovery_snapshot"] = baseline["snapshot"]
+                await retained_pair(refs)
+                result["checks"]["retained_pair_available"] = True
+                live, _, _, live_ids = await current()
+                require(fingerprint(live) == fingerprint(config) and live_ids == ids,
+                        "Current configuration changed.")
+                result["stable_source"] = True
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError,
+                TimeoutError, httpx.HTTPError):
+            result["stable_source"] = False
+        return result
+
+
 async def preview(commit=None, refs=None, rollback_of=None):
     async with LOCK:
         try:
@@ -467,9 +500,9 @@ async def finish(plan_id, confirmation, functional_reviewed, isolation_reviewed)
 
 def register(mcp):
     @mcp.tool
-    async def pctx_release_preflight(commit: str, diagnostics_digest: str, pctx_digest: str):
-        """Review exact published PCTX pair, config, replica metadata and prior receipt. Read-only."""
-        return await preview(commit, refs_for(diagnostics_digest, pctx_digest))
+    async def pctx_release_preflight():
+        """Review current PCTX config, running references, retained manifests and replica evidence. Read-only."""
+        return await baseline_preflight()
 
     @mcp.tool
     async def pctx_release_plan(commit: str, diagnostics_digest: str, pctx_digest: str):
