@@ -218,6 +218,15 @@ def source_ipv6(c, address):
 
 
 def resolved_ipv6(host, port):
+    # A numeric IPv4 endpoint has no AAAA lookup.
+    try:
+        numeric = ipaddress.ip_address(host)
+    except ValueError:
+        numeric = None
+    if isinstance(numeric, ipaddress.IPv4Address):
+        return []
+    if isinstance(numeric, ipaddress.IPv6Address):
+        return [ipv6(str(numeric))]
     try:
         rows = socket.getaddrinfo(host, port, family=socket.AF_INET6, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
@@ -272,12 +281,12 @@ def ipv6_connectivity_checks(cs, nets, lan):
     if not all(nets[n]["EnableIPv6"] for n in ("execution", "ingress")):
         return {"ipv6_scope": "UNVERIFIED"}
     execution = PREFIX + "execution"
-    pi, di = (ipv6(attachments(c)[execution]["GlobalIPv6Address"]) for c in (p, d))
+    di = ipv6(attachments(d)[execution]["GlobalIPv6Address"])
     p_addresses = sorted({ipv6(n["GlobalIPv6Address"]) for n in attachments(p).values()})
     if not all(source_ipv6(p, ip) for ip in p_addresses) or not source_ipv6(d, di):
         return {"ipv6_scope": "UNVERIFIED"}
     checks = {"ipv6_source_addresses": True,
-              "ipv6_raw_peer_blocked": not any(probe(d, ip, 18080) for ip in p_addresses)}
+              "ipv6_raw_peer_unreachable": not any(probe(d, ip, 18080) for ip in p_addresses)}
     admin = sorted({ipv6(n["GlobalIPv6Address"]) for n in attachments(a).values()
                     if n.get("GlobalIPv6Address")})
     env = dict(v.split("=", 1) for v in d["Config"]["Env"])
@@ -293,6 +302,8 @@ def ipv6_connectivity_checks(cs, nets, lan):
 
 
 def assessment(checks):
+    if not checks:
+        return "UNVERIFIED"
     if any(value is False or value == "REACHABLE" for value in checks.values()):
         return "FAIL"
     if all(value is True or value in ("BLOCKED", "NO_TARGET", "NO_CONFIGURED_IPV6")
