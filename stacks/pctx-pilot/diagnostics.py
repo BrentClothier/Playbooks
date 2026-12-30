@@ -388,6 +388,97 @@ async def collect_backup(backend, timeout=65, now=None):
                          "database archives, HA backups, offsite copies, restore or maintenance readiness proof.")}
 
 
+# Separate projection: leave existing apps and health_summary contracts unchanged.
+def audit_version(value):
+    return value if isinstance(value, str) and re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,79}", value) else None
+
+
+def audit_app_updates(rows):
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows[:MAX_ROWS]):
+        raise ValueError("Invalid application inventory")
+    items = []
+    for row in rows[:MAX_ROWS]:
+        name = audit_version(row.get("name"))
+        installed_catalog = audit_version(row.get("version"))
+        display = audit_version(row.get("human_version"))
+        target_catalog = audit_version(row.get("latest_version"))
+        target_app = audit_version(row.get("latest_app_version"))
+        installed_app = None
+        # TrueNAS catalog human_version convention: app_version + "_" + catalog version.
+        # Do not guess when the suffix is absent, or treat custom versions as upstream versions.
+        custom = row.get("custom_app")
+        custom = custom if type(custom) is bool else None
+        if custom is False and display and installed_catalog:
+            suffix = "_" + installed_catalog
+            if display.endswith(suffix):
+                installed_app = audit_version(display[:-len(suffix)])
+        flags = {field: row[field] if type(row.get(field)) is bool else None
+                 for field in ("upgrade_available", "image_updates_available", "action_required")}
+        catalog_update, image_update = flags["upgrade_available"], flags["image_updates_available"]
+        if catalog_update is None or image_update is None or custom is None:
+            change = "unknown"
+        elif custom:
+            change = "custom_image_update_reported" if image_update else "custom_review_required"
+            if catalog_update:
+                change = "unknown"
+        elif catalog_update:
+            if not all((installed_catalog, target_catalog, installed_app, target_app)):
+                change = "target_or_version_unknown"
+            elif installed_catalog == target_catalog:
+                change = "inconsistent_catalog_metadata"
+            elif installed_app == target_app:
+                change = "same_reported_application_version"
+            else:
+                change = "different_reported_application_version"
+        elif image_update:
+            change = "image_update_reported"
+        elif target_catalog and installed_catalog and target_catalog != installed_catalog:
+            change = "inconsistent_catalog_metadata"
+        else:
+            change = "no_update_reported"
+        state = row.get("state")
+        if not isinstance(state, str) or state not in {
+                "RUNNING", "STOPPED", "STOPPING", "DEPLOYING", "CRASHED", "ERROR"}:
+            state = None
+        items.append({"name": name, "state": state, "custom_app": custom,
+                      "installed_catalog_version": installed_catalog,
+                      "installed_human_version": display,
+                      "installed_app_version": installed_app,
+                      "latest_catalog_version": target_catalog,
+                      "latest_app_version": target_app, **flags,
+                      "classification": change,
+                      "database_review_required": name in {"authentik-catalog", "mealie", "romm", "semaphore"},
+                      "maintenance_authorized": False})
+    names = [item["name"] for item in items]
+    complete = len(rows) < MAX_ROWS and None not in names and len(set(names)) == len(names)
+    return {"items": items, "count": len(items), "inventory_complete": complete,
+            "possibly_more": len(rows) >= MAX_ROWS}
+
+
+APP_AUDIT_COVERAGE = (
+    "Reported app.query metadata and exact version-string comparison only. "
+    "No changelog, security advisory, database engine, runtime digest, backup, restore, "
+    "endpoint or maintenance readiness proof. Same app version is not a harmless update. "
+    "Custom apps require separate release review. Review exact catalog diffs, official "
+    "release notes and direct recovery evidence outside PCTX before recommending maintenance."
+)
+
+
+async def collect_app_updates(backend, timeout=25):
+    report = {"workflow": "app_update_audit", "version": 1,
+              "coverage": APP_AUDIT_COVERAGE, "maintenance_authorized": False}
+    try:
+        async with asyncio.timeout(timeout):
+            report.update(audit_app_updates(await backend.query("apps")))
+        report["status"] = "complete" if report["inventory_complete"] else "partial"
+    except Exception:
+        report.update({"items": None, "count": None, "inventory_complete": False,
+                       "possibly_more": None, "status": "unavailable"})
+    report["observed_at"] = datetime.now(timezone.utc).isoformat()
+    return report
+
+
 class BearerGate:
     """Require one exact bearer header for every HTTP request, including discovery."""
     def __init__(self, app, token):
@@ -456,6 +547,11 @@ def build_app(backend, token):
     async def backup_audit() -> dict:
         """Audit fixed snapshot and replication profiles and recent matching root snapshot identities. Read-only."""
         return await collect_backup(backend)
+
+    @mcp.tool()
+    async def app_update_audit() -> dict:
+        """Audit reported installed and target app versions. Read-only metadata, not upgrade readiness."""
+        return await collect_app_updates(backend)
 
     return BearerGate(mcp.http_app(), token)
 

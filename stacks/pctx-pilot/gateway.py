@@ -47,7 +47,7 @@ def build_gateway(token):
     async def get_function_details(functions: list[str]) -> str:
         """Get TypeScript details for selected read-only diagnostic functions."""
         allowed = {"Diagnostics." + name for name in (
-            "pools", "apps", "alerts", "snapshotTasks", "replicationTasks", "healthSummary", "backupAudit"
+            "pools", "apps", "alerts", "snapshotTasks", "replicationTasks", "healthSummary", "backupAudit", "appUpdateAudit"
         )}
         if not 1 <= len(functions) <= len(allowed) or any(name not in allowed for name in functions):
             raise ValueError("Unknown or excessive diagnostic function request")
@@ -72,6 +72,13 @@ def build_gateway(token):
         """Run the fixed read-only backup root-pair audit without generating TypeScript."""
         return await invoke("execute_typescript", {
             "code": "async function run() { return await Diagnostics.backupAudit(); }"
+        })
+
+    @mcp.tool()
+    async def app_update_audit() -> str:
+        """Run fixed read-only app version audit; no changelog fetch or maintenance."""
+        return await invoke("execute_typescript", {
+            "code": "async function run() { return await Diagnostics.appUpdateAudit(); }"
         })
 
     return BearerGate(mcp.http_app(stateless_http=True), token)

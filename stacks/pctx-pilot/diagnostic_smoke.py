@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
-from diagnostics import TrueNASReadOnly, project, settings, QUERIES, collect_health, HEALTH_GROUPS, collect_backup, backup_query, root_pair_evidence, BACKUP_PROFILES
+from diagnostics import TrueNASReadOnly, project, settings, QUERIES, collect_health, HEALTH_GROUPS, collect_backup, backup_query, root_pair_evidence, BACKUP_PROFILES, audit_app_updates, collect_app_updates
 from smoke import wait_for_port, text_result, FIXTURE, PCTX
 
 
@@ -94,6 +94,32 @@ async def check_transport():
             raise AssertionError("Accepted unapproved snapshot query")
     from diagnostic_fixture import Fixture
     fixture = Fixture()
+    updates = await collect_app_updates(fixture)
+    assert updates["inventory_complete"] and updates["status"] == "complete"
+    assert updates["items"][0]["classification"] == "same_reported_application_version"
+    assert updates["items"][0]["installed_app_version"] == "2.3.4"
+    assert updates["items"][0]["latest_catalog_version"] == "1.0.1"
+    assert updates["maintenance_authorized"] is False
+    assert "DO_NOT_RETURN_FIXTURE" not in json.dumps(updates)
+    base = (await fixture.query("apps"))[0]
+    for changes, classification in (
+        ({"latest_app_version": "2.4.0"}, "different_reported_application_version"),
+        ({"latest_app_version": {"secret": "DO_NOT_RETURN_FIXTURE"}}, "target_or_version_unknown"),
+        ({"latest_version": "1.0.0"}, "inconsistent_catalog_metadata"),
+        ({"human_version": "2.3.4"}, "target_or_version_unknown"),
+        ({"upgrade_available": "true"}, "unknown"),
+        ({"custom_app": True, "upgrade_available": False, "image_updates_available": True}, "custom_image_update_reported"),
+        ({"upgrade_available": False, "latest_version": "1.0.0"}, "no_update_reported"),
+    ):
+        item = audit_app_updates([{**base, **changes}])["items"][0]
+        assert item["classification"] == classification, item
+        assert item["maintenance_authorized"] is False
+        assert "DO_NOT_RETURN_FIXTURE" not in json.dumps(item)
+    assert not audit_app_updates([base, base])["inventory_complete"]
+    assert not audit_app_updates([base] * 101)["inventory_complete"]
+    assert audit_app_updates([base] * 101)["possibly_more"]
+    assert not audit_app_updates([{**base, "name": {"secret": "DO_NOT_RETURN_FIXTURE"}}])["inventory_complete"]
+
     audit = await collect_backup(fixture, now=1735794900)
     assert audit["task_inventory_complete"]
     assert set(audit["profiles"]) == set(BACKUP_PROFILES)
@@ -120,6 +146,7 @@ async def check_transport():
         async def query(self, kind, profile=None, suffix=None):
             await asyncio.sleep(1)
             return await super().query(kind, profile, suffix)
+    assert (await collect_app_updates(SlowFixture(), timeout=0.01))["status"] == "unavailable"
     audit = await collect_backup(SlowFixture(), timeout=0.01)
     assert not audit["task_inventory_complete"]
     assert all(r["assessment"] == "deadline_or_unavailable" for r in audit["profiles"].values())
@@ -162,13 +189,15 @@ async def check(token):
         assert response.status_code == 401
     transport = StreamableHttpTransport(FIXTURE, headers={"Authorization": "Bearer " + token})
     async with Client(transport, timeout=30) as client:
-        assert {tool.name for tool in await client.list_tools()} == {"pools", "apps", "alerts", "snapshot_tasks", "replication_tasks", "health_summary", "backup_audit"}
+        assert {tool.name for tool in await client.list_tools()} == {"pools", "apps", "alerts", "snapshot_tasks", "replication_tasks", "health_summary", "backup_audit", "app_update_audit"}
         for name, marker in (("pools", "fixture-pool"), ("apps", "fixture-app"), ("alerts", "FixtureAlert")):
             output = text_result(await client.call_tool(name, {}))
             assert marker in output and "DO_NOT_RETURN_FIXTURE" not in output
         for name in ("snapshot_tasks", "replication_tasks", "health_summary", "backup_audit"):
             output = text_result(await client.call_tool(name, {}))
             assert "auto-2025-01-02_04-15" in output and "DO_NOT_RETURN_FIXTURE" not in output
+        output = text_result(await client.call_tool("app_update_audit", {}))
+        assert "same_reported_application_version" in output and "DO_NOT_RETURN_FIXTURE" not in output
         result = await client.call_tool("app_stop", {}, raise_on_error=False)
         assert result.is_error, "Unexpected mutation tool available"
 
@@ -176,7 +205,7 @@ async def check(token):
         assert {tool.name for tool in await client.list_tools()} == {
             "list_functions", "get_function_details", "execute_typescript"}
         listing = text_result(await client.call_tool("list_functions", {}))
-        assert "Diagnostics" in listing and all(name in listing for name in ("pools", "apps", "alerts", "snapshotTasks", "replicationTasks", "healthSummary", "backupAudit")), listing
+        assert "Diagnostics" in listing and all(name in listing for name in ("pools", "apps", "alerts", "snapshotTasks", "replicationTasks", "healthSummary", "backupAudit", "appUpdateAudit")), listing
         assert "app_stop" not in listing
         output = text_result(await client.call_tool("execute_typescript", {"code": """
 async function run() {

@@ -299,3 +299,10 @@ Refresh only existing PCTX approved actions for the fifth outer tool when
 required. Live role compatibility for the additional snapshot read and
 live audit parity remain to be established; never broaden the role to
 make a diagnostic pass. No token savings claimed.
+
+
+## Application update audit candidate
+
+The fixed outer `app_update_audit` invokes `Diagnostics.appUpdateAudit()` with no arguments. It reuses the existing bounded `app.query` RPC with configuration and schema retrieval disabled. It projects strict version strings, typed flags, state, and catalog/custom classification; unknown or conflicting metadata stays explicit. Catalog `human_version` is parsed only when its exact installed catalog suffix is present. Equal application version strings are not proof that a catalog update is harmless; image flags do not identify exact image digests. Custom apps require separate Git release review. No changelog text, raw metadata/config, URLs, paths, credentials, new RPC, network access, grants, or write actions. The result never authorizes maintenance.
+
+The calling assistant must separately review exact installed-to-target catalog diffs and official upstream release/security notes outside PCTX, including dependency and database major-version changes, then obtain approved direct backup/restore, runtime and maintenance evidence. The database review flag identifies known database-backed HomeLab applications only; false is not proof of no database dependency. Preserve owner deferrals unless new substantive evidence warrants review. No auto-upgrades, no permission expansion. Unit/fixture and actual release-image CI must pass before owner-approved guarded deployment; refresh action discovery and test both connectors and isolation separately afterward. No production deployment claimed by this PR.
