@@ -12,8 +12,19 @@ class Fixture:
                      "private": "DO_NOT_RETURN_FIXTURE"} for ds in (source, replica)]
         rows = {
             "pools": [{"name": "fixture-pool", "status": "ONLINE",
-                       "healthy": True, "size": 100000, "free": 75000,
-                       "topology": {"secret": "DO_NOT_RETURN_FIXTURE"}}],
+                       "healthy": True, "warning": False, "size": 100000, "allocated": 25000, "free": 75000,
+                       "fragmentation": "24",
+                       "topology": {"data": [{"type": "MIRROR", "status": "ONLINE", "children": [
+                           {"type": "DISK", "status": "ONLINE", "children": [],
+                            "read_errors": 0, "write_errors": 0, "checksum_errors": 0,
+                            "path": "DO_NOT_RETURN_FIXTURE"},
+                           {"type": "DISK", "status": "DEGRADED", "children": [],
+                            "read_errors": 1, "serial": "DO_NOT_RETURN_FIXTURE"}]}],
+                           "cache": [], "log": [], "spare": [], "special": [], "dedup": [],
+                           "secret": "DO_NOT_RETURN_FIXTURE"},
+                       "scan": {"function": "SCRUB", "state": "FINISHED", "errors": 0,
+                                "end_time": "2026-01-02T03:04:05+00:00",
+                                "private": "DO_NOT_RETURN_FIXTURE"}}],
             "apps": [{"name": "fixture-app", "state": "RUNNING",
                       "upgrade_available": True, "image_updates_available": False,
                       "custom_app": False, "action_required": False,

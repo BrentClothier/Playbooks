@@ -479,6 +479,172 @@ async def collect_app_updates(backend, timeout=25):
     return report
 
 
+# Storage audit: reuse pool.query; do not return device paths, GUIDs, serials,
+# raw topology, status detail or arbitrary nested scan metadata.
+STORAGE_MAX_POOLS = 32
+STORAGE_MAX_NODES = 256
+STORAGE_GROUPS = ("data", "cache", "log", "spare", "special", "dedup")
+VDEV_STATES = {"ONLINE", "DEGRADED", "FAULTED", "OFFLINE", "UNAVAIL",
+               "REMOVED", "AVAIL", "INUSE", "UNKNOWN", "SUSPENDED"}
+ERROR_FIELDS = ("read_errors", "write_errors", "checksum_errors")
+
+
+def storage_uint(value):
+    return value if type(value) is int and 0 <= value < 2**64 else None
+
+
+def storage_percent(value):
+    # TrueNAS fragmentation may be a decimal string; bool and "-" are unknown.
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,3}", value):
+        value = int(value)
+    return value if type(value) is int and 0 <= value <= 100 else None
+
+
+def storage_enum(value, allowed):
+    return value if isinstance(value, str) and value in allowed else None
+
+
+def storage_timestamp(value):
+    # Accept only timezone-aware ISO timestamps, not arbitrary text or guessed time zones.
+    if not isinstance(value, str) or len(value) > 40:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+        if stamp.utcoffset() is None:
+            return None
+        return stamp.astimezone(timezone.utc).isoformat()
+    except (ValueError, OverflowError):
+        return None
+
+
+def summarize_vdevs(topology):
+    result = {"topology_complete": True, "nodes": 0, "leaf_disks": 0,
+              "non_online_disks": 0, "unknown_disk_state": 0,
+              "non_online_nodes": 0, "unknown_node_state": 0,
+              "spare_available": 0, "error_counter_nodes": 0,
+              "nodes_with_reported_errors": 0}
+    if not isinstance(topology, dict):
+        result["topology_complete"] = False
+        return result
+    stack = []
+    for group in STORAGE_GROUPS:
+        roots = topology.get(group)
+        if not isinstance(roots, list) or (group == "data" and not roots):
+            result["topology_complete"] = False
+            continue
+        if len(stack) + len(roots) > STORAGE_MAX_NODES:
+            result["topology_complete"] = False
+        stack.extend((node, group, 0) for node in roots[:max(0, STORAGE_MAX_NODES-len(stack))])
+    while stack:
+        if result["nodes"] >= STORAGE_MAX_NODES:
+            result["topology_complete"] = False
+            break
+        node, group, depth = stack.pop()
+        if not isinstance(node, dict):
+            result["topology_complete"] = False
+            continue
+        result["nodes"] += 1
+        status = storage_enum(node.get("status"), VDEV_STATES)
+        available_spare = group == "spare" and status == "AVAIL"
+        if available_spare:
+            result["spare_available"] += 1
+        elif status is None or status == "UNKNOWN":
+            result["unknown_node_state"] += 1
+        elif status != "ONLINE" and not (group == "spare" and status == "INUSE"):
+            result["non_online_nodes"] += 1
+        errors = [storage_uint(node.get(key)) for key in ERROR_FIELDS]
+        if all(value is not None for value in errors):
+            result["error_counter_nodes"] += 1
+        if any(value is not None and value > 0 for value in errors):
+            result["nodes_with_reported_errors"] += 1
+        children = node.get("children")
+        if not isinstance(children, list):
+            result["topology_complete"] = False
+            continue
+        if node.get("type") == "DISK" and not children:
+            result["leaf_disks"] += 1
+            if status is None or status == "UNKNOWN":
+                result["unknown_disk_state"] += 1
+            elif status != "ONLINE" and not (group == "spare" and status in {"AVAIL", "INUSE"}):
+                result["non_online_disks"] += 1
+        elif not children:
+            # File, missing, or unexpected leaf type is not a confirmed disk.
+            result["topology_complete"] = False
+        if children:
+            remaining = max(0, STORAGE_MAX_NODES - result["nodes"] - len(stack))
+            if depth >= 8 or len(children) > remaining:
+                result["topology_complete"] = False
+            if depth < 8:
+                stack.extend((child, group, depth + 1) for child in children[:remaining])
+    return result
+
+
+def summarize_scan(scan):
+    if not isinstance(scan, dict):
+        return {"function": None, "state": None, "errors": None,
+                "started_at": None, "ended_at": None}
+    return {"function": storage_enum(scan.get("function"), {"SCRUB", "RESILVER", "NONE"}),
+            "state": storage_enum(scan.get("state"), {"FINISHED", "SCANNING", "CANCELED", "NONE", "PAUSED"}),
+            "errors": storage_uint(scan.get("errors")),
+            "started_at": storage_timestamp(scan.get("start_time")),
+            "ended_at": storage_timestamp(scan.get("end_time"))}
+
+
+def audit_storage(rows):
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows[:STORAGE_MAX_POOLS]):
+        raise ValueError("Invalid pool inventory")
+    items = []
+    for row in rows[:STORAGE_MAX_POOLS]:
+        size, allocated, free = (storage_uint(row.get(k)) for k in ("size", "allocated", "free"))
+        valid = size is not None and size > 0 and allocated is not None and allocated <= size
+        pct = round(100 * allocated / size, 2) if valid else None
+        if not valid:
+            capacity = "unknown"
+        elif allocated * 100 > size * 90:
+            capacity = "urgent"
+        elif allocated * 100 > size * 80:
+            capacity = "investigate"
+        else:
+            capacity = "below_investigation_threshold"
+        items.append({"name": audit_version(row.get("name")),
+                      "status": storage_enum(row.get("status"), VDEV_STATES),
+                      "healthy": row["healthy"] if type(row.get("healthy")) is bool else None,
+                      "warning": row["warning"] if type(row.get("warning")) is bool else None,
+                      "size_bytes": size, "allocated_bytes": allocated, "free_bytes": free,
+                      "allocated_percent": pct, "capacity_assessment": capacity,
+                      "fragmentation_percent": storage_percent(row.get("fragmentation")),
+                      "vdevs": summarize_vdevs(row.get("topology")),
+                      "latest_reported_scan": summarize_scan(row.get("scan"))})
+    names = [item["name"] for item in items]
+    complete = len(rows) <= STORAGE_MAX_POOLS and None not in names and len(set(names)) == len(names)
+    return {"items": items, "count": len(items), "inventory_complete": complete,
+            "possibly_more": len(rows) > STORAGE_MAX_POOLS}
+
+
+STORAGE_AUDIT_COVERAGE = (
+    "Imported pools from one fixed pool.query. Capacity uses reported allocated/size "
+    "with investigation above 80% and urgent above 90%; not usable dataset space. "
+    "Vdev/leaf state and error-counter coverage are separate; missing counters are unknown. "
+    "Latest reported scan may be a resilver, not a scrub; missing timestamps do not prove freshness. "
+    "No SMART, temperatures, scrub schedule, dataset quotas, historical growth forecast, "
+    "restore or maintenance readiness proof. Compare dated samples outside PCTX."
+)
+
+
+async def collect_storage(backend, timeout=25):
+    report = {"workflow": "storage_audit", "version": 1,
+              "coverage": STORAGE_AUDIT_COVERAGE, "maintenance_authorized": False}
+    try:
+        async with asyncio.timeout(timeout):
+            report.update(audit_storage(await backend.query("pools")))
+        report["status"] = "complete" if report["inventory_complete"] else "partial"
+    except Exception:
+        report.update({"items": None, "count": None, "inventory_complete": False,
+                       "possibly_more": None, "status": "unavailable"})
+    report["observed_at"] = datetime.now(timezone.utc).isoformat()
+    return report
+
+
 class BearerGate:
     """Require one exact bearer header for every HTTP request, including discovery."""
     def __init__(self, app, token):
@@ -552,6 +718,11 @@ def build_app(backend, token):
     async def app_update_audit() -> dict:
         """Audit reported installed and target app versions. Read-only metadata, not upgrade readiness."""
         return await collect_app_updates(backend)
+
+    @mcp.tool()
+    async def storage_audit() -> dict:
+        """Audit pool capacity, aggregate vdev evidence and latest reported scan. Read-only."""
+        return await collect_storage(backend)
 
     return BearerGate(mcp.http_app(), token)
 
