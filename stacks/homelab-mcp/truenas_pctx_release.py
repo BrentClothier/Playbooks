@@ -84,9 +84,22 @@ async def published_pair(commit, refs):
                        and r.get("conclusion") == "success"
                        and type(r.get("id")) is int and r["id"] > 0]
             require(bool(matches), "Successful main release workflow not verified.")
+            run_id = max(r["id"] for r in matches)
+            jobs, _, _ = await bounded_json(client,
+                "https://api.github.com/repos/BrentClothier/Playbooks/actions/runs/" + str(run_id) + "/jobs",
+                params={"filter": "latest", "per_page": 20},
+                headers={"Accept": "application/vnd.github+json",
+                         "User-Agent": "homelab-pctx-release-review"})
+            require(isinstance(jobs.get("jobs"), list) and jobs.get("total_count") == len(jobs["jobs"])
+                    and len(jobs["jobs"]) <= 20, "Release job inventory unavailable.")
+            for stage in ("validate", "publish"):
+                matched = [j for j in jobs["jobs"] if isinstance(j, dict) and j.get("name") == stage]
+                require(len(matched) == 1 and matched[0].get("status") == "completed"
+                        and matched[0].get("conclusion") == "success",
+                        "Release validation or publication job not successful.")
             for name, ref in refs.items():
                 await manifest(client, name, commit, ref)
-            return max(r["id"] for r in matches)
+            return run_id
 
 
 async def manifest(client, name, selector, ref):
@@ -289,7 +302,10 @@ def load(plan_id):
         rec = json.loads(path.read_text(encoding="utf-8"))
         p = rec["plan"]
         require(rec["plan_id"] == plan_id == fingerprint(p) and p["app"] == APP
-                and p["kind"] in ("release", "rollback")
+                and p["kind"] in ("release", "rollback") and exact_hex(p["commit"], COMMIT)
+                and ((p["kind"] == "release" and p["rollback_of"] is None
+                      and type(p["ci_run_id"]) is int and p["ci_run_id"] > 0)
+                     or (p["kind"] == "rollback" and exact_hex(p["rollback_of"]) and p["ci_run_id"] is None))
                 and rec["phase"] in ("PENDING", "COMPLETE")
                 and tn._utc_parse(rec["submitted_at"]) is not None
                 and exact_hex(p["source_hash"]) and exact_hex(p["target_hash"])
@@ -305,17 +321,38 @@ def load(plan_id):
         raise RuntimeError("Private release receipt invalid; owner inspection required.") from None
 
 
-def prior_clear():
+def prior_clear(rollback_of=None):
     paths = list(ROOT.glob("pctx-release-*.json"))
     require(len(paths) < 128, "Release receipt inventory limit reached.")
+    records = {}
     for path in paths:
         match = re.fullmatch(r"pctx-release-([a-f0-9]{64})\.json", path.name)
-        require(match is not None and (load(match[1]) or {}).get("phase") == "COMPLETE",
+        require(match is not None, "Unexpected release receipt.")
+        rec = load(match[1])
+        require(rec is not None, "Release receipt unavailable.")
+        records[match[1]] = rec
+    resolved = set()
+    for rec in records.values():
+        plan = rec["plan"]
+        if plan["kind"] != "rollback":
+            continue
+        parent = records.get(plan["rollback_of"])
+        require(parent is not None and parent["plan"]["kind"] == "release"
+                and parent["plan"]["source_hash"] == plan["target_hash"]
+                and parent["plan"]["target_hash"] == plan["source_hash"]
+                and parent["plan"]["before"] == plan["after"]
+                and parent["plan"]["after"] == plan["before"],
+                "Rollback receipt linkage invalid.")
+        if rec["phase"] == "COMPLETE":
+            resolved.add(plan["rollback_of"])
+    for ident, rec in records.items():
+        require(rec["phase"] == "COMPLETE" or ident in resolved
+                or (ident == rollback_of and rec["plan"]["kind"] == "release"),
                 "Prior release unresolved; owner inspection required.")
 
 
 async def context(commit=None, refs=None, rollback_of=None):
-    prior_clear()
+    prior_clear(rollback_of)
     config, before, paths, ids = await current()
     if rollback_of is None:
         require(exact_hex(commit, COMMIT), "Exact commit SHA required.")
@@ -325,8 +362,13 @@ async def context(commit=None, refs=None, rollback_of=None):
         run_id = await published_pair(commit, refs)
     else:
         rec = load(rollback_of)
-        require(rec is not None and rec["phase"] == "COMPLETE" and rec["plan"]["kind"] == "release",
-                "Rollback requires a completed verified release.")
+        require(rec is not None and rec["plan"]["kind"] == "release",
+                "Rollback requires an exact prior release receipt.")
+        if rec["phase"] == "PENDING":
+            # A functional/isolation check may fail even though the tracked job
+            # completed and all reported target references match. Permit only
+            # this known state, not a failed, interrupted or unknown update.
+            require(await job_state(rec) == "SUCCESS", "Rollback source job not verified.")
         prev = rec["plan"]
         require(fingerprint(config) == prev["target_hash"] and before == prev["after"],
                 "Current configuration differs from completed release.")
@@ -418,7 +460,7 @@ async def submit(confirmation, release_reviewed, recovery_reviewed, commit=None,
                 require(fingerprint(config) == plan["source_hash"] and before == plan["before"]
                         and ids == plan["container_ids"] and candidate(config, plan["after"]) == after,
                         "Source changed before submission.")
-                prior_clear()
+                prior_clear(rollback_of)
                 rec = {"plan": plan, "plan_id": public["plan_id"], "phase": "PENDING",
                        "submitted_at": tn._utc_now().isoformat(), "job_id": None}
                 path = receipt_path(rec["plan_id"])
@@ -531,11 +573,11 @@ def register(mcp):
 
     @mcp.tool
     async def pctx_release_rollback_plan(plan_id: str):
-        """Preview exact retained pair from a completed release; no failed-job recovery or write."""
+        """Preview retained pair from an exact verified target; no failed-job recovery or write."""
         return await preview(rollback_of=plan_id)
 
     @mcp.tool
     async def pctx_release_rollback(plan_id: str, confirmation: str,
                                     release_reviewed: bool = False, recovery_reviewed: bool = False):
-        """Restore exact previous pair only from completed unchanged release. Separate approval."""
+        """Restore exact previous pair only from unchanged verified target. Separate approval."""
         return await submit(confirmation, release_reviewed, recovery_reviewed, rollback_of=plan_id)
