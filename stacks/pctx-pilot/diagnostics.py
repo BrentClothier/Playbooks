@@ -30,6 +30,28 @@ QUERIES = {
 }
 
 
+# Only these fixed profiles and their root snapshot pairs are eligible.
+# Names are public labels; never return private paths, GUIDs or raw RPC rows.
+BACKUP_PROFILES = {
+    "nvme-appdata": (7, 3, "NVMe/appdata", "Backup/NVMe-appdata", True),
+    "personal": (5, 2, "USB_Storage_Space/Personal", "Backup/Personal", False),
+    "sata-appdata": (3, 1, "USB_Storage_Space/appdata", "Backup/appdata", True),
+}
+AUTO_SNAPSHOT = re.compile(r"auto-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}")
+BACKUP_FRESH_SECONDS = 36 * 3600
+
+
+def backup_query(kind, profile=None, suffix=None):
+    if kind in QUERIES and profile is None and suffix is None:
+        return QUERIES[kind]
+    if (kind != "backup_root_pair" or profile not in BACKUP_PROFILES
+            or not isinstance(suffix, str) or not AUTO_SNAPSHOT.fullmatch(suffix)):
+        raise ValueError("Unsupported fixed backup query")
+    _, _, source, replica, _ = BACKUP_PROFILES[profile]
+    return ("pool.snapshot.query", [[["id", "in", [source + "@" + suffix,
+            replica + "@" + suffix]]], {"limit": 3, "extra": {"properties": ["guid", "creation"]}}])
+
+
 class NoRedirect(connect):
     def process_redirect(self, exc):
         return exc
@@ -84,9 +106,8 @@ class TrueNASReadOnly:
         if ws is not None:
             await ws.close()
 
-    async def query(self, kind):
-        if kind not in QUERIES:
-            raise ValueError("Unsupported diagnostic query")
+    async def query(self, kind, profile=None, suffix=None):
+        method, params = backup_query(kind, profile, suffix)
         # One in-flight upstream call, no unbounded queue.
         if self.lock.locked():
             raise RuntimeError("Diagnostic endpoint busy")
@@ -111,7 +132,6 @@ class TrueNASReadOnly:
                             raise RuntimeError("Authentication failed")
                         self.opened = time.monotonic()
                         self.cooldown = self.opened + 4
-                    method, params = QUERIES[kind]
                     return await self.exchange(method, params)
             except BaseException:
                 await self.close()
@@ -230,6 +250,144 @@ async def collect_health(read, timeout=65):
             "coverage": "Reported metadata only; no expected-inventory reconciliation, independent replica GUID, backup freshness, database archive, restore, endpoint or maintenance readiness proof."}
 
 
+def exact_task(rows, ident):
+    if not isinstance(rows, list) or len(rows) >= MAX_ROWS or any(not isinstance(r, dict) for r in rows):
+        return None
+    matches = [r for r in rows if type(r.get("id")) is int and r["id"] == ident]
+    return matches[0] if len(matches) == 1 else None
+
+
+def standard_suffix(value, source, recursive):
+    if not isinstance(value, str):
+        return None
+    if "@" in value:
+        ds, suffix = value.rsplit("@", 1)
+        if ds != source and not (recursive and ds.startswith(source + "/")):
+            return None
+    else:
+        suffix = value
+    return suffix if AUTO_SNAPSHOT.fullmatch(suffix) else None
+
+
+def snapshot_number(row, name):
+    props = row.get("properties")
+    value = props.get(name) if isinstance(props, dict) else None
+    raw = value.get("rawvalue") if isinstance(value, dict) else None
+    if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,20}", raw):
+        raw = int(raw)
+    return raw if type(raw) is int and 0 < raw < 2**64 else None
+
+
+def root_pair_evidence(profile, suffix, rows, now):
+    """Return only evidence state and age; never disclose paths or GUIDs."""
+    _, _, src, dst, _ = BACKUP_PROFILES[profile]
+    expected = {src + "@" + suffix, dst + "@" + suffix}
+    if not isinstance(rows, list) or len(rows) > 2 or any(not isinstance(r, dict) for r in rows):
+        return "unverified", None
+    identities = {}
+    for row in rows:
+        ident = row.get("id")
+        if not isinstance(ident, str) or ident not in expected or ident in identities:
+            return "unverified", None
+        guid, created = snapshot_number(row, "guid"), snapshot_number(row, "creation")
+        if guid is None or created is None:
+            return "unverified", None
+        identities[ident] = (guid, created)
+    if set(identities) != expected:
+        return "missing", None
+    if len(set(identities.values())) != 1:
+        return "mismatch", None
+    age = now - next(iter(identities.values()))[1]
+    if age < 0:
+        return "unverified", None
+    return ("fresh" if age <= BACKUP_FRESH_SECONDS else "stale"), round(age / 3600, 2)
+
+
+async def collect_backup(backend, timeout=65, now=None):
+    """Fixed, read-only root-pair audit; not a recursive or restore gate."""
+    report = {}
+    observed = datetime.now(timezone.utc)
+    now = observed.timestamp() if now is None else now
+    inventory = {}
+    try:
+        async with asyncio.timeout(timeout):
+            for kind in ("snapshot_tasks", "replication_tasks"):
+                try:
+                    rows = await backend.query(kind)
+                    if isinstance(rows, list) and len(rows) < MAX_ROWS and all(isinstance(r, dict) for r in rows):
+                        inventory[kind] = rows
+                except Exception:
+                    pass
+            for name, (sid, rid, source, replica, recursive) in BACKUP_PROFILES.items():
+                entry = {"snapshot_task_id": sid, "replication_task_id": rid,
+                         "snapshot_state": None, "replication_state": None, "job_state": None,
+                         "expected_layout_matches": None, "latest_snapshot": None,
+                         "replicated_snapshot": None, "snapshot_labels_match": None,
+                         "root_pair": "unverified", "age_hours": None, "assessment": "unverified"}
+                report[name] = entry
+                task = exact_task(inventory.get("snapshot_tasks"), sid)
+                rep = exact_task(inventory.get("replication_tasks"), rid)
+                if task is None or rep is None:
+                    entry["assessment"] = "missing_or_unavailable_task"
+                    continue
+                ts = task.get("state")
+                rs = rep.get("state")
+                job = rep.get("job")
+                ts = ts if isinstance(ts, dict) else {}
+                rs = rs if isinstance(rs, dict) else {}
+                job = job if isinstance(job, dict) else {}
+                entry.update(snapshot_state=task_state(ts.get("state")),
+                             replication_state=task_state(rs.get("state")),
+                             job_state=task_state(job.get("state")))
+                assoc = rep.get("periodic_snapshot_tasks")
+                ids = [x.get("id") if isinstance(x, dict) else x for x in assoc] if isinstance(assoc, list) else None
+                layout = (task.get("enabled") is True and rep.get("enabled") is True
+                          and task.get("dataset") == source and task.get("recursive") is recursive
+                          and rep.get("source_datasets") == [source] and rep.get("target_dataset") == replica
+                          and rep.get("recursive") is recursive and rep.get("direction") == "PUSH"
+                          and rep.get("transport") == "LOCAL" and rep.get("auto") is True
+                          and ids == [sid])
+                entry["expected_layout_matches"] = layout
+                if not layout:
+                    entry["assessment"] = "layout_or_enablement_mismatch"
+                    continue
+                latest = standard_suffix(ts.get("last_snapshot"), source, recursive)
+                replicated = standard_suffix(rs.get("last_snapshot"), source, recursive)
+                entry.update(latest_snapshot=latest, replicated_snapshot=replicated,
+                             snapshot_labels_match=latest == replicated if latest and replicated else None)
+                if replicated:
+                    try:
+                        rows = await backend.query("backup_root_pair", name, replicated)
+                        entry["root_pair"], entry["age_hours"] = root_pair_evidence(name, replicated, rows, now)
+                    except Exception:
+                        pass
+                if any(entry[k] in {"ERROR", "FAILED", "ABORTED"} for k in
+                       ("snapshot_state", "replication_state", "job_state")):
+                    entry["assessment"] = "reported_failure"
+                elif (entry["snapshot_state"] != "FINISHED" or entry["replication_state"] != "FINISHED"
+                      or entry["job_state"] != "SUCCESS"):
+                    entry["assessment"] = "task_not_confirmed_finished"
+                elif entry["root_pair"] != "fresh":
+                    entry["assessment"] = "root_pair_" + entry["root_pair"]
+                elif entry["snapshot_labels_match"] is not True:
+                    entry["assessment"] = "latest_snapshot_not_confirmed_replicated"
+                else:
+                    entry["assessment"] = "fresh_matching_root_pair"
+    except TimeoutError:
+        pass
+    for name, (sid, rid, *_) in BACKUP_PROFILES.items():
+        report.setdefault(name, {"snapshot_task_id": sid, "replication_task_id": rid,
+                                 "assessment": "deadline_or_unavailable", "root_pair": "unverified"})
+    return {"workflow": "backup_audit", "version": 1,
+            "observed_at": observed.isoformat(), "freshness_limit_hours": 36,
+            "task_inventory_complete": len(inventory) == 2,
+            "profiles": report,
+            "coverage": ("Fixed task/layout metadata and exact root snapshot GUID/creation equality "
+                         "at the latest reported replicated label; 36-hour freshness threshold. "
+                         "No recursive descendant inventory, retention-policy audit, file bytes, "
+                         "database archives, HA backups, offsite copies, restore or maintenance readiness proof.")}
+
+
 class BearerGate:
     """Require one exact bearer header for every HTTP request, including discovery."""
     def __init__(self, app, token):
@@ -293,6 +451,11 @@ def build_app(backend, token):
     async def health_summary() -> dict:
         """Run the versioned fixed read-only health summary. Not a restore or readiness gate."""
         return await collect_health(read)
+
+    @mcp.tool()
+    async def backup_audit() -> dict:
+        """Audit fixed snapshot and replication profiles and recent matching root snapshot identities. Read-only."""
+        return await collect_backup(backend)
 
     return BearerGate(mcp.http_app(), token)
 
