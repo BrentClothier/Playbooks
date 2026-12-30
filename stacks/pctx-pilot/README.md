@@ -255,3 +255,47 @@ Diagnostics workflow after actual discovery. Benchmark equivalent workloads
 including discovery, execution and output; no token or latency savings claimed.
 Do not use this workflow as a substitute for the existing scheduled Health
 Watch's recovery and freshness gates until live parity is established.
+
+## Read-only backup audit v1 (candidate)
+
+The zero-argument gateway tool `backup_audit` invokes the constant
+`Diagnostics.backupAudit()` workflow through the existing authenticated,
+serialized and bounded Code Mode path. This is the second reusable fixed
+workflow; original health summary and dynamic discovery/execution remain.
+
+Reconcile the three established profiles against expected task IDs and
+source/target/recursion/local PUSH/automatic association and enablement:
+NVMe appdata (7/3), Personal (5/2) and SATA appdata (3/1). Read the existing
+two bounded task inventories, then issue at most one fixed root-pair
+`pool.snapshot.query` per eligible profile. The internal query derives only
+an allowlisted standard snapshot suffix from the reported replication state
+and combines it with two fixed dataset roots; no caller-supplied dataset,
+filter, path, task ID, credential or RPC is accepted. Limit three rows to
+detect unexpected results. Require exact source/replica snapshot identity,
+positive matching GUID and creation values and age within 36 hours. Compare
+latest snapshot task label to replicated label separately. Return only
+profile labels, task IDs/states, timestamp suffixes, equality/age and
+assessment; never raw dataset paths, GUIDs, task config or errors.
+
+Missing, unavailable, duplicate/truncated inventories, changed layout,
+reported failure, unmatched labels, malformed/missing/mismatched/stale
+root pairs and deadlines must not appear as a healthy backup. The 65-second
+collection deadline and prior per-RPC, gateway and output bounds remain.
+A fresh matching root pair is not proof of every recursively replicated
+descendant, full policy/retention compliance, application quiescence, archive
+freshness, HA backup, file bytes, offsite retention, restore or readiness.
+Continue direct TestApp checks for those separate evidence classes; do not
+replace existing Health Watch backup and restore gates.
+
+CI adds synthetic profile/identity, stale/future/missing/mismatch, fixed
+query, denied arbitrary path, failure, deadline and redaction tests, plus
+actual two-image authenticated gateway audit. Owner-approved paired
+deployment may use the independent administrative MCP release workflow
+(PRs 137/138); no PCTX write capability, new network access or credentials.
+Verify published main commit and both exact image digests, fresh plan,
+private recovery copies, separate approval, tracked job, both connectors,
+targeted isolation, and owner functional verification before closing.
+Refresh only existing PCTX approved actions for the fifth outer tool when
+required. Live role compatibility for the additional snapshot read and
+live audit parity remain to be established; never broaden the role to
+make a diagnostic pass. No token savings claimed.
