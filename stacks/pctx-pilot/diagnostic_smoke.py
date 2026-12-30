@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
-from diagnostics import TrueNASReadOnly, project, settings, QUERIES, collect_health, HEALTH_GROUPS
+from diagnostics import TrueNASReadOnly, project, settings, QUERIES, collect_health, HEALTH_GROUPS, collect_backup, backup_query, root_pair_evidence, BACKUP_PROFILES
 from smoke import wait_for_port, text_result, FIXTURE, PCTX
 
 
@@ -67,6 +67,63 @@ async def check_transport():
     assert "DO_NOT_RETURN_FIXTURE" not in json.dumps(row)
     assert project("snapshot_tasks", [{"state": "bad", "enabled": True}])["items"][0]["state"] is None
 
+    # Exact bounded queries cannot be supplied arbitrary paths or suffixes.
+    for profile, (_, _, src, dst, _) in BACKUP_PROFILES.items():
+        suffix = "auto-2025-01-02_04-15"
+        method, params = backup_query("backup_root_pair", profile, suffix)
+        assert method == "pool.snapshot.query"
+        assert params == [[["id", "in", [src + "@" + suffix, dst + "@" + suffix]]],
+                          {"limit": 3, "extra": {"properties": ["guid", "creation"]}}]
+        rows = [{"id": ds + "@" + suffix, "properties": {"guid": {"rawvalue": "123"},
+                 "creation": {"rawvalue": "1735791300"}}} for ds in (src, dst)]
+        assert root_pair_evidence(profile, suffix, rows, 1735794900) == ("fresh", 1.0)
+        assert root_pair_evidence(profile, suffix, rows, 1735791300 + 37 * 3600) == ("stale", 37.0)
+        assert root_pair_evidence(profile, suffix, rows[:1], 1735794900) == ("missing", None)
+        assert root_pair_evidence(profile, suffix, rows + rows, 1735794900) == ("unverified", None)
+        assert root_pair_evidence(profile, suffix, rows, 1735791299) == ("unverified", None)
+        rows[1]["properties"]["guid"]["rawvalue"] = "456"
+        assert root_pair_evidence(profile, suffix, rows, 1735794900) == ("mismatch", None)
+    for profile, suffix in (("arbitrary/path", "auto-2025-01-02_04-15"),
+                            ("personal", "private@auto-2025-01-02_04-15"),
+                            ("personal", "x" * 200)):
+        try:
+            backup_query("backup_root_pair", profile, suffix)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Accepted unapproved snapshot query")
+    from diagnostic_fixture import Fixture
+    fixture = Fixture()
+    audit = await collect_backup(fixture, now=1735794900)
+    assert audit["task_inventory_complete"]
+    assert set(audit["profiles"]) == set(BACKUP_PROFILES)
+    assert all(r["assessment"] == "fresh_matching_root_pair" for r in audit["profiles"].values())
+    assert all(r["age_hours"] == 1.0 for r in audit["profiles"].values())
+    assert "DO_NOT_RETURN_FIXTURE" not in json.dumps(audit)
+    assert "USB_Storage_Space" not in json.dumps(audit)
+    assert "12345" not in json.dumps(audit)
+
+    class FailedFixture(Fixture):
+        async def query(self, kind, profile=None, suffix=None):
+            rows = await super().query(kind, profile, suffix)
+            if kind == "replication_tasks":
+                rows[0]["job"]["state"] = "FAILED"
+                rows[1]["target_dataset"] = "unapproved"
+                rows.pop()
+            return rows
+    audit = await collect_backup(FailedFixture(), now=1735794900)
+    assert audit["profiles"]["nvme-appdata"]["assessment"] == "reported_failure"
+    assert audit["profiles"]["personal"]["assessment"] == "layout_or_enablement_mismatch"
+    assert audit["profiles"]["sata-appdata"]["assessment"] == "missing_or_unavailable_task"
+
+    class SlowFixture(Fixture):
+        async def query(self, kind, profile=None, suffix=None):
+            await asyncio.sleep(1)
+            return await super().query(kind, profile, suffix)
+    audit = await collect_backup(SlowFixture(), timeout=0.01)
+    assert not audit["task_inventory_complete"]
+    assert all(r["assessment"] == "deadline_or_unavailable" for r in audit["profiles"].values())
+
     async def partial(kind):
         if kind == "replication_tasks":
             return {"items": None, "error": "unavailable"}
@@ -105,11 +162,11 @@ async def check(token):
         assert response.status_code == 401
     transport = StreamableHttpTransport(FIXTURE, headers={"Authorization": "Bearer " + token})
     async with Client(transport, timeout=30) as client:
-        assert {tool.name for tool in await client.list_tools()} == {"pools", "apps", "alerts", "snapshot_tasks", "replication_tasks", "health_summary"}
+        assert {tool.name for tool in await client.list_tools()} == {"pools", "apps", "alerts", "snapshot_tasks", "replication_tasks", "health_summary", "backup_audit"}
         for name, marker in (("pools", "fixture-pool"), ("apps", "fixture-app"), ("alerts", "FixtureAlert")):
             output = text_result(await client.call_tool(name, {}))
             assert marker in output and "DO_NOT_RETURN_FIXTURE" not in output
-        for name in ("snapshot_tasks", "replication_tasks", "health_summary"):
+        for name in ("snapshot_tasks", "replication_tasks", "health_summary", "backup_audit"):
             output = text_result(await client.call_tool(name, {}))
             assert "auto-2025-01-02_04-15" in output and "DO_NOT_RETURN_FIXTURE" not in output
         result = await client.call_tool("app_stop", {}, raise_on_error=False)
@@ -119,7 +176,7 @@ async def check(token):
         assert {tool.name for tool in await client.list_tools()} == {
             "list_functions", "get_function_details", "execute_typescript"}
         listing = text_result(await client.call_tool("list_functions", {}))
-        assert "Diagnostics" in listing and all(name in listing for name in ("pools", "apps", "alerts", "snapshotTasks", "replicationTasks", "healthSummary")), listing
+        assert "Diagnostics" in listing and all(name in listing for name in ("pools", "apps", "alerts", "snapshotTasks", "replicationTasks", "healthSummary", "backupAudit")), listing
         assert "app_stop" not in listing
         output = text_result(await client.call_tool("execute_typescript", {"code": """
 async function run() {
