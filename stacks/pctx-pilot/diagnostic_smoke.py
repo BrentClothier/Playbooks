@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
-from diagnostics import TrueNASReadOnly, project, settings, QUERIES, collect_health, HEALTH_GROUPS, collect_backup, backup_query, root_pair_evidence, BACKUP_PROFILES, audit_app_updates, collect_app_updates
+from diagnostics import TrueNASReadOnly, project, settings, QUERIES, collect_health, HEALTH_GROUPS, collect_backup, backup_query, root_pair_evidence, BACKUP_PROFILES, audit_app_updates, collect_app_updates, audit_storage, collect_storage
 from smoke import wait_for_port, text_result, FIXTURE, PCTX
 
 
@@ -94,6 +94,37 @@ async def check_transport():
             raise AssertionError("Accepted unapproved snapshot query")
     from diagnostic_fixture import Fixture
     fixture = Fixture()
+    storage = await collect_storage(fixture)
+    assert storage["inventory_complete"] and storage["status"] == "complete"
+    pool = storage["items"][0]
+    assert pool["allocated_percent"] == 25 and pool["fragmentation_percent"] == 24
+    assert pool["vdevs"]["topology_complete"]
+    assert pool["vdevs"]["leaf_disks"] == 2 and pool["vdevs"]["non_online_disks"] == 1
+    assert pool["vdevs"]["error_counter_nodes"] == 1
+    assert pool["vdevs"]["nodes_with_reported_errors"] == 1
+    assert pool["latest_reported_scan"]["errors"] == 0
+    assert pool["latest_reported_scan"]["ended_at"] == "2026-01-02T03:04:05+00:00"
+    assert "DO_NOT_RETURN_FIXTURE" not in json.dumps(storage)
+    pool_row = (await fixture.query("pools"))[0]
+    for allocated, expected in ((80000, "below_investigation_threshold"), (80001, "investigate"),
+                                (90000, "investigate"), (90001, "urgent"),
+                                (True, "unknown"), (100001, "unknown"), (None, "unknown")):
+        item = audit_storage([{**pool_row, "allocated": allocated}])["items"][0]
+        assert item["capacity_assessment"] == expected, item
+    item = audit_storage([{**pool_row, "topology": None, "scan": None, "fragmentation": "-"}])["items"][0]
+    assert not item["vdevs"]["topology_complete"]
+    assert item["latest_reported_scan"]["errors"] is None and item["fragmentation_percent"] is None
+    huge = {**pool_row["topology"], "data": pool_row["topology"]["data"] * 300}
+    item = audit_storage([{**pool_row, "topology": huge}])["items"][0]
+    assert not item["vdevs"]["topology_complete"] and item["vdevs"]["nodes"] <= 256
+    assert not audit_storage([pool_row, pool_row])["inventory_complete"]
+    assert audit_storage([pool_row] * 33)["possibly_more"]
+    assert not audit_storage([pool_row] * 33)["inventory_complete"]
+    item = audit_storage([{**pool_row, "scan": {"function": "RESILVER", "state": "FINISHED",
+                                              "end_time": "DO_NOT_RETURN_FIXTURE"}}])["items"][0]
+    assert item["latest_reported_scan"]["function"] == "RESILVER"
+    assert item["latest_reported_scan"]["ended_at"] is None
+
     updates = await collect_app_updates(fixture)
     assert updates["inventory_complete"] and updates["status"] == "complete"
     assert updates["items"][0]["classification"] == "same_reported_application_version"
@@ -146,6 +177,7 @@ async def check_transport():
         async def query(self, kind, profile=None, suffix=None):
             await asyncio.sleep(1)
             return await super().query(kind, profile, suffix)
+    assert (await collect_storage(SlowFixture(), timeout=0.01))["status"] == "unavailable"
     assert (await collect_app_updates(SlowFixture(), timeout=0.01))["status"] == "unavailable"
     audit = await collect_backup(SlowFixture(), timeout=0.01)
     assert not audit["task_inventory_complete"]
@@ -189,13 +221,15 @@ async def check(token):
         assert response.status_code == 401
     transport = StreamableHttpTransport(FIXTURE, headers={"Authorization": "Bearer " + token})
     async with Client(transport, timeout=30) as client:
-        assert {tool.name for tool in await client.list_tools()} == {"pools", "apps", "alerts", "snapshot_tasks", "replication_tasks", "health_summary", "backup_audit", "app_update_audit"}
+        assert {tool.name for tool in await client.list_tools()} == {"pools", "apps", "alerts", "snapshot_tasks", "replication_tasks", "health_summary", "backup_audit", "app_update_audit", "storage_audit"}
         for name, marker in (("pools", "fixture-pool"), ("apps", "fixture-app"), ("alerts", "FixtureAlert")):
             output = text_result(await client.call_tool(name, {}))
             assert marker in output and "DO_NOT_RETURN_FIXTURE" not in output
         for name in ("snapshot_tasks", "replication_tasks", "health_summary", "backup_audit"):
             output = text_result(await client.call_tool(name, {}))
             assert "auto-2025-01-02_04-15" in output and "DO_NOT_RETURN_FIXTURE" not in output
+        output = text_result(await client.call_tool("storage_audit", {}))
+        assert "fixture-pool" in output and "DO_NOT_RETURN_FIXTURE" not in output
         output = text_result(await client.call_tool("app_update_audit", {}))
         assert "same_reported_application_version" in output and "DO_NOT_RETURN_FIXTURE" not in output
         result = await client.call_tool("app_stop", {}, raise_on_error=False)
@@ -205,7 +239,7 @@ async def check(token):
         assert {tool.name for tool in await client.list_tools()} == {
             "list_functions", "get_function_details", "execute_typescript"}
         listing = text_result(await client.call_tool("list_functions", {}))
-        assert "Diagnostics" in listing and all(name in listing for name in ("pools", "apps", "alerts", "snapshotTasks", "replicationTasks", "healthSummary", "backupAudit", "appUpdateAudit")), listing
+        assert "Diagnostics" in listing and all(name in listing for name in ("pools", "apps", "alerts", "snapshotTasks", "replicationTasks", "healthSummary", "backupAudit", "appUpdateAudit", "storageAudit")), listing
         assert "app_stop" not in listing
         output = text_result(await client.call_tool("execute_typescript", {"code": """
 async function run() {
