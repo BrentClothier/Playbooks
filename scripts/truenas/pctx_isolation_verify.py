@@ -253,6 +253,10 @@ def main():
     try:
         private_file(os.fstat(fd), device)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Invalidate the previous pass before probing. A killed or timed-out
+        # run cannot leave the previous success looking like this attempt.
+        pending = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        publish("UNVERIFIED", pending, "0" * 64, device)
         started = dt.datetime.now(dt.timezone.utc)
         state, binding, checks = verify(lan)
         stamp = started.strftime("%Y%m%dT%H%M%S%fZ")
