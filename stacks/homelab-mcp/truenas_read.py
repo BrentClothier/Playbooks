@@ -3182,6 +3182,8 @@ def register(mcp):
     register_pctx_release(mcp)
     from truenas_operations_diagnostics import register as register_operations_diagnostics
     register_operations_diagnostics(mcp)
+    from truenas_recovery_readiness import register as register_recovery_readiness
+    register_recovery_readiness(mcp)
     from truenas_abs_nvme import register as register_abs_nvme
     register_abs_nvme(mcp)
     from truenas_routine_backup import register as register_routine_backup
