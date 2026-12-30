@@ -528,7 +528,92 @@ async def status(plan_id):
                 "runtime_references_verified": False, "coverage": COVERAGE}
 
 
-async def finish(plan_id, confirmation, functional_reviewed, isolation_reviewed):
+ISOLATION_ROOT = "/mnt/Backup/system/pctx-isolation"
+ISOLATION_MARKER = re.compile(
+    r"isolation-v1--(PASS|FAIL|UNVERIFIED)--([0-9]{8}T[0-9]{12}Z)--([a-f0-9]{64})\.evidence")
+ISOLATION_MAX_AGE = 900
+ISOLATION_COVERAGE = ("Root-owned host-verifier marker metadata, current container identity binding "
+                      "and successful tracked release only. Fixed IPv4 TCP probes and Docker "
+                      "boundary metadata, not exhaustive isolation, signed attestation or restore proof.")
+
+
+def isolation_marker(name, row, now, submitted, binding):
+    match = ISOLATION_MARKER.fullmatch(name) if isinstance(name, str) else None
+    require(match is not None, "Unexpected isolation marker.")
+    state, stamp, observed_binding = match.groups()
+    started = datetime.strptime(stamp, "%Y%m%dT%H%M%S%fZ").replace(tzinfo=timezone.utc)
+    age = (now - started).total_seconds()
+    require(0 <= age <= ISOLATION_MAX_AGE and started >= submitted,
+            "Isolation evidence stale or predates release.")
+    require(started.timestamp() <= row["mtime"] <= now.timestamp()
+            and row["mtime"] - started.timestamp() <= 120,
+            "Isolation marker publication time inconsistent.")
+    require(observed_binding == binding, "Isolation evidence does not match running containers.")
+    return {"state": state, "checked_at": started.isoformat(), "age_seconds": round(age, 1),
+            "isolation_verified": state == "PASS"}
+
+
+async def isolation_binding(rec):
+    cfg, refs, _, ids = await current()
+    require(fingerprint(cfg) == rec["plan"]["target_hash"] and refs == rec["plan"]["after"],
+            "Release target differs.")
+    rows = await tn._read("app.query", [[["id", "=", "homelab-mcp"]],
+                         {"limit": 2, "extra": {"retrieve_config": False, "include_app_schema": False}}])
+    require(isinstance(rows, list) and len(rows) == 1 and rows[0].get("id") == "homelab-mcp"
+            and rows[0].get("state") == "RUNNING", "Administrative app unavailable.")
+    details = rows[0]["active_workloads"]["container_details"]
+    admin = [r for r in details if r.get("service_name") == "homelab-mcp"]
+    require(len(admin) == 1 and admin[0].get("state") == "running" and exact_hex(admin[0].get("id")),
+            "Administrative identity unavailable.")
+    return fingerprint({**ids, "admin": admin[0]["id"]})
+
+
+async def read_isolation(plan_id):
+    base = {"app": APP, "plan_id": plan_id, "isolation_verified": False,
+            "coverage": ISOLATION_COVERAGE}
+    try:
+        require(exact_hex(plan_id), "Exact release ID required.")
+        async with asyncio.timeout(45):
+            rec = load(plan_id)
+            require(rec is not None and await job_state(rec) == "SUCCESS",
+                    "Successful tracked release required.")
+            binding = await isolation_binding(rec)
+            await tn._dataset_root_stat("Backup/system")
+            root = await tn._read("filesystem.stat", ["/mnt/Backup/system"])
+            require(root.get("realpath") == "/mnt/Backup/system"
+                    and root.get("type") == "DIRECTORY" and root.get("is_mountpoint") is True
+                    and type(root.get("mount_id")) is int and root.get("uid") == 0
+                    and root.get("acl") is False and type(root.get("mode")) is int
+                    and not root["mode"] & 0o022, "Evidence dataset root not verified.")
+            mount_id = root["mount_id"]
+            markers = ISOLATION_ROOT + "/markers"
+            for path in (ISOLATION_ROOT, markers):
+                tn._restore_private_stat(await tn._read("filesystem.stat", [path]),
+                                         path, mount_id, "DIRECTORY")
+            async def listing():
+                rows = await tn._read("filesystem.listdir", [markers, [],
+                                      {"limit": 2, "select": ["name", "type"]}])
+                require(isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict)
+                        and rows[0].get("type") == "FILE" and isinstance(rows[0].get("name"), str)
+                        and ISOLATION_MARKER.fullmatch(rows[0]["name"]), "Marker inventory invalid.")
+                return rows[0]["name"]
+            name = await listing()
+            path = markers + "/" + name
+            row = tn._restore_private_stat(await tn._read("filesystem.stat", [path]),
+                                          path, mount_id, "FILE", 2)
+            evidence = isolation_marker(name, row, tn._utc_now(),
+                                        tn._utc_parse(rec["submitted_at"]), binding)
+            require(await listing() == name and await isolation_binding(rec) == binding,
+                    "Isolation evidence or runtime changed during read.")
+            final = tn._restore_private_stat(await tn._read("filesystem.stat", [path]),
+                                            path, mount_id, "FILE", 2)
+            require(final["mtime"] == row["mtime"], "Marker changed during read.")
+            return {**base, **evidence}
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError, TimeoutError):
+        return {**base, "state": "UNAVAILABLE_OR_INCONSISTENT"}
+
+
+async def finish(plan_id, confirmation, functional_reviewed, isolation_reviewed, host_evidence_reviewed=False):
     require(enabled() and functional_reviewed is True and isolation_reviewed is True
             and exact_hex(plan_id) and confirmation == "finish:pctx:" + plan_id,
             "Explicit opt-in, exact confirmation and owner functional/isolation review required.")
@@ -538,6 +623,12 @@ async def finish(plan_id, confirmation, functional_reviewed, isolation_reviewed)
         result = await status(plan_id)
         require(result["state"] == "SUCCESS" and result["runtime_references_verified"] is True,
                 "Tracked successful job and exact saved/running references required.")
+        if host_evidence_reviewed is True:
+            evidence = await read_isolation(plan_id)
+            require(evidence.get("isolation_verified") is True,
+                    "Fresh matching host isolation evidence required.")
+            rec["isolation_evidence"] = {"source": "host-marker-v1",
+                                         "checked_at": evidence["checked_at"]}
         rec.update(phase="COMPLETE", completed_at=tn._utc_now().isoformat())
         save(receipt_path(plan_id), rec)
         return {"app": APP, "plan_id": plan_id, "state": "COMPLETE", "coverage": COVERAGE}
@@ -569,10 +660,18 @@ def register(mcp):
             return await status(plan_id)
 
     @mcp.tool
+    async def pctx_release_isolation(plan_id: str):
+        """Read fresh host-side isolation evidence bound to the exact successful release. No host execution."""
+        async with LOCK:
+            return await read_isolation(plan_id)
+
+    @mcp.tool
     async def pctx_release_finish(plan_id: str, confirmation: str, functional_reviewed: bool = False,
-                                  isolation_reviewed: bool = False):
-        """Close successful PCTX release only after separately approved owner tests."""
-        return await finish(plan_id, confirmation, functional_reviewed, isolation_reviewed)
+                                  isolation_reviewed: bool = False,
+                                  host_evidence_reviewed: bool = False):
+        """Close successful release after owner review. Host evidence mode also rechecks the fresh marker; manual tests remain supported."""
+        return await finish(plan_id, confirmation, functional_reviewed, isolation_reviewed,
+                            host_evidence_reviewed)
 
     @mcp.tool
     async def pctx_release_rollback_plan(plan_id: str):

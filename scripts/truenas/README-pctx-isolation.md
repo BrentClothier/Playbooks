@@ -1,0 +1,92 @@
+# PCTX host isolation evidence v1 — owner installation
+
+This is a candidate until CI, reviewed owner installation and live tests pass.
+It replaces the repeated manual probe script, not owner deployment approval.
+Neither MCP receives a Docker socket, arbitrary execution, SSH, new
+credentials or host mounts. The fixed helper runs locally as root under
+TrueNAS native cron, with no arguments, no remote invocation, and no Git
+checkout/download at runtime. Its only writes are its lock and bounded
+private evidence marker. It never changes apps, networks, firewall or storage.
+
+## Installation (owner-only)
+
+1. Preserve the working native config and both connector recovery paths.
+   Verify Backup/system is the actual mounted ZFS filesystem, root owned
+   without group/world write or ACL grants. Never change ACLs to make a
+   failed verifier pass. If the existing layout differs, stop for review.
+2. From the reviewed merged commit, obtain scripts/truenas/pctx_isolation_verify.py
+   and verify the exact Git blob identity before installing it. Install into
+   /mnt/Backup/system/pctx-isolation/ as root-owned mode 0700; root-owned
+   directory and markers/ subdirectory mode 0700, no ACL grants. Verify
+   /usr/bin/docker, /usr/bin/python3, /usr/bin/findmnt and /usr/bin/timeout
+   on the NAS. No shell/SSH grant, new dataset or service.
+3. In the same private directory create root-owned mode 0600
+   lan_https_ipv4 containing only the owner's actual TrueNAS LAN HTTPS
+   IPv4 address on a single line. Do not commit or print it. The NAS API
+   endpoint is resolved privately from the running diagnostic container.
+   No raw config or credentials appear in the result. Owner verifies the
+   chosen LAN target, host positive baselines and retained helper bytes.
+4. Run the exact command manually once from the independent console:
+
+       /usr/bin/timeout -k 5s 120s /usr/bin/python3 -I /mnt/Backup/system/pctx-isolation/pctx_isolation_verify.py
+
+   Require state PASS and all returned checks true. Investigate FAIL or
+   UNVERIFIED without relaxing controls. Run with normal installed root
+   ownership and exact private settings. No generic execution via MCP.
+5. Only after successful owner test, create a native root cron job with
+   this exact command, every five minutes, no arguments or interpolation.
+   Use native UI; retain exact job identity. This cadence and the 15-minute
+   evidence lifetime are conservative starting choices. No automatic
+   installation or creation of cron jobs from MCP. Confirm a scheduled
+   result and bounded runtime. The external probe opens a TCP connection
+   to one fixed external IP:443 each run; no application data is sent.
+6. Deploy the reviewed administrative MCP image manually (independent
+   owner control, never self-redeploy); refresh its existing approved
+   action snapshot without changing audience. Query the new
+   pctx_release_isolation(plan_id) for the latest successful release
+   (including a completed receipt); verify PASS and isolation_verified.
+   New releases can use this read after successful tracked deployment.
+   Keep owner functional tests on both connectors. Explicit finish
+   confirmation, functional_reviewed and isolation_reviewed still required;
+   host_evidence_reviewed=true rechecks fresh evidence at finish and
+   records its observation time. Manual reviewed test path remains
+   available, not an automatic fallback. No automatic rollback.
+
+## Coverage and failure behavior
+
+The verifier uses fixed compose labels and four exact network inventories.
+Checks actual attachments, membership, internal bridge flags, disabled IPv6,
+no mounts, published ports or extra privileges; checks PCTX/diagnostic
+security settings. Runs bounded, fixed TCP probes under the diagnostic
+UID inside the existing reviewed containers. Requires permitted connections,
+raw listener positive baseline, blocked raw port from peer, and positive
+host baselines for all fixed restricted IPv4 targets before blocked tests.
+No arbitrary host, port, command, file reader, or generic Docker action
+exposed. If the live IPv6 setting or other layout differs, fail closed and
+review; do not modify networking to accommodate the helper.
+The NAS hostname is resolved on the host to at most four IPv4 addresses;
+this does not test all DNS, IPv6, UDP or other destinations. The probes
+trust the reviewed container Python implementation, not an independent
+adversarial attestation. Runtime and networks are rechecked after probes.
+
+The marker filename contains only PASS/FAIL/UNVERIFIED, UTC start time,
+and SHA256 of four exact container IDs. Contents are a fixed two-byte
+placeholder; no data extraction. Root-owned, private same-mount files,
+single link, exact name, bounded size, fresh time and matching current
+identity are checked by the read-only administrative MCP, with repeated
+inventory and stat checks. A new attempt invalidates old pass before probes.
+Unexpected/duplicate entries fail closed; do not delete unknown files to
+force a pass. If installation or cron fails before invalidating a previous
+result, it can remain visible until its 15-minute expiration. A changed
+container ID invalidates it immediately. The observation is point-in-time;
+same-ID restart or network drift after the test can escape detection until
+the next test. This is not signed attestation, full firewall review,
+exhaustive isolation or proof of restore readiness. No new permission or
+PCTX RPC is required. Root-side probe execution and private metadata
+validation remain separate from CI and live functional verification.
+
+Rollback: disable only the new exact native cron job, keep the helper and
+private evidence for investigation, use the existing owner-performed
+isolation checklist. No new privileges to revoke; do not delete production
+data or reset release receipts. Administrative image rollback remains
+owner-controlled. No changes to PCTX images are necessary for this feature.
