@@ -1,0 +1,23 @@
+name: Validate independent MCP preflight
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/truenas/*admin_mcp_preflight.py'
+      - '.github/workflows/admin-mcp-preflight.yml'
+  pull_request:
+    paths:
+      - 'scripts/truenas/*admin_mcp_preflight.py'
+      - '.github/workflows/admin-mcp-preflight.yml'
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - working-directory: scripts/truenas
+        run: python -m unittest -v test_admin_mcp_preflight test_semaphore_admin_mcp_preflight
