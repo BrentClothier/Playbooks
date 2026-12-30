@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import truenas_pctx_release as p
-from test_pctx_release import fixture, NEW, COMMIT, ReleaseTests
 
 spec = importlib.util.spec_from_file_location("host_isolation",
     Path(__file__).resolve().parents[3] / "scripts/truenas/pctx_isolation_verify.py")
@@ -146,3 +145,22 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await run(duplicate=True))["isolation_verified"])
         self.assertFalse((await run(insecure=True))["isolation_verified"])
         self.assertFalse((await run(changed=True))["isolation_verified"])
+
+    async def test_finish_host_mode_requires_current_pass(self):
+        ident = "a" * 64
+        rec = {"phase": "PENDING"}
+        with patch.object(p, "enabled", return_value=True), \
+             patch.object(p, "load", return_value=rec), \
+             patch.object(p, "status", AsyncMock(return_value={
+                "state": "SUCCESS", "runtime_references_verified": True})), \
+             patch.object(p, "read_isolation", AsyncMock(return_value={"isolation_verified": False})) as reader, \
+             patch.object(p, "save") as save:
+            with self.assertRaises(ValueError):
+                await p.finish(ident, "finish:pctx:"+ident, True, True, True)
+            self.assertEqual(rec["phase"], "PENDING")
+            save.assert_not_called()
+            reader.return_value = {"isolation_verified": True, "checked_at": NOW.isoformat()}
+            result = await p.finish(ident, "finish:pctx:"+ident, True, True, True)
+            self.assertEqual(result["state"], "COMPLETE")
+            self.assertEqual(rec["isolation_evidence"]["source"], "host-marker-v1")
+            save.assert_called_once()
