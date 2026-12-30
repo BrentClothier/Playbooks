@@ -19,7 +19,7 @@ private evidence marker. It never changes apps, networks, firewall or storage.
    /mnt/Backup/system/pctx-isolation/ as root-owned mode 0700; root-owned
    directory and markers/ subdirectory mode 0700, no ACL grants. Verify
    /usr/bin/docker, /usr/bin/python3, /usr/bin/findmnt and /usr/bin/timeout
-   and /usr/sbin/ip on the NAS. No shell/SSH grant, new dataset or service.
+   and /usr/sbin/ip and /usr/bin/nsenter on the NAS. No shell/SSH grant, new dataset or service.
 3. In the same private directory create root-owned mode 0600
    lan_https_ipv4 containing only the owner's actual TrueNAS LAN HTTPS
    IPv4 address on a single line. Do not commit or print it. The NAS API
@@ -31,7 +31,7 @@ private evidence marker. It never changes apps, networks, firewall or storage.
        /usr/bin/timeout -k 5s 120s /usr/bin/python3 -I /mnt/Backup/system/pctx-isolation/pctx_isolation_verify.py
 
    Require state PASS, boolean checks true, and IPv6 statuses BLOCKED,
-   NO_TARGET or NO_CONFIGURED_IPV6 as applicable. Investigate FAIL or
+   NO_TARGET, NO_LISTENER, NO_ROUTE or NO_CONFIGURED_IPV6 as applicable. Investigate FAIL or
    UNVERIFIED without relaxing controls. Run with normal installed root
    ownership and exact private settings. No generic execution via MCP.
 5. Only after successful owner test, create a native root cron job with
@@ -80,7 +80,20 @@ For restricted IPv6 endpoints, BLOCKED requires positive host baselines
 and negative PCTX probes. NO_TARGET means no eligible IPv6 address was
 reported or resolved; it is not proof of blocking. BASELINE_UNAVAILABLE
 or UNVERIFIED prevents a PASS, and REACHABLE is a failure even if the
-host baseline failed. No configured IPv6 networks is explicitly reported
+host baseline failed. Two explicit alternatives cover the observed
+IPv6-enabled but IPv4-service-only host: NO_LISTENER requires no TCPv6
+listener on port 8000 in the exact administrative container namespace
+before and after negative probes (bounded /proc/PID/net/tcp6 reads);
+NO_ROUTE requires the exact kernel network-unreachable response from
+a fixed IPv6 route lookup for the selected external test address on
+both host and PCTX before and after negative probes. These are limited
+point-in-time non-exposure observations, not BLOCKED results or proof
+of firewall enforcement. Any successful restricted probe overrides
+absence evidence; contradictory, changing or unrecognized route/port
+results stay unverified. nsenter is used only locally by the reviewed
+owner-installed helper for that read-only network-namespace route query;
+no shell, executable or target argument is exposed to MCP. No new grants.
+Do not enable IPv6 upstream or open listeners merely to satisfy baselines. No configured IPv6 networks is explicitly reported
 as NO_CONFIGURED_IPV6. Do not change networking to accommodate the helper.
 The existing marker protocol and administrative MCP image are unchanged;
 MCP coverage text remains conservative IPv4 metadata coverage and does
