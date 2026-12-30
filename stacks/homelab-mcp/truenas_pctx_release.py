@@ -144,7 +144,10 @@ def config_layout(config):
             and isinstance(networks, dict) and set(networks) == set().union(*NETWORKS.values()),
             "Unexpected service or network inventory.")
     for name, net in networks.items():
-        require(isinstance(net, dict) and set(net) <= {"driver", "internal", "name", "external"}
+        # TrueNAS normalizes default IPAM to an empty mapping. Preserve it
+        # verbatim; never accept caller-selected subnets, gateways or drivers.
+        require(isinstance(net, dict) and set(net) <= {"driver", "internal", "name", "external", "ipam"}
+                and net.get("ipam", {}) == {}
                 and net.get("driver", "bridge") == "bridge" and not net.get("external")
                 and net.get("name", "ix-homelab-pctx_" + name) == "ix-homelab-pctx_" + name
                 and net.get("internal", False) is (name in {"execution", "ingress"}),
