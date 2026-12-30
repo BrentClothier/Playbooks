@@ -570,3 +570,67 @@ replay; owner review only. No generic RPC, arbitrary task ID, retention
 edit, direct deletion or self-redeployment. Backup is local and
 crash-consistent, not an application restore. A scheduled/external job
 can race the checks; do not infer exclusive causal attribution.
+
+### Independent PCTX paired release pilot (candidate; disabled by default)
+
+Only the existing native custom app homelab-pctx is eligible. The separate
+administrative homelab-mcp app and the PCTX tunnel pin are never update targets.
+Generic app lifecycle actions also protect homelab-pctx. No arbitrary YAML,
+registry, application name, shell, host access, credentials or RPC forwarding.
+Set TRUENAS_PCTX_RELEASE_ENABLED=true only after the owner has deployed the
+reviewed administrative image, refreshed the existing private action snapshot,
+verified read-only plan compatibility and explicitly chosen to enable this
+separate backend write gate. It defaults false; existing separate TrueNAS
+admin credential gate remains required. No new PCTX network access or privileges.
+
+1. Verify the exact reviewed main merge commit, successful PCTX release push
+   workflow and its publish logs (both digests). Supply only commit SHA and
+   both sha256 digests to pctx_release_plan. The no-argument preflight checks
+   the current baseline even when no new release is available. Fixed public GitHub and
+   GHCR endpoints verify the successful main workflow and its successful validation/publication jobs, both commit tags,
+   manifest content hashes and Linux amd64 index descriptors. This is not
+   signed provenance or proof of immutable tag history. Owner must verify
+   the published pair against CI logs and release content. Public package
+   visibility, registry connectivity and rate limits can block the plan.
+2. Read current exact saved native Compose privately, with three running
+   services, reviewed four networks, raw private env files and no host
+   mounts or published ports. Only the two image values may change.
+   Require healthy NVMe and Backup pools, recent exact source/replica
+   snapshot GUID/creation from finished task 3, read-only independent replica
+   and root-private env file metadata on both datasets matching size/mtime
+   no newer than the replica. This is not byte equality, runtime image ID
+   attestation, saved native Compose backup or comprehensive isolation proof.
+   Preserve a private copy of the actual current Compose and all env files;
+   compare file bytes privately and confirm previous pins are recoverable.
+3. Review the exact plan, expected downtime and recovery; avoid concurrent
+   UI/other maintenance changes. Explicitly approve the exact plan confirmation
+   and both release/recovery reviews before pctx_release_apply. Recompute
+   the plan, reject prior unresolved receipts and active app.update jobs,
+   recheck source config/container identities and recovery immediately before
+   submission. Persist a private mode-0600 PENDING receipt in /data before
+   one fixed app.update call. Preserve receipts. In-process serialization
+   and rechecks are not atomic compare-and-swap against outside UI changes.
+4. Use pctx_release_status to verify the tracked job ID, method, target and
+   time plus current exact saved config and reported running references and
+   no mounts. Separately test both MCP connectors, actual image IDs,
+   environment/network/security settings and targeted isolation, including
+   forbidden connectivity. Owner approves functional/isolation review
+   and exact finish:pctx:<plan_id> to close the receipt. Do not equate
+   job success with a verified deployment. No claim of full recovery.
+5. Rollback plan/apply are deliberately limited to an exact prior release
+   whose target config and running refs still match. A pending receipt is
+   eligible only when its tracked update job succeeded; do not falsely mark
+   a failed functional/isolation test complete to obtain rollback access. Check both
+   previous pinned manifests remain available; reconstruct the exact prior
+   config by changing only the two images; require fresh recovery and a
+   separately approved rollback confirmation. Track and finish identically.
+   A completed, exact linked rollback resolves the original pending fence
+   without rewriting its historical receipt. Failed update jobs, missing jobs,
+   drift or uncertain submission require independent
+   owner UI/console recovery; no automated retry, force, reset, receipt
+   deletion or rollback of unknown state. The unresolved receipt blocks
+   future writes pending owner investigation. Retain stopped original
+   standalone pilot and recovery bundle; never run parallel tunnel identities.
+
+This release does not enable any write, update an app, change the published
+PCTX diagnostic catalog, or refresh connector permissions by itself.
