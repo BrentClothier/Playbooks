@@ -208,7 +208,7 @@ async def _read(method, params=None):
 # tool accepting RPC names or payloads. No destructive storage methods.
 _WRITE_METHODS = frozenset({"pool.dataset.create", "pool.snapshot.create",
                             "app.start", "app.stop"})
-_PROTECTED_APPS = frozenset({"homelab-mcp", "tailscale", "semaphore",
+_PROTECTED_APPS = frozenset({"homelab-mcp", "homelab-pctx", "tailscale", "semaphore",
                             "nginx", "nginx-proxy-manager", "authentik",
                             "portainer", "secure-mcp-tunnel", "mcp-tunnel"})
 
@@ -3178,6 +3178,8 @@ def register(mcp):
     register_snapshot_audit(mcp)
     from truenas_rolling_update import register as register_rolling_update
     register_rolling_update(mcp)
+    from truenas_pctx_release import register as register_pctx_release
+    register_pctx_release(mcp)
     from truenas_operations_diagnostics import register as register_operations_diagnostics
     register_operations_diagnostics(mcp)
     from truenas_abs_nvme import register as register_abs_nvme
