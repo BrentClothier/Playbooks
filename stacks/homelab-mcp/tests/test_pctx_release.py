@@ -199,3 +199,84 @@ class ReleaseTests(unittest.IsolatedAsyncioTestCase):
 
 
 REAL_CURRENT = p.current
+
+
+class EvidenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_registry_digest_and_fixed_host(self):
+        index = {"schemaVersion": 2, "manifests": [
+            {"platform": {"architecture": "amd64", "os": "linux"}, "digest": "sha256:" + "8" * 64}]}
+        manifest = {"schemaVersion": 2, "config": {"digest": "sha256:" + "9" * 64}}
+        expected = NEW["pctx"].split("@")[1]
+        with patch.object(p, "bounded_json", AsyncMock(side_effect=[
+            ({"token": "fixture"}, None, None), (index, expected, expected),
+            (manifest, "sha256:" + "8" * 64, "sha256:" + "8" * 64)])) as read:
+            await p.manifest(None, "pctx", COMMIT, NEW["pctx"])
+            urls = [call.args[1] for call in read.await_args_list]
+            self.assertEqual(urls, ["https://ghcr.io/token",
+                "https://ghcr.io/v2/brentclothier/homelab-pctx/manifests/" + COMMIT,
+                "https://ghcr.io/v2/brentclothier/homelab-pctx/manifests/sha256:" + "8" * 64])
+        with patch.object(p, "bounded_json", AsyncMock(side_effect=[
+            ({"token": "fixture"}, None, None), (index, expected, "sha256:" + "0" * 64)])):
+            with self.assertRaises(ValueError):
+                await p.manifest(None, "pctx", COMMIT, NEW["pctx"])
+
+    async def test_successful_main_release_required(self):
+        row = {"head_sha": COMMIT, "head_branch": "main", "event": "push",
+               "status": "completed", "conclusion": "success", "id": 42}
+        with patch.object(p, "bounded_json", AsyncMock(return_value=(
+            {"workflow_runs": [row]}, None, None))), \
+             patch.object(p, "manifest", AsyncMock()) as manifest:
+            self.assertEqual(await p.published_pair(COMMIT, NEW), 42)
+            self.assertEqual(manifest.await_count, 2)
+            row["event"] = "pull_request"
+            with self.assertRaises(ValueError):
+                await p.published_pair(COMMIT, NEW)
+            self.assertEqual(manifest.await_count, 2)
+
+    async def test_exact_replica_metadata_and_fresh_guid(self):
+        _, _, paths, _ = fixture()
+        now = int(datetime.now(timezone.utc).timestamp())
+        stamp = now - 100
+        mismatched = False
+        changed_file = False
+        snap = "auto-2025-01-02_04-15"
+        async def read(method, params):
+            if method == "pool.query":
+                return [{"name": name, "status": "ONLINE", "healthy": True}
+                        for name in ("NVMe", "Backup")]
+            if method == "replication.query":
+                return [{"id": 3, "enabled": True, "recursive": True, "auto": True,
+                         "direction": "PUSH", "transport": "LOCAL",
+                         "source_datasets": ["NVMe/appdata"], "target_dataset": "Backup/NVMe-appdata",
+                         "state": {"state": "FINISHED", "last_snapshot": "NVMe/appdata@" + snap},
+                         "job": {"state": "SUCCESS"}}]
+            if method == "pool.snapshot.query":
+                ident = params[0][0][2]
+                guid = 43 if mismatched and ident.startswith("Backup/") else 42
+                return [{"id": ident, "properties": {"guid": {"rawvalue": str(guid)},
+                                                    "creation": {"rawvalue": str(stamp)}}}]
+            if method == "filesystem.stat":
+                path = params[0]
+                file = path.endswith(".env")
+                return {"realpath": path, "type": "FILE" if file else "DIRECTORY",
+                        "is_mountpoint": False, "uid": 0, "acl": False,
+                        "mount_id": 2 if path.startswith("/mnt/Backup/") else 1,
+                        "mode": 0o600 if file else 0o700, "nlink": 1, "size": 12,
+                        "mtime": now if changed_file and file else stamp - 1}
+            raise AssertionError(method)
+        async def dataset(name):
+            return {"readonly": {"rawvalue": "on" if name == p.REPLICA else "off"}}
+        async def root(name):
+            return {"stat": {"mount_id": 2 if name == p.REPLICA else 1}}
+        with patch.object(p.tn, "_read", AsyncMock(side_effect=read)), \
+             patch.object(p.tn, "_exact_dataset", AsyncMock(side_effect=dataset)), \
+             patch.object(p.tn, "_dataset_root_stat", AsyncMock(side_effect=root)):
+            result = await p.recovery(paths)
+            self.assertEqual(result["guid"], 42)
+            mismatched = True
+            with self.assertRaises(ValueError):
+                await p.recovery(paths)
+            mismatched = False
+            changed_file = True
+            with self.assertRaises(ValueError):
+                await p.recovery(paths)
