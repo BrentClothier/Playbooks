@@ -59,7 +59,7 @@ class DualStackTests(unittest.TestCase):
             self.assertEqual(result["ipv6_nas_api"], "NO_TARGET")
             self.assertEqual(result["ipv6_nas_lan_https"], "BLOCKED")
             self.assertEqual(result["ipv6_external"], "BLOCKED")
-            self.assertTrue(result["ipv6_raw_peer_blocked"])
+            self.assertTrue(result["ipv6_raw_peer_unreachable"])
             self.assertEqual(source.call_count, 3)
             raw = [call for call in probe.call_args_list if call.args[-1] == 18080]
             self.assertEqual(len(raw), 2)
@@ -82,6 +82,8 @@ class DualStackTests(unittest.TestCase):
                          {"ipv6_scope": "UNVERIFIED"})
 
     def test_dns_no_target_vs_failure(self):
+        self.assertEqual(v.resolved_ipv6("192.0.2.1", 443), [])
+        self.assertEqual(v.resolved_ipv6("2001:db8::1", 443), ["2001:db8::1"])
         with patch.object(socket, "getaddrinfo", side_effect=socket.gaierror(socket.EAI_NONAME, "none")):
             self.assertEqual(v.resolved_ipv6("nas.invalid", 443), [])
         with patch.object(socket, "getaddrinfo", side_effect=socket.gaierror(socket.EAI_AGAIN, "retry")):
@@ -89,6 +91,7 @@ class DualStackTests(unittest.TestCase):
                 v.resolved_ipv6("nas.invalid", 443)
 
     def test_unknown_never_qualifies_as_blocked(self):
+        self.assertEqual(v.assessment({}), "UNVERIFIED")
         for value in ("BASELINE_UNAVAILABLE", "UNVERIFIED", None):
             self.assertEqual(v.assessment({"ipv4": True, "ipv6": value}), "UNVERIFIED")
         self.assertEqual(v.assessment({"ipv4": False, "ipv6": "BLOCKED"}), "FAIL")
