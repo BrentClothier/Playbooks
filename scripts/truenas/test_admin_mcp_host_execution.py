@@ -5,6 +5,7 @@ import json
 import os
 from copy import deepcopy
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -163,6 +164,41 @@ class HostTests(unittest.TestCase):
                 rpc.return_value=[{**row,**change}]
                 with self.assertRaises(ValueError):
                     host.credential_check(1)
+
+    def test_credential_path_requires_root_owner_and_trivial_acl(self):
+        path=host.DEPLOY_HOME/".ssh"/"authorized_keys"
+        st=SimpleNamespace(st_mode=stat.S_IFREG|0o640,st_uid=0,
+                           st_gid=host.DEPLOY_UID,st_nlink=1,st_ino=77)
+        acl={"path":str(path),"uid":0,"gid":host.DEPLOY_UID,"trivial":True}
+        meta={"realpath":str(path),"uid":0,"gid":host.DEPLOY_UID,
+              "is_ctldir":False,"mount_id":1,"inode":77}
+        with patch.object(Path,"lstat",return_value=st), \
+             patch.object(host,"rpc",side_effect=[acl,meta]):
+            host.credential_path(path,False,host.DEPLOY_UID,0o640,1)
+        for change in ({"st_uid":host.DEPLOY_UID},{"st_mode":stat.S_IFREG|0o660},
+                       {"st_nlink":2},{"st_mode":stat.S_IFLNK|0o640}):
+            with patch.object(Path,"lstat",return_value=SimpleNamespace(**{**vars(st),**change})), \
+                 self.assertRaises(ValueError):
+                host.credential_path(path,False,host.DEPLOY_UID,0o640,1)
+        with patch.object(Path,"lstat",return_value=st), \
+             patch.object(host,"rpc",return_value={**acl,"trivial":False}), \
+             self.assertRaises(ValueError):
+            host.credential_path(path,False,host.DEPLOY_UID,0o640,1)
+
+    def test_import_inventory_rejects_unreviewed_modules(self):
+        def file(name,mode=stat.S_IFREG|0o600,uid=0):
+            return SimpleNamespace(name=name,lstat=lambda:SimpleNamespace(
+                st_mode=mode,st_uid=uid,st_gid=0,st_nlink=1))
+        baseline=[file(name) for name in host.MODULES]+[
+            file("receipts",stat.S_IFDIR|0o700),
+            file("credential-reference.json"),
+            file(host.MODULES[0]+".pr154")]
+        host.import_inventory(SimpleNamespace(iterdir=lambda:iter(baseline)))
+        for unexpected in (file("__pycache__",stat.S_IFDIR|0o700),file("random.py"),
+                           file("admin_mcp_preflight.pyc"),file("approval.json",uid=1000),
+                           file(".update.tmp"),file("functional-review.json",stat.S_IFLNK|0o600)):
+            with self.assertRaises(ValueError):
+                host.import_inventory(SimpleNamespace(iterdir=lambda:iter(baseline+[unexpected])))
 
     def test_credential_key_rejects_alternate_file_or_content(self):
         home=Path(self.temp.name)/"home"
