@@ -64,9 +64,11 @@ def validate_receipt(row, ident):
     require(type(row) is dict and set(row) == {"plan", "plan_id", "state", "job_id", "binding"})
     require(row["plan_id"] == ident == plan_id(row["plan"]) and row["state"] in STATES)
     binding = row["binding"]
-    require(binding is None or (type(binding) is dict and set(binding) == {"submitted_at", "target_config_hash", "private_hash", "runtime_settings_hash", "target_image_id"} and integer(binding["submitted_at"]) and all(matches(HEX, binding[k]) for k in ("target_config_hash", "private_hash", "runtime_settings_hash", "target_image_id"))))
+    require(binding is None or (type(binding) is dict and set(binding) == {"submitted_at", "job_floor", "target_config_hash", "private_hash", "runtime_settings_hash", "target_image_id"} and integer(binding["submitted_at"]) and integer(binding["job_floor"]) and all(matches(HEX, binding[k]) for k in ("target_config_hash", "private_hash", "runtime_settings_hash", "target_image_id"))))
     job = row["job_id"]
     require(job is None or integer(job))
+    if binding is not None and job is not None:
+        require(job > binding["job_floor"])
     if row["state"] == "PENDING":
         require(job is None)
     elif row["state"] in {"SUBMITTED", "VERIFY_REQUIRED", "COMPLETE"}:

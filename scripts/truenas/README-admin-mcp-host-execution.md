@@ -43,17 +43,27 @@ a candidate is separate from applying it. Plan expiry remains 15 minutes.
 No remote caller may create or edit this record.
 
 Apply holds the receipt lock, rechecks baseline and active native jobs,
-durably writes PENDING with private target bindings, then makes exactly one
+durably writes PENDING with private target bindings and the latest native job ID,
+then makes exactly one
 app.update request for homelab-mcp. The image-only candidate preserves the
 entire saved Compose configuration and passes it via stdin, not process
 arguments. A submission timeout/unknown outcome leaves the durable fence;
 do not retry or remove receipts. Native UI is the independent recovery path.
 
-Status checks exact job ID, method, full target config arguments and times,
-then actual saved/running target, cached image identity, private file identity
-and content hashes, runtime environment/host configuration/mounts/network
-names and recovery preflight. Redacted or changed job arguments, unavailable
-evidence or unexpected configuration changes fail closed. Runtime settings
+Status checks the exact job ID returned by the local submission (strictly newer
+than the pre-submission watermark), method, app, argument shape and times.
+Structured job arguments must match the full target config hash when visible.
+Owner read-only commissioning on TrueNAS 27.0.1 confirmed a previous successful
+structured app.update job masks the custom_compose_config value with asterisks.
+Only that bounded all-asterisk representation with the exact single update field
+is accepted as MASKED_CONFIG, not as proof of the original argument contents.
+The locally bound target hash and independent actual saved/running target,
+cached image identity, private file identity and content hashes, runtime
+settings and recovery preflight remain mandatory. Unexpected masking shape,
+changed visible arguments, unavailable evidence or target mismatch fail closed.
+No redaction bypass, no claim of full argument verification when masked.
+No receipt migration: older incompatible bound receipts fail closed; the owner
+must inspect local state before installing this revision. Never remove receipts. Runtime settings
 are deliberately strict; image default environment changes may block
 completion. No automatic rollback, receipt deletion or bypass.
 
@@ -69,3 +79,7 @@ failure/uncertainty may require manual owner recovery rather than this
 workflow. The same host is not host-failure redundancy. Local locking cannot
 prevent external native UI writes; no concurrent maintenance. No live
 deployment or rollback has been attempted. No MCP image build or tool refresh.
+
+Owner commissioning confirmed version detection, stdin JSON transport, native
+app.update job schema and historical date representation. Native submission
+through this helper, credential boundary, deployment and rollback remain untested.

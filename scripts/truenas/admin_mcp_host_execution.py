@@ -238,18 +238,32 @@ def timestamp(value):
     return t.timestamp()
 
 
+def job_argument_evidence(update, binding):
+    gate(type(update) is dict and "custom_compose_config" in update)
+    config = update["custom_compose_config"]
+    if type(config) is dict:
+        gate(set(update) <= {"custom_compose_config","custom_compose_config_string","values"}
+             and update.get("custom_compose_config_string","") == ""
+             and update.get("values",{}) == {})
+        gate(digest(config) == binding["target_config_hash"])
+        return "EXACT_CONFIG_HASH"
+    # Installed 27.0.1 masks structured Compose with an all-asterisk string.
+    # This is not proof of the submitted payload. Require the exact field
+    # set, a locally bound job ID and independent resulting configuration.
+    gate(set(update) == {"custom_compose_config"} and isinstance(config,str)
+         and re.fullmatch(r"\*{1,128}",config) is not None)
+    return "MASKED_CONFIG"
+
+
 def job_state(row, receipt, now):
     gate(type(row) is dict and type(row.get("id")) is int
          and row["id"] == receipt["job_id"] and row.get("method") == "app.update")
     b = receipt["binding"]
-    gate(type(b) is dict)
+    gate(type(b) is dict and integer(b.get("job_floor"))
+         and row["id"] > b["job_floor"])
     args = row.get("arguments")
     gate(type(args) is list and len(args) == 2 and args[0] == APP and type(args[1]) is dict)
-    update = args[1]
-    gate(set(update) <= {"custom_compose_config","custom_compose_config_string","values"}
-         and update.get("custom_compose_config_string","") == ""
-         and update.get("values",{}) == {})
-    gate(digest(update["custom_compose_config"]) == b["target_config_hash"])
+    job_argument_evidence(args[1],b)
     state = row.get("state")
     gate(state in {"WAITING","RUNNING","SUCCESS","FAILED","ABORTED"})
     if state == "WAITING" and row.get("time_started") is None:
@@ -306,8 +320,11 @@ def apply(mount):
              and local_json("approval.json",mount) == local)
         gate(rpc("core.get_jobs",[["method","=","app.update"],["state","in",["RUNNING","WAITING"]]],{"limit":2}) == [])
         evidence = {**review,"host_preflight":True,"candidate_cached":True,"prior_image_cached":True}
+        latest = rpc("core.get_jobs",[],{"limit":1,"order_by":["-id"]})
+        gate(type(latest) is list and len(latest) == 1
+             and type(latest[0]) is dict and integer(latest[0].get("id")))
         now = int(time.time())
-        binding = {"submitted_at":now,"target_config_hash":digest(payload[1]["custom_compose_config"]),
+        binding = {"submitted_at":now,"job_floor":latest[0]["id"],"target_config_hash":digest(payload[1]["custom_compose_config"]),
                    "private_hash":obs["private_hash"],"runtime_settings_hash":obs["runtime_settings_hash"],
                    "target_image_id":target}
         recs.begin(plan,local["approval"],evidence,baseline(after),now,binding=binding)
@@ -315,7 +332,9 @@ def apply(mount):
             gate(int(time.time()) < plan["expires_at"])
             # Only one attempt. If receipt advancement fails, PENDING fences
             # later submissions; the owner must reconcile native job history.
+            gate(digest(payload[1]["custom_compose_config"]) == binding["target_config_hash"])
             job = native_submit(payload)
+            gate(job > binding["job_floor"])
             row = recs.transition(ident,"job_recorded",job)
         except Exception:
             # Do not overwrite uncertain durable state or retry native writes.
@@ -334,9 +353,10 @@ def status(mount, ident, finish=False):
             rows = rpc("core.get_jobs",[["id","=",rec["job_id"]]],{"limit":2})
             gate(type(rows) is list and len(rows) == 1)
             job = job_state(rows[0],rec,time.time())
+            argument_evidence = job_argument_evidence(rows[0]["arguments"][1],rec["binding"])
             if job in {"WAITING","RUNNING"}:
                 gate(rec["state"] == "SUBMITTED")
-                return {"state":"SUBMITTED","plan_id":ident,"job_id":rec["job_id"],"job_state":job}
+                return {"state":"SUBMITTED","plan_id":ident,"job_id":rec["job_id"],"job_state":job,"job_argument_evidence":argument_evidence}
             gate(job == "SUCCESS")
             obs = observe()
             gate(target_matches(obs,rec))
@@ -363,7 +383,9 @@ def status(mount, ident, finish=False):
             gate(final["runtime_fingerprint"] == runtime and target_matches(final,rec))
             rec = recs.transition(ident,"functional_review_passed")
         return {"state":rec["state"],"plan_id":ident,"job_id":rec["job_id"],
-                "runtime_fingerprint":runtime,"native_job_verified":True}
+                "runtime_fingerprint":runtime,"native_job_verified":True,
+                "job_argument_evidence":argument_evidence,
+                "target_config_verified":True}
 
 
 def main():
