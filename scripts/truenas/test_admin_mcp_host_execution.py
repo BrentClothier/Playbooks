@@ -110,6 +110,37 @@ class HostTests(unittest.TestCase):
                         {"current_image_id":"0"*64},{"config":self.config}):
             self.assertFalse(host.target_matches({**post,**changes},rec))
 
+    def test_status_and_finish_require_verified_target_and_local_review(self):
+        self.mock_apply(lambda _:77)
+        job = {"id":77,"method":"app.update","arguments":self.payload,"state":"SUCCESS",
+               "time_started":{"$date":1201000},"time_finished":{"$date":1202000}}
+        post = {**self.obs,"config":self.payload[1]["custom_compose_config"],
+                "current_image":self.plan["target_image"],"current_image_id":"2"*64,
+                "runtime_fingerprint":"3"*64}
+        review = {"plan_id":self.ident,"job_id":77,"runtime_fingerprint":"3"*64,
+                  "reviewed_at":1203,"admin_connector":True,"pctx_connector":True,
+                  "unaffected_services":True}
+        with patch.object(host,"inspect_receipts",return_value=self.store), \
+             patch.object(host,"rpc",return_value=[job]), \
+             patch.object(host,"observe",return_value=post), \
+             patch.object(host.time,"time",return_value=1204), \
+             patch.object(host,"local_json",return_value=review):
+            self.assertEqual(host.status(1,self.ident)["state"],"VERIFY_REQUIRED")
+            review["admin_connector"] = False
+            with self.assertRaises(ValueError):
+                host.status(1,self.ident,finish=True)
+            review["admin_connector"] = True
+            self.assertEqual(host.status(1,self.ident,finish=True)["state"],"COMPLETE")
+
+    def test_mismatched_native_job_requires_reconciliation(self):
+        self.mock_apply(lambda _:77)
+        with patch.object(host,"inspect_receipts",return_value=self.store), \
+             patch.object(host,"rpc",return_value=[{"id":78,"method":"app.update"}]), \
+             patch.object(host,"observe",side_effect=AssertionError("unverified job")):
+            self.assertEqual(host.status(1,self.ident)["state"],"REVIEW_REQUIRED")
+        with self.store.locked() as r:
+            self.assertEqual(r.read(self.ident)["state"],"REVIEW_REQUIRED")
+
     def test_private_paths_strict(self):
         self.assertEqual(host.private_paths(self.config),
                          [host.PRIVATE/"admin.env",host.PRIVATE/"tunnel.env"])
