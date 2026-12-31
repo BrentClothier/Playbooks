@@ -122,3 +122,69 @@ with no local approval, then separately authorize a single reviewed release
 with a fresh plan. Never make owner approval writable by Semaphore. A remote
 connection or timeout failure is not evidence that no job was submitted.
 No live deployment or rollback test yet.
+
+
+## Deployment credential integrity (candidate, after task 48)
+
+Owner commissioning of the fixed deployment bridge succeeded on the actual
+host: restricted sudo probe, SSH forced-command replacement, unapproved apply
+rejection, explicit forwarding and PTY denial. Semaphore template 8 task 48
+completed REMOTE_READY with submission_attempted=false. No app.update was
+authorized. The earlier client errors were invalid Base64; the corrected
+single-line value worked after PR 155. Never print the private key.
+
+The installed TrueNAS account middleware reads sshpubkey from the home
+authorized_keys file, not the account datastore. update_sshpubkey leaves an
+omitted/unchanged value alone, deletes the file for an empty value, and rewrites
+changed values with service-user ownership (including recursive .ssh mode/ACL
+changes). Owner observed the file removed after saving the sudo rule. The
+manually installed, root-controlled key worked after exact restoration.
+Do not edit the deployment account through the UI without first disabling
+its remote access and reviewing the consequences. Do not automate repair,
+patch middleware, or assume a reboot/upgrade preserves this configuration.
+Recommission after any account, SSH, sudo, storage or OS change.
+
+Before installing this revision, independently verify the existing restricted
+public key against the owner-held generation fingerprint, and observe the
+actual source IPv4 address of the successful Semaphore SSH session and its
+local destination (port 22). Create a new root:root 0600
+credential-reference.json in the existing root-private deployment directory:
+exact fields public_key (one generated ssh-ed25519 public key line with the
+semaphore-admin-mcp-deployment comment), fingerprint (the independently
+recorded SHA256 fingerprint), peer_address and local_address (observed
+canonical IPv4 addresses). No private key, arbitrary path or command. The
+reference reconstructs the exact restricted authorization line for owner-local
+manual recovery; never write it automatically from observed live authorization.
+Keep this record private and retain a protected independent recovery copy.
+Do not publish key material, fingerprint or network addresses.
+
+The owner-local credential-check operation and the remote probe now require
+the reference, root-controlled home and startup files, exact single forced
+authorized key with independently bound fingerprint, no extra home/.ssh files,
+trivial ACLs, matching native mount/path/inode, exact UID/GID and supplementary
+group inventory, locked password, native password flags and exact sudo rule.
+The owner-local credential-check prints CREDENTIAL_VERIFIED only on success.
+It does not create approval or write permissions. The existing remote probe
+response is unchanged. Both local and remote apply perform the check twice
+under the existing receipt lock, including immediately before durable
+pending creation. Local inspect/status/finish remain available for recovery.
+No extra sudo command or SSH grant is needed. Bootstrap also rejects unexpected
+files, bytecode, packages, symlinks, and writable/non-root import inventory;
+only reviewed modules, private named records, receipts directory and
+non-importable numbered module backups are allowed. Stage updates outside the
+import directory or remove the staging file before invoking the helper.
+
+The sudo output parser intentionally matches the exact effective rule and
+previously observed explicit defaults. The sshd -T checks evaluate the
+on-disk effective settings at loopback and the owner-recorded peer/local
+address pair (port 22, no DNS lookup); they do not attest a running daemon,
+all possible Match contexts, compiled defaults, arbitrary PAM behavior, or
+every other auth path. Verify the effective running policy and exact
+commissioned access with owner-side positive and negative tests. A changed
+peer, unexpected output/ACL, missing record, account edit or unsupported
+schema fails closed; investigate rather than relax the guard. SSH key
+restrict and root ownership remain the actual access boundary. The check
+cannot prevent a privileged administrator from replacing that boundary,
+nor guarantee against concurrent root changes. Actual application update and
+rollback remain untested. No image rebuild, permission change, auto repair,
+new schedule or production deployment in this PR.
