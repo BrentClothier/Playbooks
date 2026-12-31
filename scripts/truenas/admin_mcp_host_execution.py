@@ -268,8 +268,8 @@ def apply(mount):
     store = inspect_receipts(mount)
     with store.locked() as recs:
         local = local_json("approval.json",mount)
-        gate(type(local) is dict and set(local) == {"plan","approval","owner_review","native_version"})
-        gate(local["native_version"] == rpc("system.version"))
+        gate(type(local) is dict and set(local) == {"plan","approval","owner_review","native_version","native_contract_reviewed"})
+        gate(local["native_version"] == rpc("system.version") and local["native_contract_reviewed"] is True)
         plan = local["plan"]
         ident = plan_id(plan)
         review = local["owner_review"]
@@ -285,6 +285,7 @@ def apply(mount):
         after = observe()
         gate(baseline(after) == baseline(obs) == plan["baseline_fingerprint"]
              and local_json("approval.json",mount) == local)
+        gate(rpc("core.get_jobs",[["method","=","app.update"],["state","in",["RUNNING","WAITING"]]],{"limit":2}) == [])
         evidence = {**review,"host_preflight":True,"candidate_cached":True,"prior_image_cached":True}
         now = int(time.time())
         binding = {"submitted_at":now,"target_config_hash":digest(payload[1]["custom_compose_config"]),
@@ -339,7 +340,8 @@ def status(mount, ident, finish=False):
                  and timestamp(rows[0]["time_finished"]) <= review["reviewed_at"] <= time.time()
                  and time.time()-review["reviewed_at"] <= 900
                  and all(review[k] is True for k in ("admin_connector","pctx_connector","unaffected_services")))
-            gate(observe()["runtime_fingerprint"] == runtime)
+            final = observe()
+            gate(final["runtime_fingerprint"] == runtime and target_matches(final,rec))
             rec = recs.transition(ident,"functional_review_passed")
         return {"state":rec["state"],"plan_id":ident,"job_id":rec["job_id"],
                 "runtime_fingerprint":runtime,"native_job_verified":True}
