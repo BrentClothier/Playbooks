@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from copy import deepcopy
@@ -38,7 +39,7 @@ class HostTests(unittest.TestCase):
                         "private_hash":self.obs["private_hash"],"runtime_settings_hash":self.obs["runtime_settings_hash"],
                         "target_image_id":"2"*64}
 
-    def mock_apply(self, submit, now=1200):
+    def mock_apply(self, submit, now=1200, expected_plan_id=None):
         with patch.object(host,"inspect_receipts",return_value=self.store), \
              patch.object(host,"local_json",return_value=self.local), \
              patch.object(host,"rpc",side_effect=lambda name,*args:"synthetic" if name=="system.version" else ([{"id":76}] if args[0]==[] else [])), \
@@ -46,8 +47,35 @@ class HostTests(unittest.TestCase):
              patch.object(host,"image_id",side_effect=lambda ref:"2"*64 if ref==self.plan["target_image"] else "1"*64), \
              patch.object(host.time,"time",return_value=now), \
              patch.object(host,"native_submit",side_effect=submit) as call:
-            result = host.apply(1)
+            result = host.apply(1,expected_plan_id=expected_plan_id)
             return result,call.call_count
+
+    def test_remote_request_strict_protocol(self):
+        with patch.object(host,"apply",return_value={"state":"SUBMITTED"}) as apply, \
+             patch.object(host,"observe") as observe, \
+             patch.object(host,"rpc") as rpc:
+            result = host.remote_request(1,io.BytesIO(b"probe\n"))
+            self.assertEqual(result,{"state":"REMOTE_READY","submission_attempted":False})
+            apply.assert_not_called()
+            observe.assert_called_once_with()
+            rpc.assert_called_once_with("system.version")
+            self.assertEqual(host.remote_request(1,io.BytesIO(
+                b"apply "+self.ident.encode()+b"\n")),{"state":"SUBMITTED"})
+            apply.assert_called_once_with(1,expected_plan_id=self.ident)
+            for raw in (b"",b"probe",b"probe\nextra",b"status "+self.ident.encode()+b"\n",
+                        b"finish "+self.ident.encode()+b"\n",b"apply\n",
+                        b"apply "+b"a"*65+b"\n",b"apply "+b"A"*64+b"\n",
+                        b"apply "+self.ident.encode()+b"\nextra",b"apply /tmp/approval.json\n"):
+                with self.subTest(raw=raw), self.assertRaises(ValueError):
+                    host.remote_request(1,io.BytesIO(raw))
+            self.assertEqual(apply.call_count,1)
+
+    def test_remote_plan_mismatch_cannot_submit(self):
+        with self.assertRaises(ValueError):
+            self.mock_apply(lambda _: self.fail("wrong plan submitted"),expected_plan_id="0"*64)
+        self.assertFalse((Path(self.temp.name)/(self.ident+".json")).exists())
+        result,count = self.mock_apply(lambda _:77,expected_plan_id=self.ident)
+        self.assertEqual((result["state"],count),("SUBMITTED",1))
 
     def test_apply_durable_before_native_submission(self):
         def submit(payload):

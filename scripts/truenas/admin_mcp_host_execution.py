@@ -297,7 +297,7 @@ def inspect_receipts(mount):
     return Receipts(root)
 
 
-def apply(mount):
+def apply(mount, expected_plan_id=None):
     store = inspect_receipts(mount)
     with store.locked() as recs:
         local = local_json("approval.json",mount)
@@ -305,6 +305,9 @@ def apply(mount):
         gate(local["native_version"] == rpc("system.version") and local["native_contract_reviewed"] is True)
         plan = local["plan"]
         ident = plan_id(plan)
+        # Remote requests cannot select a different locally approved plan.
+        if expected_plan_id is not None:
+            gate(matches(HEX,expected_plan_id) and expected_plan_id == ident)
         review = local["owner_review"]
         required = EVIDENCE - {"host_preflight","candidate_cached","prior_image_cached"}
         gate(type(review) is dict and set(review) == required and all(v is True for v in review.values()))
@@ -388,6 +391,19 @@ def status(mount, ident, finish=False):
                 "target_config_verified":True}
 
 
+def remote_request(mount, stream):
+    # The only future sudo/SSH entry point. Exact bounded stdin protocol;
+    # no remote arguments, paths, approvals, status, finish or shell.
+    raw = stream.read(72)
+    if raw == b"probe\n":
+        observe()
+        rpc("system.version")
+        return {"state":"REMOTE_READY","submission_attempted":False}
+    gate(re.fullmatch(rb"apply [0-9a-f]{64}\n",raw) is not None)
+    ident = raw[6:-1].decode("ascii")
+    return apply(mount,expected_plan_id=ident)
+
+
 def main():
     gate(os.geteuid() == 0 and sys.flags.isolated)
     os.umask(0o077)
@@ -401,6 +417,8 @@ def main():
                 "deployment_authorized":False}
     if args == ["apply"]:
         return apply(mount)
+    if args == ["remote-request"]:
+        return remote_request(mount,sys.stdin.buffer)
     if len(args) == 2 and args[0] in {"status","finish"}:
         return status(mount,args[1],finish=args[0]=="finish")
     raise ValueError("Unsupported operation")
@@ -410,7 +428,7 @@ if __name__ == "__main__":
     try:
         result = main()
         print(json.dumps(result,sort_keys=True))
-        sys.exit(0 if result["state"] in {"INSPECTED","SUBMITTED","VERIFY_REQUIRED","COMPLETE"} else 1)
+        sys.exit(0 if result["state"] in {"INSPECTED","REMOTE_READY","SUBMITTED","VERIFY_REQUIRED","COMPLETE"} else 1)
     except Exception:
         print('{"state":"BLOCKED","reason":"Host execution gate unavailable or inconsistent"}')
         sys.exit(1)
