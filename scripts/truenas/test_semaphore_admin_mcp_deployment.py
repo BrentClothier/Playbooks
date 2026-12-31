@@ -71,6 +71,42 @@ class DeploymentClientTests(unittest.TestCase):
         self.assertEqual(client.validate(b'{"state":"REMOTE_READY","submission_attempted":false}',0,"probe","")["state"],"REMOTE_READY")
         self.assertEqual(client.validate(json.dumps({"state":"REVIEW_REQUIRED","plan_id":IDENT}).encode(),1,"apply",IDENT)["state"],"REVIEW_REQUIRED")
 
+    def test_diagnostic_codes_are_sanitized_and_fail_closed(self):
+        env = self.env()
+        for change,code in (({"HOMELAB_MCP_DEPLOY_OPERATION":""},"REQUEST_ENV"),
+                            ({"HOMELAB_MCP_DEPLOY_HOST":"secret!"},"HOST_ENV"),
+                            ({"HOMELAB_MCP_DEPLOY_HOST_KEY":"secret"},"HOST_KEY_ENV"),
+                            ({"HOMELAB_MCP_DEPLOY_KEY_B64":""},"PRIVATE_KEY_ENV"),
+                            ({"HOMELAB_MCP_DEPLOY_KEY_B64":"secret!"},"PRIVATE_KEY_BASE64"),
+                            ({"HOMELAB_MCP_DEPLOY_KEY_B64":"c2VjcmV0"},"PRIVATE_KEY_FORMAT")):
+            altered = {**env,**change}
+            with self.subTest(code=code), patch.object(client.subprocess,"run") as run:
+                with self.assertRaises(client.DiagnosticError) as exc:
+                    client.run(altered)
+                run.assert_not_called()
+                result = client.failure(altered,exc.exception)
+                self.assertEqual(result["diagnostic"],code)
+                self.assertFalse(result["deployment_verified"])
+                self.assertNotIn("secret",json.dumps(result))
+        for stderr,code in ((b"Bad configuration option: secret","SSH_CLIENT_OPTION"),
+                            (b"Permission denied (publickey). secret","SSH_AUTHENTICATION"),
+                            (b"Host key verification failed. secret","SSH_HOST_KEY"),
+                            (b"error in libcrypto secret","SSH_KEY_FORMAT"),
+                            (b"Connection refused secret","SSH_CONNECTIVITY"),
+                            (b"secret","SSH_EXIT_255")):
+            with self.subTest(code=code), patch.object(client.subprocess,"run",
+                return_value=subprocess.CompletedProcess([],255,b"",stderr)) as run:
+                with self.assertRaises(client.DiagnosticError) as exc:
+                    client.run(env)
+                result = client.failure(env,exc.exception)
+                self.assertEqual(result["diagnostic"],code)
+                self.assertEqual(result["state"],"REVIEW_REQUIRED")
+                self.assertNotIn("secret",json.dumps(result))
+                run.assert_called_once()
+        self.assertEqual(client.failure(env,FileNotFoundError("secret"))["diagnostic"],"CLIENT_FILE_UNAVAILABLE")
+        self.assertEqual(client.failure(env,subprocess.TimeoutExpired("secret",610))["diagnostic"],"SSH_TIMEOUT")
+        self.assertNotIn("secret",json.dumps(client.failure(env,RuntimeError("secret"))))
+
     def test_timeout_never_retries(self):
         with patch.object(client.subprocess,"run",side_effect=subprocess.TimeoutExpired("ssh",610)) as run:
             with self.assertRaises(subprocess.TimeoutExpired):
