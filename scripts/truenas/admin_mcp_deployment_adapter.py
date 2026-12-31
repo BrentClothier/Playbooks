@@ -61,8 +61,10 @@ def update_payload(config, plan):
 
 
 def validate_receipt(row, ident):
-    require(type(row) is dict and set(row) == {"plan", "plan_id", "state", "job_id"})
+    require(type(row) is dict and set(row) == {"plan", "plan_id", "state", "job_id", "binding"})
     require(row["plan_id"] == ident == plan_id(row["plan"]) and row["state"] in STATES)
+    binding = row["binding"]
+    require(binding is None or (type(binding) is dict and set(binding) == {"submitted_at", "target_config_hash", "private_hash", "runtime_settings_hash", "target_image_id"} and integer(binding["submitted_at"]) and all(matches(HEX, binding[k]) for k in ("target_config_hash", "private_hash", "runtime_settings_hash", "target_image_id"))))
     job = row["job_id"]
     require(job is None or integer(job))
     if row["state"] == "PENDING":
@@ -135,7 +137,7 @@ class LockedReceipts:
             os.replace(name, final, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
         os.fsync(self.dfd)
 
-    def begin(self, plan, approval, evidence, observed_fingerprint, now):
+    def begin(self, plan, approval, evidence, observed_fingerprint, now, binding=None):
         # Inspect every receipt; malformed or interrupted temp files fail closed.
         # Never delete a receipt to permit another deployment.
         rows = {}
@@ -155,7 +157,7 @@ class LockedReceipts:
                      "target_image": previous["plan"]["target_image"]}
         ident = validate_approval(plan, approval, evidence, observed_fingerprint, now, prior)
         require(ident not in rows)
-        row = {"plan": deepcopy(plan), "plan_id": ident, "state": "PENDING", "job_id": None}
+        row = {"plan": deepcopy(plan), "plan_id": ident, "state": "PENDING", "job_id": None, "binding": deepcopy(binding)}
         self._write(row, initial=True)
         return row
 
