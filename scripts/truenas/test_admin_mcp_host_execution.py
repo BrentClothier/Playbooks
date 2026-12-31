@@ -1,11 +1,15 @@
+import base64
+import hashlib
 import io
 import json
 import os
 from copy import deepcopy
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import admin_mcp_host_execution as host
@@ -39,8 +43,9 @@ class HostTests(unittest.TestCase):
                         "private_hash":self.obs["private_hash"],"runtime_settings_hash":self.obs["runtime_settings_hash"],
                         "target_image_id":"2"*64}
 
-    def mock_apply(self, submit, now=1200, expected_plan_id=None):
+    def mock_apply(self, submit, now=1200, expected_plan_id=None, credential_error=None):
         with patch.object(host,"inspect_receipts",return_value=self.store), \
+             patch.object(host,"credential_check",side_effect=credential_error), \
              patch.object(host,"local_json",return_value=self.local), \
              patch.object(host,"rpc",side_effect=lambda name,*args:"synthetic" if name=="system.version" else ([{"id":76}] if args[0]==[] else [])), \
              patch.object(host,"observe",return_value=self.obs), \
@@ -53,11 +58,13 @@ class HostTests(unittest.TestCase):
     def test_remote_request_strict_protocol(self):
         with patch.object(host,"apply",return_value={"state":"SUBMITTED"}) as apply, \
              patch.object(host,"observe") as observe, \
+             patch.object(host,"credential_check") as credential, \
              patch.object(host,"rpc") as rpc:
             result = host.remote_request(1,io.BytesIO(b"probe\n"))
             self.assertEqual(result,{"state":"REMOTE_READY","submission_attempted":False})
             apply.assert_not_called()
             observe.assert_called_once_with()
+            credential.assert_called_once_with(1)
             rpc.assert_called_once_with("system.version")
             self.assertEqual(host.remote_request(1,io.BytesIO(
                 b"apply "+self.ident.encode()+b"\n")),{"state":"SUBMITTED"})
@@ -69,6 +76,151 @@ class HostTests(unittest.TestCase):
                 with self.subTest(raw=raw), self.assertRaises(ValueError):
                     host.remote_request(1,io.BytesIO(raw))
             self.assertEqual(apply.call_count,1)
+
+    def test_credential_failure_blocks_before_receipt_or_submission(self):
+        for errors in (ValueError("credential drift"),[None,ValueError("late drift")]):
+            with self.subTest(errors=errors), self.assertRaises(ValueError):
+                self.mock_apply(lambda _:self.fail("credential drift submitted"),
+                                expected_plan_id=self.ident,credential_error=errors)
+            self.assertFalse((Path(self.temp.name)/(self.ident+".json")).exists())
+        with patch.object(host,"credential_check",side_effect=ValueError), \
+             patch.object(host,"observe") as observe:
+            with self.assertRaises(ValueError):
+                host.remote_request(1,io.BytesIO(b"probe\n"))
+            observe.assert_not_called()
+
+    def credential_ref(self):
+        blob = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"+b"x"*32
+        return {"public_key":"ssh-ed25519 "+base64.b64encode(blob).decode()+
+                             " semaphore-admin-mcp-deployment",
+                "fingerprint":"SHA256:"+base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("="),
+                "peer_address":"192.0.2.1","local_address":"192.0.2.2"}
+
+    def test_reference_binds_exact_key_and_command(self):
+        ref = self.credential_ref()
+        self.assertEqual(host.reference_key(ref),(host.KEY_PREFIX+ref["public_key"]+"\n").encode())
+        for change in ({"fingerprint":"SHA256:bad"},{"public_key":"ssh-rsa x"},
+                       {"public_key":ref["public_key"]+"\n"+ref["public_key"]},
+                       {"peer_address":"127.0.0.1,host=other"},{"local_address":"0.0.0.0"},
+                       {"other":"path"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                host.reference_key({**ref,**change})
+
+    def sudo_text(self):
+        return ("Matching Defaults entries for "+host.DEPLOY_USER+" on synthetic:\n"
+                "    syslog_goodpri=debug, secure_path=/sbin\\:/bin\\:/usr/sbin\\:/usr/bin\\:/usr/local/sbin\\:/usr/local/bin\n\n"
+                "User "+host.DEPLOY_USER+" may run the following commands on synthetic:\n"
+                "    (ALL) NOPASSWD: "+host.DEPLOY_COMMAND+"\n")
+
+    def test_effective_policy_rejects_drift(self):
+        ssh = "\n".join(k+" "+v for k,v in host.SSH_POLICY.items())
+        host.validate_ssh_policy(ssh+"\nacceptenv LANG LC_*\n")
+        for change in ("\nacceptenv BASH_ENV","\nsetenv BASH_ENV=/tmp/x",
+                       "\npasswordauthentication yes","\nauthorizedkeysfile /tmp/x"):
+            with self.assertRaises(ValueError):
+                host.validate_ssh_policy(ssh+change)
+        for key in host.SSH_POLICY:
+            with self.assertRaises(ValueError):
+                host.validate_ssh_policy("\n".join(k+" "+v for k,v in host.SSH_POLICY.items() if k != key))
+        sudo = self.sudo_text()
+        host.validate_sudo(sudo)
+        host.validate_sudo(sudo.replace(" remote-request","\n        remote-request"))
+        for altered in (sudo+"    (ALL) ALL\n",sudo.replace("NOPASSWD:","NOPASSWD: SETENV:"),
+                        sudo.replace("syslog_goodpri=debug,","env_keep+=BASH_ENV,"),
+                        sudo.replace("remote-request","*")):
+            with self.assertRaises(ValueError):
+                host.validate_sudo(altered)
+
+    def test_credential_check_exact_scope(self):
+        ref = self.credential_ref()
+        raw = json.dumps(ref).encode()
+        expected = host.reference_key(ref)
+        row = {"username":host.DEPLOY_USER,"uid":host.DEPLOY_UID,"home":str(host.DEPLOY_HOME),
+               "shell":"/usr/bin/bash","password_disabled":True,"ssh_password_enabled":False,
+               "locked":False,"sudo_commands":[],"sudo_commands_nopasswd":[host.DEPLOY_COMMAND],
+               "sshpubkey":expected.decode().strip(),"roles":[],"groups":[]}
+        entry = SimpleNamespace(pw_uid=host.DEPLOY_UID,pw_gid=host.DEPLOY_UID,
+                                pw_dir=str(host.DEPLOY_HOME),pw_shell="/usr/bin/bash")
+        def command(argv):
+            if argv[0] == "/usr/bin/passwd":
+                return host.DEPLOY_USER+" L never -1 -1 -1 -1"
+            if argv[0] == "/usr/bin/sudo":
+                return self.sudo_text()
+            return "\n".join(k+" "+v for k,v in host.SSH_POLICY.items())
+        with patch.object(host,"read_private",return_value=raw), \
+             patch.object(host.pwd,"getpwnam",return_value=entry), \
+             patch.object(host.os,"getgrouplist",return_value=[host.DEPLOY_UID]), \
+             patch.object(host,"rpc",return_value=[row]) as rpc, \
+             patch.object(host,"credential_key") as key, \
+             patch.object(host,"command_text",side_effect=command) as cmd:
+            host.credential_check(1)
+            key.assert_called_once_with(expected)
+            rpc.assert_called_once_with("user.query",[["username","=",host.DEPLOY_USER]],{"limit":2})
+            self.assertEqual(cmd.call_args_list[-1].args[0],["/usr/sbin/sshd","-T","-C",
+                "user="+host.DEPLOY_USER+",host=192.0.2.1,addr=192.0.2.1,laddr=192.0.2.2,lport=22"])
+            for change in ({"password_disabled":False},{"ssh_password_enabled":True},
+                           {"sudo_commands_nopasswd":["ALL"]},{"sshpubkey":"unrestricted"},
+                           {"groups":[1]},{"roles":["FULL_ADMIN"]}):
+                rpc.return_value=[{**row,**change}]
+                with self.assertRaises(ValueError):
+                    host.credential_check(1)
+
+    def test_credential_path_requires_root_owner_and_trivial_acl(self):
+        path=host.DEPLOY_HOME/".ssh"/"authorized_keys"
+        st=SimpleNamespace(st_mode=stat.S_IFREG|0o640,st_uid=0,
+                           st_gid=host.DEPLOY_UID,st_nlink=1,st_ino=77)
+        acl={"path":str(path),"uid":0,"gid":host.DEPLOY_UID,"trivial":True}
+        meta={"realpath":str(path),"uid":0,"gid":host.DEPLOY_UID,
+              "is_ctldir":False,"mount_id":1,"inode":77}
+        with patch.object(Path,"lstat",return_value=st), \
+             patch.object(host,"rpc",side_effect=[acl,meta]):
+            host.credential_path(path,False,host.DEPLOY_UID,0o640,1)
+        for change in ({"st_uid":host.DEPLOY_UID},{"st_mode":stat.S_IFREG|0o660},
+                       {"st_nlink":2},{"st_mode":stat.S_IFLNK|0o640}):
+            with patch.object(Path,"lstat",return_value=SimpleNamespace(**{**vars(st),**change})), \
+                 self.assertRaises(ValueError):
+                host.credential_path(path,False,host.DEPLOY_UID,0o640,1)
+        with patch.object(Path,"lstat",return_value=st), \
+             patch.object(host,"rpc",return_value={**acl,"trivial":False}), \
+             self.assertRaises(ValueError):
+            host.credential_path(path,False,host.DEPLOY_UID,0o640,1)
+
+    def test_import_inventory_rejects_unreviewed_modules(self):
+        def file(name,mode=stat.S_IFREG|0o600,uid=0):
+            return SimpleNamespace(name=name,lstat=lambda:SimpleNamespace(
+                st_mode=mode,st_uid=uid,st_gid=0,st_nlink=1))
+        baseline=[file(name) for name in host.MODULES]+[
+            file("receipts",stat.S_IFDIR|0o700),
+            file("credential-reference.json"),
+            file(host.MODULES[0]+".pr154")]
+        host.import_inventory(SimpleNamespace(iterdir=lambda:iter(baseline)))
+        for unexpected in (file("__pycache__",stat.S_IFDIR|0o700),file("random.py"),
+                           file("admin_mcp_preflight.pyc"),file("approval.json",uid=1000),
+                           file(".update.tmp"),file("functional-review.json",stat.S_IFLNK|0o600)):
+            with self.assertRaises(ValueError):
+                host.import_inventory(SimpleNamespace(iterdir=lambda:iter(baseline+[unexpected])))
+
+    def test_credential_key_rejects_alternate_file_or_content(self):
+        home=Path(self.temp.name)/"home"
+        home.mkdir()
+        for name in host.STARTUP_FILES:
+            (home/name).touch()
+        ssh=home/".ssh"
+        ssh.mkdir()
+        key=ssh/"authorized_keys"
+        expected=host.reference_key(self.credential_ref())
+        key.write_bytes(expected)
+        with patch.object(host,"DEPLOY_HOME",home), \
+             patch.object(host,"protected",return_value={"mount_id":1}), \
+             patch.object(host,"credential_path",side_effect=lambda path,*args:path.lstat()):
+            host.credential_key(expected)
+            key.write_bytes(expected+expected)
+            with self.assertRaises(ValueError):
+                host.credential_key(expected)
+            key.write_bytes(expected)
+            (ssh/"authorized_keys2").touch()
+            with self.assertRaises(ValueError):
+                host.credential_key(expected)
 
     def test_remote_plan_mismatch_cannot_submit(self):
         with self.assertRaises(ValueError):

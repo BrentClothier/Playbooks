@@ -6,11 +6,14 @@ No caller-supplied paths, arbitrary RPC, credentials or shell execution.
 Live schema, storage boundaries and native job representation must be
 commissioned before any actual update. Run with Python isolated mode.
 """
+import base64
 import datetime as dt
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import stat
 import subprocess
@@ -95,10 +98,27 @@ def dataset_mount(dataset, path):
     return meta["mount_id"]
 
 
+def import_inventory(root):
+    # The isolated interpreter explicitly imports from this root-only directory.
+    # Disallow unexpected packages, bytecode, extension modules and staging files.
+    allowed = set(MODULES) | {"approval.json","functional-review.json","credential-reference.json"}
+    for path in root.iterdir():
+        st = path.lstat()
+        if path.name == "receipts":
+            gate(stat.S_ISDIR(st.st_mode) and st.st_uid == st.st_gid == 0
+                 and stat.S_IMODE(st.st_mode) == 0o700)
+            continue
+        backup = any(re.fullmatch(re.escape(name)+r"\.pr[0-9]{1,5}",path.name) for name in MODULES)
+        gate((path.name in allowed or backup) and stat.S_ISREG(st.st_mode)
+             and st.st_nlink == 1 and st.st_uid == st.st_gid == 0
+             and stat.S_IMODE(st.st_mode) == 0o600)
+
+
 def bootstrap():
     gate(os.geteuid() == 0 and sys.flags.isolated and Path(__file__).absolute() == ROOT / MODULES[0])
     mount = dataset_mount("Backup/system", ROOT.parent)
     protected(ROOT, True, True, mount)
+    import_inventory(ROOT)
     for name in MODULES:
         protected(ROOT / name, False, True, mount)
     # Explicitly add only the reviewed root-private directory after validating
@@ -141,6 +161,148 @@ def read_private(path, mount, limit):
     gate(before["inode"] == again["inode"] == s.st_ino
          and before["mtime"] == again["mtime"] and before["ctime"] == again["ctime"])
     return raw
+
+
+DEPLOY_USER = "homelab-mcp-deploy"
+DEPLOY_HOME = Path("/mnt/NVMe/homes/homelab-mcp-deploy")
+DEPLOY_UID = 3008
+DEPLOY_COMMAND = ("/usr/bin/timeout -k 5s 600s /usr/bin/python3 -I "
+                  "/mnt/Backup/system/admin-mcp-deployment/admin_mcp_host_execution.py remote-request")
+KEY_PREFIX = 'restrict,command="/usr/bin/sudo -n '+DEPLOY_COMMAND+'" '
+STARTUP_FILES = {".bashrc",".bash_logout",".profile"}
+SSH_POLICY = {
+    "pubkeyauthentication":"yes","passwordauthentication":"no",
+    "kbdinteractiveauthentication":"no","hostbasedauthentication":"no",
+    "gssapiauthentication":"no","kerberosauthentication":"no",
+    "strictmodes":"yes","usedns":"no","forcecommand":"none",
+    "trustedusercakeys":"none","authorizedkeyscommand":"none",
+    "authorizedkeysfile":".ssh/authorized_keys .ssh/authorized_keys2",
+    "authenticationmethods":"any","permituserenvironment":"no",
+    "chrootdirectory":"none",
+}
+
+
+def reference_key(ref):
+    gate(type(ref) is dict and set(ref) == {
+        "public_key","fingerprint","peer_address","local_address"})
+    public = ref["public_key"]
+    gate(isinstance(public,str) and re.fullmatch(
+        r"ssh-ed25519 [A-Za-z0-9+/]{68} semaphore-admin-mcp-deployment",public) is not None)
+    blob = base64.b64decode(public.split()[1],validate=True)
+    gate(len(blob) == 51 and blob.startswith(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"))
+    fp = "SHA256:"+base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+    gate(ref["fingerprint"] == fp)
+    for field in ("peer_address","local_address"):
+        value = ref[field]
+        gate(isinstance(value,str) and str(ipaddress.IPv4Address(value)) == value
+             and not ipaddress.IPv4Address(value).is_unspecified
+             and not ipaddress.IPv4Address(value).is_multicast)
+    return (KEY_PREFIX+public+"\n").encode("ascii")
+
+
+def credential_path(path, directory, gid, mode, mount):
+    # Ancestors are checked separately in order, including the root-owned
+    # home and .ssh with the dedicated service GID for read/traverse only.
+    st = path.lstat()
+    gate((stat.S_ISDIR(st.st_mode) if directory else
+          stat.S_ISREG(st.st_mode) and st.st_nlink == 1)
+         and st.st_uid == 0 and st.st_gid == gid and stat.S_IMODE(st.st_mode) == mode)
+    a = rpc("filesystem.getacl",str(path),False,False)
+    gate(a.get("path") == str(path) and a.get("uid") == 0
+         and a.get("gid") == gid and a.get("trivial") is True)
+    meta = rpc("filesystem.stat",str(path))
+    gate(meta.get("realpath") == str(path) and meta.get("uid") == 0
+         and meta.get("gid") == gid and meta.get("is_ctldir") is False
+         and meta.get("mount_id") == mount and meta.get("inode") == st.st_ino)
+    return st
+
+
+def credential_key(expected):
+    parent = protected(DEPLOY_HOME.parent,True)
+    mount = parent["mount_id"]
+    ssh = DEPLOY_HOME/".ssh"
+    key = ssh/"authorized_keys"
+    credential_path(DEPLOY_HOME,True,DEPLOY_UID,0o750,mount)
+    gate({p.name for p in DEPLOY_HOME.iterdir()} == STARTUP_FILES | {".ssh"})
+    for name in sorted(STARTUP_FILES):
+        credential_path(DEPLOY_HOME/name,False,0,0o644,mount)
+    credential_path(ssh,True,DEPLOY_UID,0o750,mount)
+    gate({p.name for p in ssh.iterdir()} == {"authorized_keys"})
+    st = credential_path(key,False,DEPLOY_UID,0o640,mount)
+    with os.fdopen(os.open(key,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as f:
+        actual = f.read(4097)
+        current = os.fstat(f.fileno())
+    def identity(s):
+        return (s.st_dev,s.st_ino,s.st_uid,s.st_gid,s.st_mode,s.st_nlink,
+                s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+    gate(actual == expected and identity(st) == identity(current) == identity(key.lstat()))
+
+
+def command_text(argv):
+    p = subprocess.run(argv,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL,env=ENV,timeout=10,check=False)
+    gate(p.returncode == 0 and 0 < len(p.stdout) <= 65536)
+    return p.stdout.decode("ascii")
+
+
+def validate_ssh_policy(text):
+    values = {}
+    for line in text.splitlines():
+        parts = line.split(None,1)
+        gate(len(parts) == 2)
+        k,v = parts
+        if k in SSH_POLICY:
+            gate(k not in values)
+            values[k] = v
+        elif k == "acceptenv":
+            # Never accept client shell startup, loader or Python variables.
+            gate(all(re.fullmatch(r"LANG|LANGUAGE|LC_\*|LC_[A-Z_]+",x) for x in v.split()))
+        elif k == "setenv":
+            gate(v == "none")
+    gate(values == SSH_POLICY)
+
+
+def validate_sudo(text):
+    # One exact effective NOPASSWD command, no wildcard, additional commands,
+    # SETENV or alternate privilege rule. Ignore host display name only.
+    marker = re.search(r"(?m)^User "+re.escape(DEPLOY_USER)+r" may run the following commands on [^\r\n]+:\s*$",text)
+    gate(marker is not None)
+    gate(" ".join(text[marker.end():].split()) == "(ALL) NOPASSWD: "+DEPLOY_COMMAND)
+    # Only the previously observed explicit matching defaults. Unknown
+    # defaults (including environment preservation) require owner review.
+    prefix = text[:marker.start()].strip()
+    gate(re.fullmatch(r"Matching Defaults entries for "+re.escape(DEPLOY_USER)+
+         r" on [^\r\n]+:\s+syslog_goodpri=debug, secure_path=/sbin\\:/bin\\:/usr/sbin\\:/usr/bin\\:/usr/local/sbin\\:/usr/local/bin",prefix) is not None)
+
+
+def credential_check(mount):
+    ref = json.loads(read_private(ROOT/"credential-reference.json",mount,8192))
+    expected = reference_key(ref)
+    entry = pwd.getpwnam(DEPLOY_USER)
+    gate(entry.pw_uid == entry.pw_gid == DEPLOY_UID and entry.pw_dir == str(DEPLOY_HOME)
+         and entry.pw_shell == "/usr/bin/bash"
+         and set(os.getgrouplist(DEPLOY_USER,entry.pw_gid)) == {DEPLOY_UID})
+    rows = rpc("user.query",[["username","=",DEPLOY_USER]],{"limit":2})
+    gate(type(rows) is list and len(rows) == 1)
+    row = rows[0]
+    gate(row.get("username") == DEPLOY_USER and row.get("uid") == DEPLOY_UID
+         and row.get("home") == str(DEPLOY_HOME) and row.get("shell") == "/usr/bin/bash"
+         and row.get("password_disabled") is True and row.get("ssh_password_enabled") is False
+         and row.get("locked") is False and row.get("sudo_commands") == []
+         and row.get("sudo_commands_nopasswd") == [DEPLOY_COMMAND]
+         and row.get("sshpubkey") == expected.decode("ascii").strip())
+    gate(row.get("roles",[]) == [] and row.get("groups") == [])
+    status = command_text(["/usr/bin/passwd","-S",DEPLOY_USER]).split()
+    gate(len(status) >= 2 and status[:2] == [DEPLOY_USER,"L"])
+    credential_key(expected)
+    validate_sudo(command_text(["/usr/bin/sudo","-n","-l","-U",DEPLOY_USER]))
+    # The owner records the peer observed during successful commissioning.
+    # Evaluate on-disk effective configuration for loopback and that peer;
+    # this is not exhaustive Match-rule or running-daemon attestation.
+    for peer,local in (("127.0.0.1","127.0.0.1"),(ref["peer_address"],ref["local_address"])):
+        context = f"user={DEPLOY_USER},host={peer},addr={peer},laddr={local},lport=22"
+        validate_ssh_policy(command_text(["/usr/sbin/sshd","-T","-C",context]))
+    gate(json.loads(read_private(ROOT/"credential-reference.json",mount,8192)) == ref)
 
 
 def private_paths(config):
@@ -311,6 +473,7 @@ def apply(mount, expected_plan_id=None):
         review = local["owner_review"]
         required = EVIDENCE - {"host_preflight","candidate_cached","prior_image_cached"}
         gate(type(review) is dict and set(review) == required and all(v is True for v in review.values()))
+        credential_check(mount)
         obs = observe()
         payload = update_payload(obs["config"],plan)
         target = image_id(plan["target_image"])
@@ -322,6 +485,7 @@ def apply(mount, expected_plan_id=None):
         gate(baseline(after) == baseline(obs) == plan["baseline_fingerprint"]
              and local_json("approval.json",mount) == local)
         gate(rpc("core.get_jobs",[["method","=","app.update"],["state","in",["RUNNING","WAITING"]]],{"limit":2}) == [])
+        credential_check(mount)
         evidence = {**review,"host_preflight":True,"candidate_cached":True,"prior_image_cached":True}
         latest = rpc("core.get_jobs",[],{"limit":1,"order_by":["-id"]})
         gate(type(latest) is list and len(latest) == 1
@@ -396,6 +560,7 @@ def remote_request(mount, stream):
     # no remote arguments, paths, approvals, status, finish or shell.
     raw = stream.read(72)
     if raw == b"probe\n":
+        credential_check(mount)
         observe()
         rpc("system.version")
         return {"state":"REMOTE_READY","submission_attempted":False}
@@ -415,6 +580,9 @@ def main():
         return {"state":"INSPECTED","current_image":obs["current_image"],
                 "baseline_fingerprint":baseline(obs),"native_version":rpc("system.version"),
                 "deployment_authorized":False}
+    if args == ["credential-check"]:
+        credential_check(mount)
+        return {"state":"CREDENTIAL_VERIFIED","submission_attempted":False}
     if args == ["apply"]:
         return apply(mount)
     if args == ["remote-request"]:
@@ -428,7 +596,7 @@ if __name__ == "__main__":
     try:
         result = main()
         print(json.dumps(result,sort_keys=True))
-        sys.exit(0 if result["state"] in {"INSPECTED","REMOTE_READY","SUBMITTED","VERIFY_REQUIRED","COMPLETE"} else 1)
+        sys.exit(0 if result["state"] in {"INSPECTED","CREDENTIAL_VERIFIED","REMOTE_READY","SUBMITTED","VERIFY_REQUIRED","COMPLETE"} else 1)
     except Exception:
         print('{"state":"BLOCKED","reason":"Host execution gate unavailable or inconsistent"}')
         sys.exit(1)
