@@ -291,7 +291,7 @@ def credential_check(mount):
          and row.get("locked") is False and row.get("sudo_commands") == []
          and row.get("sudo_commands_nopasswd") == [DEPLOY_COMMAND]
          and row.get("sshpubkey") == expected.decode("ascii").strip())
-    gate(row.get("roles",[]) == [] and row.get("groups",[]) == [])
+    gate(row.get("roles",[]) == [] and row.get("groups") == [])
     status = command_text(["/usr/bin/passwd","-S",DEPLOY_USER]).split()
     gate(len(status) >= 2 and status[:2] == [DEPLOY_USER,"L"])
     credential_key(expected)
