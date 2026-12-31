@@ -155,8 +155,16 @@ def private_paths(config):
 
 def private_hash(config):
     mount = dataset_mount("NVMe/appdata/homelab-mcp/private", PRIVATE)
-    return digest([(str(p), hashlib.sha256(read_private(p,mount,65536)).hexdigest())
-                   for p in private_paths(config)])
+    entries = []
+    for path in private_paths(config):
+        before = protected(path,False,True,mount)
+        content_hash = hashlib.sha256(read_private(path,mount,65536)).hexdigest()
+        after = protected(path,False,True,mount)
+        keys = ("inode","mount_id","size","mtime","ctime")
+        identity = [before[k] for k in keys]
+        gate(identity == [after[k] for k in keys])
+        entries.append([str(path),identity,content_hash])
+    return digest(entries)
 
 
 def image_id(ref):
