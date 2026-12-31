@@ -34,14 +34,14 @@ class HostTests(unittest.TestCase):
                       "owner_review":dict.fromkeys(EVIDENCE-{"host_preflight","candidate_cached","prior_image_cached"},True),
                       "native_version":"synthetic","native_contract_reviewed":True}
         self.payload = update_payload(self.config,self.plan)
-        self.binding = {"submitted_at":1200,"target_config_hash":host.digest(self.payload[1]["custom_compose_config"]),
+        self.binding = {"submitted_at":1200,"job_floor":76,"target_config_hash":host.digest(self.payload[1]["custom_compose_config"]),
                         "private_hash":self.obs["private_hash"],"runtime_settings_hash":self.obs["runtime_settings_hash"],
                         "target_image_id":"2"*64}
 
     def mock_apply(self, submit, now=1200):
         with patch.object(host,"inspect_receipts",return_value=self.store), \
              patch.object(host,"local_json",return_value=self.local), \
-             patch.object(host,"rpc",side_effect=lambda name,*args:"synthetic" if name=="system.version" else []), \
+             patch.object(host,"rpc",side_effect=lambda name,*args:"synthetic" if name=="system.version" else ([{"id":76}] if args[0]==[] else [])), \
              patch.object(host,"observe",return_value=self.obs), \
              patch.object(host,"image_id",side_effect=lambda ref:"2"*64 if ref==self.plan["target_image"] else "1"*64), \
              patch.object(host.time,"time",return_value=now), \
@@ -127,6 +127,40 @@ class HostTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             host.job_state(changed,receipt,1203)
 
+    def test_old_job_id_fences_submission(self):
+        result,count = self.mock_apply(lambda _:76)
+        self.assertEqual((result["state"],count),("REVIEW_REQUIRED",1))
+        with self.store.locked() as r:
+            self.assertEqual(r.read(self.ident)["state"],"PENDING")
+
+    def test_masked_job_argument_evidence(self):
+        receipt = {"job_id":77,"binding":self.binding}
+        row = {"id":77,"method":"app.update","arguments":[APP,{"custom_compose_config":"********"}],
+               "state":"SUCCESS","time_started":{"$date":1201000},
+               "time_finished":{"$date":1202000}}
+        self.assertEqual(host.job_state(row,receipt,1203),"SUCCESS")
+        self.assertEqual(host.job_argument_evidence(row["arguments"][1],self.binding),"MASKED_CONFIG")
+        for update in ({"custom_compose_config":""},{"custom_compose_config":"redacted"},
+                       {"custom_compose_config":None},{"custom_compose_config":"*"*129},
+                       {"custom_compose_config":"***","values":{}},
+                       {"custom_compose_config_string":"***"},
+                       {"custom_compose_config":"***","unexpected":1}):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                host.job_state({**row,"arguments":[APP,update]},receipt,1203)
+        with self.assertRaises(ValueError):
+            host.job_state({**row,"id":76},{**receipt,"job_id":76},1203)
+
+    def test_masked_success_still_requires_exact_target(self):
+        self.mock_apply(lambda _:77)
+        job = {"id":77,"method":"app.update","arguments":[APP,{"custom_compose_config":"********"}],
+               "state":"SUCCESS","time_started":{"$date":1201000},
+               "time_finished":{"$date":1202000}}
+        with patch.object(host,"inspect_receipts",return_value=self.store), \
+             patch.object(host,"rpc",return_value=[job]), \
+             patch.object(host,"observe",return_value=self.obs), \
+             patch.object(host.time,"time",return_value=1204):
+            self.assertEqual(host.status(1,self.ident)["state"],"REVIEW_REQUIRED")
+
     def test_target_must_match_every_binding(self):
         rec = {"plan":self.plan,"binding":self.binding}
         post = {**self.obs,"config":self.payload[1]["custom_compose_config"],
@@ -138,7 +172,7 @@ class HostTests(unittest.TestCase):
 
     def test_status_and_finish_require_verified_target_and_local_review(self):
         self.mock_apply(lambda _:77)
-        job = {"id":77,"method":"app.update","arguments":self.payload,"state":"SUCCESS",
+        job = {"id":77,"method":"app.update","arguments":[APP,{"custom_compose_config":"********"}],"state":"SUCCESS",
                "time_started":{"$date":1201000},"time_finished":{"$date":1202000}}
         post = {**self.obs,"config":self.payload[1]["custom_compose_config"],
                 "current_image":self.plan["target_image"],"current_image_id":"2"*64,
@@ -151,7 +185,10 @@ class HostTests(unittest.TestCase):
              patch.object(host,"observe",return_value=post), \
              patch.object(host.time,"time",return_value=1204), \
              patch.object(host,"local_json",return_value=review):
-            self.assertEqual(host.status(1,self.ident)["state"],"VERIFY_REQUIRED")
+            observed = host.status(1,self.ident)
+            self.assertEqual(observed["state"],"VERIFY_REQUIRED")
+            self.assertEqual(observed["job_argument_evidence"],"MASKED_CONFIG")
+            self.assertIs(observed["target_config_verified"],True)
             review["admin_connector"] = False
             with self.assertRaises(ValueError):
                 host.status(1,self.ident,finish=True)
