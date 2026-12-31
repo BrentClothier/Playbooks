@@ -4,6 +4,7 @@ import io
 import json
 import os
 from copy import deepcopy
+from contextlib import ExitStack
 from pathlib import Path
 import stat
 import subprocess
@@ -414,6 +415,141 @@ class HostTests(unittest.TestCase):
             cfg["services"][APP]["env_file"] = invalid
             with self.assertRaises(ValueError):
                 host.private_paths(cfg)
+
+
+    def owner_fixture(self):
+        root = Path(self.temp.name) / "host"
+        root.mkdir(mode=0o700)
+        receipt_dir = root / "receipts"
+        receipt_dir.mkdir(mode=0o700)
+        store = Receipts(receipt_dir, owner=os.getuid())
+        private = Path(self.temp.name) / "private"
+        private.mkdir(mode=0o700)
+        paths = [private / "admin.env", private / "tunnel.env"]
+        for path in paths:
+            path.write_bytes(b"synthetic=fixture")
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        for name, value in {
+            "ROOT":root, "PRIVATE":private,
+        }.items():
+            stack.enter_context(patch.object(host,name,value))
+        for name, value in {
+            "inspect_receipts":store, "dataset_mount":1, "protected":{},
+            "credential_check":None, "private_paths":paths,
+            "observe":self.obs, "no_active_updates":None,
+            "rpc":"synthetic", "owner_confirm":None,
+        }.items():
+            stack.enter_context(patch.object(host,name,return_value=value))
+        stack.enter_context(patch.object(host,"read_private",
+            side_effect=lambda path,mount,limit:path.read_bytes()))
+        stack.enter_context(patch.object(host,"image_id",
+            side_effect=lambda ref:"1"*64 if ref==self.plan["current_image"] else "2"*64))
+        stack.enter_context(patch.object(host.time,"time",return_value=1200))
+        submit = stack.enter_context(patch.object(host,"native_submit",
+            side_effect=AssertionError("owner command must not submit")))
+        self.addCleanup(submit.assert_not_called)
+        return root, store
+
+    def test_owner_prepare_creates_only_local_approval(self):
+        root, store = self.owner_fixture()
+        result = host.owner_prepare(1,"deploy",self.plan["target_image"],"f"*40,1)
+        self.assertEqual(result["state"],"APPROVAL_CREATED")
+        self.assertIs(result["submission_attempted"],False)
+        record = host.local_json("approval.json",1)
+        self.assertEqual(result["plan_id"],plan_id(record["plan"]))
+        self.assertEqual(record["plan"]["expires_at"]-record["plan"]["issued_at"],900)
+        self.assertEqual(set(record["owner_review"]),
+            EVIDENCE-{"host_preflight","candidate_cached","prior_image_cached"})
+        host.owner_confirm.assert_called_once_with("APPROVE DEPLOY")
+        self.assertEqual({p.name for p in (root/"receipts").iterdir()},{".lock"})
+        bundles = list(root.parent.glob("admin-mcp-owner-recovery-*"))
+        self.assertEqual(len(bundles),1)
+        self.assertEqual((bundles[0]/"compose.json").read_bytes(),host.canonical(self.config))
+        self.assertEqual((bundles[0]/"private"/"admin.env").read_bytes(),b"synthetic=fixture")
+        with self.assertRaises(ValueError):
+            host.owner_prepare(1,"deploy",self.plan["target_image"],"f"*40,1)
+
+    def test_owner_prepare_decline_and_drift_fail_closed(self):
+        root, store = self.owner_fixture()
+        host.owner_confirm.side_effect = ValueError("declined")
+        with self.assertRaises(ValueError):
+            host.owner_prepare(1,"deploy",self.plan["target_image"],"f"*40,1)
+        self.assertFalse((root/"approval.json").exists())
+        host.owner_confirm.side_effect = None
+        host.observe.side_effect = [self.obs,{**self.obs,"private_hash":"0"*64}]
+        with self.assertRaises(ValueError):
+            host.owner_prepare(1,"deploy",self.plan["target_image"],"f"*40,1)
+        self.assertFalse((root/"approval.json").exists())
+
+    def test_owner_prepare_blocks_unfinished_receipt(self):
+        root, store = self.owner_fixture()
+        with store.locked() as recs:
+            recs.begin(self.plan,self.local["approval"],dict.fromkeys(EVIDENCE,True),
+                       self.plan["baseline_fingerprint"],1200,binding=self.binding)
+        with self.assertRaises(ValueError):
+            host.owner_prepare(1,"deploy",self.plan["target_image"],"f"*40,1)
+        host.owner_confirm.assert_not_called()
+
+    def test_owner_rollback_archives_completed_approval_and_review(self):
+        root, store = self.owner_fixture()
+        with store.locked() as recs:
+            recs.begin(self.plan,self.local["approval"],dict.fromkeys(EVIDENCE,True),
+                       self.plan["baseline_fingerprint"],1200,binding=self.binding)
+            recs.transition(self.ident,"job_recorded",77)
+            recs.transition(self.ident,"job_success")
+            recs.transition(self.ident,"functional_review_passed")
+        post = {**self.obs,"config":self.payload[1]["custom_compose_config"],
+                "current_image":self.plan["target_image"],"current_image_id":"2"*64}
+        host.observe.return_value = post
+        old_review = {"plan_id":self.ident,"job_id":77,"runtime_fingerprint":"e"*64,
+                      "reviewed_at":1200,"admin_connector":True,"pctx_connector":True,
+                      "unaffected_services":True}
+        host.owner_save(root/"approval.json",host.canonical(self.local),1,65536)
+        host.owner_save(root/"functional-review.json",host.canonical(old_review),1,65536)
+        with self.assertRaises(ValueError):
+            host.owner_prepare(1,"rollback",PREFIX+"c"*64,"f"*40,1)
+        result = host.owner_prepare(1,"rollback",self.plan["current_image"],"a"*40,2)
+        new = host.local_json("approval.json",1)
+        self.assertEqual(new["plan"]["prior_receipt"],self.ident)
+        self.assertEqual(new["plan"]["target_image"],self.plan["current_image"])
+        self.assertFalse((root/"functional-review.json").exists())
+        bundle = next(root.parent.glob("admin-mcp-owner-recovery-*"))
+        self.assertEqual((bundle/"approval.json").read_bytes(),host.canonical(self.local))
+        self.assertEqual((bundle/"functional-review.json").read_bytes(),host.canonical(old_review))
+        with store.locked() as recs:
+            self.assertEqual(recs.read(self.ident)["state"],"COMPLETE")
+        self.assertIs(result["submission_attempted"],False)
+
+    def test_owner_finish_requires_exact_job_and_confirmation(self):
+        root, store = self.owner_fixture()
+        with store.locked() as recs:
+            recs.begin(self.plan,self.local["approval"],dict.fromkeys(EVIDENCE,True),
+                       self.plan["baseline_fingerprint"],1200,binding=self.binding)
+            recs.transition(self.ident,"job_recorded",77)
+        host.owner_save(root/"approval.json",host.canonical(self.local),1,65536)
+        post = {**self.obs,"config":self.payload[1]["custom_compose_config"],
+                "current_image":self.plan["target_image"],"current_image_id":"2"*64}
+        host.observe.return_value = post
+        host.time.time.return_value = 1204
+        host.rpc.return_value = [{"id":77,"method":"app.update",
+            "arguments":[APP,{"custom_compose_config":"********"}],"state":"SUCCESS",
+            "time_started":{"$date":1201000},"time_finished":{"$date":1202000}}]
+        with self.assertRaises(ValueError):
+            host.owner_finish(1,78)
+        host.owner_confirm.assert_not_called()
+        host.owner_confirm.side_effect = ValueError("declined")
+        with self.assertRaises(ValueError):
+            host.owner_finish(1,77)
+        self.assertFalse((root/"functional-review.json").exists())
+        host.owner_confirm.side_effect = None
+        self.assertEqual(host.owner_finish(1,77),{"state":"COMPLETE","job_id":77})
+        self.assertEqual(host.owner_finish(1,77),{"state":"COMPLETE","job_id":77})
+
+    def test_owner_commands_not_in_remote_protocol(self):
+        for data in (b"owner-prepare deploy\n",b"owner-finish 77\n"):
+            with self.assertRaises(ValueError):
+                host.remote_request(1,io.BytesIO(data))
 
 
 if __name__ == "__main__":
