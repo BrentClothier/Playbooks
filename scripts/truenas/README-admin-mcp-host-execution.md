@@ -83,3 +83,42 @@ deployment or rollback has been attempted. No MCP image build or tool refresh.
 Owner commissioning confirmed version detection, stdin JSON transport, native
 app.update job schema and historical date representation. Native submission
 through this helper, credential boundary, deployment and rollback remain untested.
+
+
+## Restricted Semaphore bridge candidate
+
+The additional fixed host operation `remote-request` reads at most 72 bytes
+from stdin until EOF. Only the exact ASCII lines `probe\n` or
+`apply <64 lowercase hex plan ID>\n` are accepted. The probe runs the
+existing observation and version checks, returns REMOTE_READY and does not
+attempt submission. Apply compares the requested plan ID with the root-owned
+local approval under the same receipt lock, then uses the existing guarded
+single-attempt path. No remote status, finish, shell, path, RPC, approval,
+image choice or review input. Keep status and finish owner-local.
+
+The client scripts/truenas/semaphore_admin_mcp_deployment.py requires an
+explicit operation (probe or apply), exact plan ID for apply only, and distinct
+deployment host, pinned ed25519 host key and base64 SSH private key via
+HOMELAB_MCP_DEPLOY_OPERATION, HOMELAB_MCP_DEPLOY_PLAN_ID,
+HOMELAB_MCP_DEPLOY_HOST, HOMELAB_MCP_DEPLOY_HOST_KEY and
+HOMELAB_MCP_DEPLOY_KEY_B64 respectively. Credentials and plan ID are private,
+not command-line arguments or task output. The fixed remote account is
+homelab-mcp-deploy, not the existing read-only preflight account.
+Use a separate restricted Python template, no extra arguments or override,
+no scheduled/automatic apply. Client accepts only exact expected response
+schemas, prints only sanitized status/job ID and deployment_verified=false.
+All ambiguous apply outcomes require owner reconciliation; no retries.
+
+This is source-only, not an authorization to create a credential, SSH account
+or sudo rule. Before any remote access, verify the exact installed module
+hashes, protected import directory and all ancestors, root-controlled SSH key
+authorization and startup/environment, no other authentication route, no
+forwarding/PTY, exact sudo argv, and no caller-controlled shell or sudo options.
+The proposed fixed forced-command target is the root-private host helper in
+isolated Python mode with only the remote-request argument, wrapped by a
+bounded host timeout. Review exact installed sudo/sshd configuration and
+negative tests before granting it. First test the probe and rejected apply
+with no local approval, then separately authorize a single reviewed release
+with a fresh plan. Never make owner approval writable by Semaphore. A remote
+connection or timeout failure is not evidence that no job was submitted.
+No live deployment or rollback test yet.
