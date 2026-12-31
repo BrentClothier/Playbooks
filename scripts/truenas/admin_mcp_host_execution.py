@@ -258,7 +258,7 @@ def validate_ssh_policy(text):
             # Never accept client shell startup, loader or Python variables.
             gate(all(re.fullmatch(r"LANG|LANGUAGE|LC_\*|LC_[A-Z_]+",x) for x in v.split()))
         elif k == "setenv":
-            gate(v == "none")
+            gate(v in {"none","LC_ALL=C.UTF-8"})
     gate(values == SSH_POLICY)
 
 
@@ -275,34 +275,50 @@ def validate_sudo(text):
          r" on [^\r\n]+:\s+syslog_goodpri=debug, secure_path=/sbin\\:/bin\\:/usr/sbin\\:/usr/bin\\:/usr/local/sbin\\:/usr/local/bin",prefix) is not None)
 
 
+class CredentialError(ValueError):
+    """Fixed stage code only; never expose underlying exception or values."""
+
+
 def credential_check(mount):
-    ref = json.loads(read_private(ROOT/"credential-reference.json",mount,8192))
-    expected = reference_key(ref)
-    entry = pwd.getpwnam(DEPLOY_USER)
-    gate(entry.pw_uid == entry.pw_gid == DEPLOY_UID and entry.pw_dir == str(DEPLOY_HOME)
-         and entry.pw_shell == "/usr/bin/bash"
-         and set(os.getgrouplist(DEPLOY_USER,entry.pw_gid)) == {DEPLOY_UID})
-    rows = rpc("user.query",[["username","=",DEPLOY_USER]],{"limit":2})
-    gate(type(rows) is list and len(rows) == 1)
-    row = rows[0]
-    gate(row.get("username") == DEPLOY_USER and row.get("uid") == DEPLOY_UID
-         and row.get("home") == str(DEPLOY_HOME) and row.get("shell") == "/usr/bin/bash"
-         and row.get("password_disabled") is True and row.get("ssh_password_enabled") is False
-         and row.get("locked") is False and row.get("sudo_commands") == []
-         and row.get("sudo_commands_nopasswd") == [DEPLOY_COMMAND]
-         and row.get("sshpubkey") == expected.decode("ascii").strip())
-    gate(row.get("roles",[]) == [] and row.get("groups") == [])
-    status = command_text(["/usr/bin/passwd","-S",DEPLOY_USER]).split()
-    gate(len(status) >= 2 and status[:2] == [DEPLOY_USER,"L"])
-    credential_key(expected)
-    validate_sudo(command_text(["/usr/bin/sudo","-n","-l","-U",DEPLOY_USER]))
-    # The owner records the peer observed during successful commissioning.
-    # Evaluate on-disk effective configuration for loopback and that peer;
-    # this is not exhaustive Match-rule or running-daemon attestation.
-    for peer,local in (("127.0.0.1","127.0.0.1"),(ref["peer_address"],ref["local_address"])):
-        context = f"user={DEPLOY_USER},host={peer},addr={peer},laddr={local},lport=22"
-        validate_ssh_policy(command_text(["/usr/sbin/sshd","-T","-C",context]))
-    gate(json.loads(read_private(ROOT/"credential-reference.json",mount,8192)) == ref)
+    stage = "CREDENTIAL_REFERENCE"
+    try:
+        stage = "CREDENTIAL_REFERENCE"
+        ref = json.loads(read_private(ROOT/"credential-reference.json",mount,8192))
+        expected = reference_key(ref)
+        stage = "CREDENTIAL_NSS"
+        entry = pwd.getpwnam(DEPLOY_USER)
+        gate(entry.pw_uid == entry.pw_gid == DEPLOY_UID and entry.pw_dir == str(DEPLOY_HOME)
+             and entry.pw_shell == "/usr/bin/bash"
+             and set(os.getgrouplist(DEPLOY_USER,entry.pw_gid)) == {DEPLOY_UID})
+        stage = "CREDENTIAL_NATIVE_ACCOUNT"
+        rows = rpc("user.query",[["username","=",DEPLOY_USER]],{"limit":2})
+        gate(type(rows) is list and len(rows) == 1)
+        row = rows[0]
+        gate(row.get("username") == DEPLOY_USER and row.get("uid") == DEPLOY_UID
+             and row.get("home") == str(DEPLOY_HOME) and row.get("shell") == "/usr/bin/bash"
+             and row.get("password_disabled") is True and row.get("ssh_password_enabled") is False
+             and row.get("locked") is False and row.get("sudo_commands") == []
+             and row.get("sudo_commands_nopasswd") == [DEPLOY_COMMAND]
+             and row.get("sshpubkey") == expected.decode("ascii").strip())
+        gate(row.get("roles",[]) == [] and row.get("groups") == [])
+        stage = "CREDENTIAL_PASSWORD"
+        status = command_text(["/usr/bin/passwd","-S",DEPLOY_USER]).split()
+        gate(len(status) >= 2 and status[:2] == [DEPLOY_USER,"L"])
+        stage = "CREDENTIAL_FILESYSTEM"
+        credential_key(expected)
+        stage = "CREDENTIAL_SUDO"
+        validate_sudo(command_text(["/usr/bin/sudo","-n","-l","-U",DEPLOY_USER]))
+        stage = "CREDENTIAL_SSH_POLICY"
+        # The owner records the peer observed during successful commissioning.
+        # Evaluate on-disk effective configuration for loopback and that peer;
+        # this is not exhaustive Match-rule or running-daemon attestation.
+        for peer,local in (("127.0.0.1","127.0.0.1"),(ref["peer_address"],ref["local_address"])):
+            context = f"user={DEPLOY_USER},host={peer},addr={peer},laddr={local},lport=22"
+            validate_ssh_policy(command_text(["/usr/sbin/sshd","-T","-C",context]))
+        stage = "CREDENTIAL_REFERENCE_CHANGED"
+        gate(json.loads(read_private(ROOT/"credential-reference.json",mount,8192)) == ref)
+    except Exception:
+        raise CredentialError(stage) from None
 
 
 def private_paths(config):
@@ -597,6 +613,9 @@ if __name__ == "__main__":
         result = main()
         print(json.dumps(result,sort_keys=True))
         sys.exit(0 if result["state"] in {"INSPECTED","CREDENTIAL_VERIFIED","REMOTE_READY","SUBMITTED","VERIFY_REQUIRED","COMPLETE"} else 1)
+    except CredentialError as exc:
+        print(json.dumps({"state":"BLOCKED","diagnostic":str(exc)},sort_keys=True))
+        sys.exit(1)
     except Exception:
         print('{"state":"BLOCKED","reason":"Host execution gate unavailable or inconsistent"}')
         sys.exit(1)
