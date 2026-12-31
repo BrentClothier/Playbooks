@@ -37,6 +37,17 @@ def rpc(method, *args):
                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.DEVNULL, env=ENV, timeout=10, check=False)
     gate(p.returncode == 0 and 0 < len(p.stdout) <= MAX)
+    if method == "system.version" and not args:
+        # midclt prints scalar strings without JSON quoting on TrueNAS 27.0.1.
+        # Accept only a bounded, stable TrueNAS release string for this RPC.
+        gate(len(p.stdout) <= 128)
+        try:
+            version = json.loads(p.stdout)
+        except json.JSONDecodeError:
+            version = p.stdout.decode("ascii").rstrip("\r\n")
+        gate(isinstance(version, str) and
+             re.fullmatch(r"TrueNAS-[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}", version) is not None)
+        return version
     return json.loads(p.stdout)
 
 

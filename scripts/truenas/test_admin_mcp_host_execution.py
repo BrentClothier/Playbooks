@@ -78,6 +78,32 @@ class HostTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.mock_apply(lambda _: self.fail("unreviewed native contract"))
 
+    def test_native_version_plain_and_json(self):
+        for raw in (b"TrueNAS-27.0.1\n", b'"TrueNAS-27.0.1"\n'):
+            with self.subTest(raw=raw), patch.object(
+                    host.subprocess,"run",return_value=subprocess.CompletedProcess([],0,raw,b"")):
+                self.assertEqual(host.rpc("system.version"),"TrueNAS-27.0.1")
+
+    def test_native_version_rejects_unexpected_output(self):
+        for code, raw in ((1,b"TrueNAS-27.0.1\n"), (0,b""),
+                          (0,b"TrueNAS-27.0.1\nextra"), (0,b"true"),
+                          (0,b"27.0.1"), (0,b'{"version":"TrueNAS-27.0.1"}'),
+                          (0,b'"TrueNAS-27.0.1-dev"'), (0,b"x"*129),
+                          (0,b"\xff")):
+            with self.subTest(code=code,raw=raw), patch.object(
+                    host.subprocess,"run",return_value=subprocess.CompletedProcess([],code,raw,b"")):
+                with self.assertRaises(ValueError):
+                    host.rpc("system.version")
+
+    def test_other_rpc_requires_json(self):
+        with patch.object(host.subprocess,"run",return_value=subprocess.CompletedProcess(
+                [],0,b"TrueNAS-27.0.1\n",b"")):
+            with self.assertRaises(json.JSONDecodeError):
+                host.rpc("core.get_jobs",[],{"limit":2})
+        with patch.object(host.subprocess,"run",return_value=subprocess.CompletedProcess(
+                [],0,b'[{"id":1}]',b"")):
+            self.assertEqual(host.rpc("core.get_jobs",[],{"limit":2}),[{"id":1}])
+
     def test_no_argv_config(self):
         with patch.object(host.subprocess,"run",return_value=subprocess.CompletedProcess([],0,b"77",b"")) as run:
             self.assertEqual(host.native_submit(self.payload),77)
