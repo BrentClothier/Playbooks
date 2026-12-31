@@ -5,12 +5,14 @@ on:
     paths:
       - 'scripts/truenas/*admin_mcp_deployment_*.py'
       - 'scripts/truenas/*admin_mcp_host_execution.py'
+      - 'scripts/truenas/*semaphore_admin_mcp_deployment.py'
       - 'scripts/truenas/admin_mcp_preflight.py'
       - '.github/workflows/admin-mcp-deployment-policy.yml'
   pull_request:
     paths:
       - 'scripts/truenas/*admin_mcp_deployment_*.py'
       - 'scripts/truenas/*admin_mcp_host_execution.py'
+      - 'scripts/truenas/*semaphore_admin_mcp_deployment.py'
       - 'scripts/truenas/admin_mcp_preflight.py'
       - '.github/workflows/admin-mcp-deployment-policy.yml'
 permissions:
@@ -24,4 +26,4 @@ jobs:
         with:
           python-version: '3.13'
       - working-directory: scripts/truenas
-        run: python -m unittest -v test_admin_mcp_deployment_policy test_admin_mcp_deployment_adapter test_admin_mcp_host_execution
+        run: python -m unittest -v test_admin_mcp_deployment_policy test_admin_mcp_deployment_adapter test_admin_mcp_host_execution test_semaphore_admin_mcp_deployment
