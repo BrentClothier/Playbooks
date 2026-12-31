@@ -18,6 +18,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path("/mnt/Backup/system/admin-mcp-deployment")
@@ -571,6 +572,203 @@ def status(mount, ident, finish=False):
                 "target_config_verified":True}
 
 
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def owner_save(path, raw, mount, limit):
+    # Exclusive creation; never overwrite evidence. All callers use fixed
+    # root-private paths on the verified dataset.
+    gate(0 < len(raw) <= limit)
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                           os.O_NOFOLLOW, 0o600), "wb") as f:
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+    gate(read_private(path, mount, limit) == raw)
+    sync_dir(path.parent)
+
+
+def owner_confirm(phrase):
+    # A local controlling terminal, never stdin or the remote SSH protocol.
+    with open("/dev/tty", "r") as tty:
+        gate(tty.isatty())
+        print("Type "+phrase+" to confirm: ", end="", flush=True)
+        gate(tty.readline(128).rstrip("\r\n") == phrase)
+
+
+def no_active_updates():
+    gate(rpc("core.get_jobs", [["method","=","app.update"],
+         ["state","in",["RUNNING","WAITING"]]], {"limit":2}) == [])
+
+
+def owner_previous(recs, mount, obs):
+    # All prior receipts must be complete; select latest native job, not a
+    # caller-supplied receipt. An unused/expired approval or interrupted
+    # archival is intentionally blocked for explicit owner reconciliation.
+    rows = []
+    for path in (ROOT / "receipts").iterdir():
+        if path.name != ".lock":
+            gate(re.fullmatch(r"[0-9a-f]{64}\.json", path.name) is not None)
+            row = recs.read(path.name[:-5])
+            gate(row["state"] == "COMPLETE" and row["binding"] is not None)
+            rows.append(row)
+    if not rows:
+        gate(not os.path.lexists(ROOT / "approval.json")
+             and not os.path.lexists(ROOT / "functional-review.json"))
+        return None
+    gate(len({row["job_id"] for row in rows}) == len(rows))
+    previous = max(rows, key=lambda row: row["job_id"])
+    local = local_json("approval.json", mount)
+    review = local_json("functional-review.json", mount)
+    gate(local["plan"] == previous["plan"]
+         and local["approval"]["plan_id"] == previous["plan_id"]
+         and review["plan_id"] == previous["plan_id"]
+         and review["job_id"] == previous["job_id"]
+         and all(review[k] is True for k in
+                 ("admin_connector","pctx_connector","unaffected_services"))
+         and target_matches(obs, previous))
+    return previous
+
+
+def owner_plan(obs, operation, target, commit, run, now, previous):
+    prior = None
+    if operation == "rollback":
+        gate(previous is not None and previous["state"] == "COMPLETE"
+             and previous["plan"]["current_image"] == target
+             and previous["plan"]["target_image"] == obs["current_image"])
+        prior = previous["plan_id"]
+    plan = {"version":1, "app":APP, "current_image":obs["current_image"],
+            "target_image":target, "release_commit":commit, "workflow_run":run,
+            "baseline_fingerprint":baseline(obs), "issued_at":now,
+            "expires_at":now+900, "operation":operation, "prior_receipt":prior}
+    plan_id(plan)
+    update_payload(obs["config"], plan)
+    return plan
+
+
+def owner_prepare(mount, operation, target, commit, run):
+    gate(operation in {"deploy","rollback"} and matches(IMAGE,target)
+         and re.fullmatch(r"[0-9a-f]{40}",commit) is not None
+         and integer(run))
+    credential_check(mount)
+    with inspect_receipts(mount).locked() as recs:
+        obs = observe()
+        previous = owner_previous(recs, mount, obs)
+        target_id = image_id(target)
+        gate(image_id(obs["current_image"]) == obs["current_image_id"]
+             and target_id != obs["current_image_id"])
+        owner_plan(obs, operation, target, commit, run, int(time.time()), previous)
+        no_active_updates()
+        version = rpc("system.version")
+        pm = dataset_mount("NVMe/appdata/homelab-mcp/private", PRIVATE)
+        paths = private_paths(obs["config"])
+        # Put private inputs in their own subdir to avoid filename collisions
+        # with Compose/approval/review. Never add files to the import root.
+        bundle = Path(tempfile.mkdtemp(prefix="admin-mcp-owner-recovery-", dir=str(ROOT.parent)))
+        protected(bundle, True, True, mount)
+        inputs = bundle / "private"
+        inputs.mkdir(mode=0o700)
+        protected(inputs, True, True, mount)
+        owner_save(bundle / "compose.json", canonical(obs["config"]), mount, MAX)
+        for path in paths:
+            owner_save(inputs / path.name, read_private(path, pm, 65536), mount, 65536)
+        prior_files = {}
+        if previous is not None:
+            for name in ("approval.json","functional-review.json"):
+                prior_files[name] = read_private(ROOT / name, mount, 65536)
+                owner_save(bundle / name, prior_files[name], mount, 65536)
+        sync_dir(bundle)
+        sync_dir(ROOT.parent)
+        print("Operation:", operation, "\nCurrent image:", obs["current_image"],
+              "\nTarget image:", target, "\nRelease commit:", commit,
+              "\nMain push workflow run:", run, "\nRecovery bundle:", bundle)
+        print("Confirm only after independently verifying the exact successful main push,")
+        print("commit-tag registry digest, release changes, native contract, recovery")
+        print("bundle and replica, and exclusive maintenance (Semaphore in probe mode).")
+        owner_confirm("APPROVE "+operation.upper())
+        after = observe()
+        gate(baseline(after) == baseline(obs)
+             and rpc("system.version") == version
+             and image_id(target) == target_id
+             and image_id(obs["current_image"]) == obs["current_image_id"])
+        gate(owner_previous(recs, mount, after) == previous)
+        for path in paths:
+            gate(read_private(inputs / path.name, mount, 65536)
+                 == read_private(path, pm, 65536))
+        gate(read_private(bundle / "compose.json", mount, MAX) == canonical(after["config"]))
+        for name, raw in prior_files.items():
+            gate(read_private(ROOT / name, mount, 65536) == raw
+                 and read_private(bundle / name, mount, 65536) == raw)
+        credential_check(mount)
+        no_active_updates()
+        now = int(time.time())
+        plan = owner_plan(after, operation, target, commit, run, now, previous)
+        ident = plan_id(plan)
+        record = {"plan":plan,"approval":{"plan_id":ident,"approved_at":now},
+                  "owner_review":dict.fromkeys(EVIDENCE-{"host_preflight",
+                      "candidate_cached","prior_image_cached"},True),
+                  "native_version":version,"native_contract_reviewed":True}
+        # Stage on the same verified mount outside the import root. Archive
+        # already fsynced; interrupted publication blocks rather than replaying.
+        staged = bundle / "new-approval.json"
+        owner_save(staged, canonical(record), mount, 65536)
+        if previous is not None:
+            (ROOT / "functional-review.json").unlink()
+            sync_dir(ROOT)
+        else:
+            gate(not os.path.lexists(ROOT / "approval.json"))
+        os.replace(staged, ROOT / "approval.json")
+        sync_dir(ROOT)
+        sync_dir(bundle)
+        gate(local_json("approval.json", mount) == record)
+        return {"state":"APPROVAL_CREATED","plan_id":ident,
+                "expires_at":plan["expires_at"],"submission_attempted":False}
+
+
+def owner_finish(mount, expected_job):
+    gate(integer(expected_job))
+    approval = local_json("approval.json", mount)
+    ident = plan_id(approval["plan"])
+    gate(approval["approval"]["plan_id"] == ident)
+    # Check job before calling status, which may advance a receipt.
+    with inspect_receipts(mount).locked() as recs:
+        row = recs.read(ident)
+        gate(row["job_id"] == expected_job)
+        if row["state"] == "COMPLETE":
+            return {"state":"COMPLETE","job_id":expected_job}
+        gate(row["state"] in {"SUBMITTED","VERIFY_REQUIRED"}
+             and not os.path.lexists(ROOT / "functional-review.json"))
+    result = status(mount, ident)
+    if result["state"] != "VERIFY_REQUIRED":
+        return {"state":result["state"],"job_id":expected_job}
+    gate(result["job_id"] == expected_job and result["native_job_verified"] is True
+         and result["target_config_verified"] is True)
+    print("Native job and target verified:", expected_job)
+    print("Confirm only after fresh successful external administrative and PCTX")
+    print("connector tests and review of unaffected services.")
+    owner_confirm("CONFIRM REVIEW")
+    with inspect_receipts(mount).locked() as recs:
+        row = recs.read(ident)
+        gate(row["state"] == "VERIFY_REQUIRED" and row["job_id"] == expected_job
+             and local_json("approval.json", mount) == approval)
+        obs = observe()
+        gate(target_matches(obs, row)
+             and obs["runtime_fingerprint"] == result["runtime_fingerprint"])
+        review = {"plan_id":ident,"job_id":expected_job,
+                  "runtime_fingerprint":result["runtime_fingerprint"],
+                  "reviewed_at":int(time.time()),"admin_connector":True,
+                  "pctx_connector":True,"unaffected_services":True}
+        owner_save(ROOT / "functional-review.json", canonical(review), mount, 65536)
+    final = status(mount, ident, finish=True)
+    return {"state":final["state"],"job_id":expected_job}
+
+
 def remote_request(mount, stream):
     # The only future sudo/SSH entry point. Exact bounded stdin protocol;
     # no remote arguments, paths, approvals, status, finish or shell.
@@ -599,6 +797,12 @@ def main():
     if args == ["credential-check"]:
         credential_check(mount)
         return {"state":"CREDENTIAL_VERIFIED","submission_attempted":False}
+    if len(args) == 5 and args[0] == "owner-prepare":
+        gate(re.fullmatch(r"[1-9][0-9]{0,18}",args[4]) is not None)
+        return owner_prepare(mount,args[1],args[2],args[3],int(args[4]))
+    if len(args) == 2 and args[0] == "owner-finish":
+        gate(re.fullmatch(r"[1-9][0-9]{0,18}",args[1]) is not None)
+        return owner_finish(mount,int(args[1]))
     if args == ["apply"]:
         return apply(mount)
     if args == ["remote-request"]:
@@ -612,7 +816,7 @@ if __name__ == "__main__":
     try:
         result = main()
         print(json.dumps(result,sort_keys=True))
-        sys.exit(0 if result["state"] in {"INSPECTED","CREDENTIAL_VERIFIED","REMOTE_READY","SUBMITTED","VERIFY_REQUIRED","COMPLETE"} else 1)
+        sys.exit(0 if result["state"] in {"INSPECTED","CREDENTIAL_VERIFIED","REMOTE_READY","SUBMITTED","VERIFY_REQUIRED","COMPLETE","APPROVAL_CREATED"} else 1)
     except CredentialError as exc:
         print(json.dumps({"state":"BLOCKED","diagnostic":str(exc)},sort_keys=True))
         sys.exit(1)

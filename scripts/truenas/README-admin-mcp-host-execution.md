@@ -188,3 +188,68 @@ cannot prevent a privileged administrator from replacing that boundary,
 nor guarantee against concurrent root changes. Actual application update and
 rollback remain untested. No image rebuild, permission change, auto repair,
 new schedule or production deployment in this PR.
+
+
+## Owner-local reusable commands (December 31 commissioning follow-up)
+
+Historical "untested" statements above are superseded for the original
+controller: the owner completed deploy, exact reverse rollback, and reapply
+using independent Semaphore tasks 51/52/53 and native jobs 54218/54255/54290.
+All three receipts were owner-confirmed COMPLETE; both connectors responded,
+ten applications reported running and three pools online after each operation.
+These were bounded observations, not exhaustive endpoint or disaster recovery
+tests. The owner restored the environment to probe with no plan ID.
+
+The new candidate commands are local-only and require the same root-owned
+isolated controller and a real controlling terminal. They do not submit any
+application update or change the SSH protocol, sudo grant or remote client.
+Install the reviewed exact host module only after CI and owner review; retain
+the previous module. No image rebuild or tool refresh is required.
+
+For each release, independently verify exact successful main-push workflow,
+commit-tag registry digest, cached images, native contract, release changes,
+recovery evidence and exclusive maintenance. Keep Semaphore in probe while
+preparing. The CLI deliberately does not infer registry or CI success from
+user-supplied metadata: the owner must review that evidence before typing
+the confirmation. Use exact digest, not a mutable tag.
+
+    /usr/bin/python3 -I /mnt/Backup/system/admin-mcp-deployment/admin_mcp_host_execution.py owner-prepare deploy IMAGE_DIGEST_REFERENCE RELEASE_COMMIT WORKFLOW_RUN
+
+For rollback use the same syntax with rollback instead of deploy and the
+previous release's exact image, commit and successful workflow run. The
+target must be the exact reverse of the latest COMPLETE receipt. Reapply
+is a new deploy, not reuse of a rollback approval.
+
+The utility verifies credentials, host preflight, all prior receipts,
+latest completed target, cached image identities and current configuration.
+It creates a private same-dataset recovery bundle with saved Compose,
+both private inputs and previous approval/review, verifies readback,
+and fsyncs the evidence. It holds the receipt lock across review, rechecks
+the baseline, private inputs, image identities, credentials and active
+app.update jobs, then publishes a fresh 15-minute approval. Prior receipts
+are never removed. The bundle is local to the host, not offsite. A declined
+prompt may leave a private recovery bundle, not an approval. An interrupted
+archive, expired unused approval, drift, unfinished receipt or missing review
+blocks later preparation; reconcile explicitly, never delete receipts or
+blindly rerun. The lock does not serialize unrelated native UI/root changes.
+
+Copy the private plan ID directly to the fixed Semaphore environment,
+set operation apply and run the existing template once through the
+independent control plane. No arbitrary overrides or automatic retries.
+If submission is ambiguous, reconcile native history from the console.
+
+After successful native job and fresh independent admin/PCTX connector
+checks and review of unaffected services:
+
+    /usr/bin/python3 -I /mnt/Backup/system/admin-mcp-deployment/admin_mcp_host_execution.py owner-finish NATIVE_JOB_ID
+
+This verifies the exact receipt/job and target before prompting for
+CONFIRM REVIEW, rechecks runtime identity, writes the protected functional
+review and invokes existing finish verification. No deployment is submitted.
+If the job remains SUBMITTED, inspect later. REVIEW_REQUIRED or a pre-existing
+unfinished review file requires explicit reconciliation. COMPLETE is
+idempotent for the exact current approval and job. Finally return Semaphore
+to probe and remove the plan ID variable, not the protected evidence.
+
+These new local commands have not yet been commissioned on the live host.
+The completed earlier lifecycle does not prove this utility's implementation.
