@@ -115,7 +115,11 @@ class HostTests(unittest.TestCase):
     def test_effective_policy_rejects_drift(self):
         ssh = "\n".join(k+" "+v for k,v in host.SSH_POLICY.items())
         host.validate_ssh_policy(ssh+"\nacceptenv LANG LC_*\n")
+        for locale in ("none","LC_ALL=C.UTF-8"):
+            host.validate_ssh_policy(ssh+"\nsetenv "+locale+"\n")
         for change in ("\nacceptenv BASH_ENV","\nsetenv BASH_ENV=/tmp/x",
+                       "\nsetenv LC_ALL=C.UTF-8 BASH_ENV=/tmp/x",
+                       "\nsetenv LC_ALL=en_US.UTF-8","\nsetenv LC_ALL=C",
                        "\npasswordauthentication yes","\nauthorizedkeysfile /tmp/x"):
             with self.assertRaises(ValueError):
                 host.validate_ssh_policy(ssh+change)
@@ -158,6 +162,23 @@ class HostTests(unittest.TestCase):
             rpc.assert_called_once_with("user.query",[["username","=",host.DEPLOY_USER]],{"limit":2})
             self.assertEqual(cmd.call_args_list[-1].args[0],["/usr/sbin/sshd","-T","-C",
                 "user="+host.DEPLOY_USER+",host=192.0.2.1,addr=192.0.2.1,laddr=192.0.2.2,lport=22"])
+            cmd.side_effect = RuntimeError("secret marker")
+            with self.assertRaisesRegex(host.CredentialError,"^CREDENTIAL_PASSWORD$") as err:
+                host.credential_check(1)
+            self.assertNotIn("secret marker",str(err.exception))
+            cmd.side_effect = command
+            key.side_effect = RuntimeError("secret marker")
+            with self.assertRaisesRegex(host.CredentialError,"^CREDENTIAL_FILESYSTEM$"):
+                host.credential_check(1)
+            key.side_effect = None
+            def ssh_failure(argv):
+                if argv[0] == "/usr/sbin/sshd":
+                    return command(argv)+"\nsetenv BASH_ENV=/tmp/x"
+                return command(argv)
+            cmd.side_effect = ssh_failure
+            with self.assertRaisesRegex(host.CredentialError,"^CREDENTIAL_SSH_POLICY$"):
+                host.credential_check(1)
+            cmd.side_effect = command
             for change in ({"password_disabled":False},{"ssh_password_enabled":True},
                            {"sudo_commands_nopasswd":["ALL"]},{"sshpubkey":"unrestricted"},
                            {"groups":[1]},{"roles":["FULL_ADMIN"]}):
