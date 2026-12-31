@@ -4,10 +4,14 @@ on:
     branches: [main]
     paths:
       - 'scripts/truenas/*admin_mcp_deployment_*.py'
+      - 'scripts/truenas/*admin_mcp_host_execution.py'
+      - 'scripts/truenas/admin_mcp_preflight.py'
       - '.github/workflows/admin-mcp-deployment-policy.yml'
   pull_request:
     paths:
       - 'scripts/truenas/*admin_mcp_deployment_*.py'
+      - 'scripts/truenas/*admin_mcp_host_execution.py'
+      - 'scripts/truenas/admin_mcp_preflight.py'
       - '.github/workflows/admin-mcp-deployment-policy.yml'
 permissions:
   contents: read
@@ -20,4 +24,4 @@ jobs:
         with:
           python-version: '3.13'
       - working-directory: scripts/truenas
-        run: python -m unittest -v test_admin_mcp_deployment_policy test_admin_mcp_deployment_adapter
+        run: python -m unittest -v test_admin_mcp_deployment_policy test_admin_mcp_deployment_adapter test_admin_mcp_host_execution
