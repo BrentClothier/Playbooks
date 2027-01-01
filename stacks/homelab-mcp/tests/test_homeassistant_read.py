@@ -322,7 +322,7 @@ class HomeAssistantDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             return {}
         m = MCP()
         ha.register_diagnostics(m, state, logs)
-        self.assertEqual(len(m.tools), 10)
+        self.assertEqual(len(m.tools), 11)
         await m.tools["homeassistant_logs"]("thread", 50)
         await m.tools["homeassistant_app_health"]("matter")
         await m.tools["homeassistant_integration_health"]()
