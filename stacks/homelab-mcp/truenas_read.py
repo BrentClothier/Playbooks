@@ -3193,3 +3193,5 @@ def register(mcp):
 
     from truenas_ha_vm import register as register_ha_vm
     register_ha_vm(mcp)
+    from truenas_ha_lifecycle import register as register_ha_lifecycle
+    register_ha_lifecycle(mcp)
