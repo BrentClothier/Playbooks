@@ -310,3 +310,41 @@ hash verification and retained previous-module procedure. No MCP image rebuild
 or tool refresh is required for this host-helper-only revision. Do not change
 SSH/sudo credentials, import inventory, or receipt schema. The PR 163 image
 remains undeployed until separately approved through the resulting workflow.
+
+
+## Combined owner release and review (candidate)
+
+After installing the reviewed helper, one owner-local command replaces the
+two separate pasted commands:
+
+    /usr/bin/python3 -I /mnt/Backup/system/admin-mcp-deployment/admin_mcp_host_execution.py owner-release-review PR MERGE_SHA MAIN_PUSH_RUN EXACT_IMAGE_DIGEST_REFERENCE
+
+The existing release gate, approval, recovery bundle, single submission and
+bounded poll are unchanged. If native job and exact target are verified,
+the wrapper prints the sanitized VERIFY_REQUIRED status/job and immediately
+enters the existing owner-finish path in the same terminal. Leave that
+terminal open, obtain independent fresh external administrative/PCTX and
+unaffected-service checks, then type CONFIRM REVIEW at the displayed prompt.
+One paste, one deployment approval, and one functional attestation; no
+second command in the normal successful case. It is not autonomous external
+review: a supported independently authenticated review-delivery path has not
+been established. Local runtime checks alone cannot attest external connector
+reachability. Do not introduce remote finish/approval or grant writes to PCTX
+to eliminate a prompt. A pending native job, interruption, failed check or
+declined attestation retains the existing recovery/owner-finish procedure;
+never resubmit. No changes to the remote probe/apply protocol, credential,
+receipt schema, deployment policy or image required. The previous owner-release
+and owner-finish commands remain supported.
+
+For the HA immutable-binding investigation, the same reviewed root helper
+provides a fixed no-argument, read-only local diagnostic:
+
+    /usr/bin/python3 -I /mnt/Backup/system/admin-mcp-deployment/admin_mcp_host_execution.py owner-ha-identity-check
+
+It checks VM 1 name/UUID format, exact expected single zvol mapping/device
+inventory, runtime state, native ZFS GUID, default and explicit dataset
+property query availability, GUID agreement and safety-property availability.
+Returns booleans only; never returns source path, GUID, UUID, credentials or
+private binding hashes. Native root-local API behavior may differ from the
+MCP read account's permissions. Do not infer a pin or set recovery attestation
+from this probe. No VM changes, pin publication, or receipt changes.

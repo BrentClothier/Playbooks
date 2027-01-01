@@ -885,6 +885,96 @@ def owner_release(mount, pr, commit, run, target):
             "native_job_verified","target_config_verified") if key in result}
 
 
+
+def owner_release_review(mount, pr, commit, run, target):
+    """One local invocation; keep independent external review mandatory."""
+    result = owner_release(mount, pr, commit, run, target)
+    if result.get("state") != "VERIFY_REQUIRED":
+        return result
+    gate(integer(result.get("job_id")) and result.get("native_job_verified") is True
+         and result.get("target_config_verified") is True)
+    # No extra paste or native submission. Do not manufacture external review:
+    # the owner obtains actual connector checks before acknowledging the
+    # existing owner-finish prompt. Interrupting leaves the same durable receipt.
+    print(json.dumps(result, sort_keys=True), flush=True)
+    print("Obtain fresh independent admin/PCTX and unaffected service checks before confirming review.", flush=True)
+    return owner_finish(mount, result["job_id"])
+
+
+def owner_ha_identity_check():
+    """Root-local read-only diagnostic; never print UUID, GUID, zvol or hash."""
+    checks = {"vm_identity": False, "device_inventory": False,
+              "runtime_stable": False, "default_dataset_query": False,
+              "explicit_dataset_query": False, "default_guid_reported": False,
+              "explicit_guid_reported": False, "native_guid_reported": False,
+              "default_guid_matches_native": False, "explicit_guid_matches_native": False,
+              "explicit_volume_type": False, "explicit_unlocked": False,
+              "explicit_writable": False, "explicit_size_reported": False}
+    def number(value):
+        if isinstance(value,str) and re.fullmatch(r"[0-9]{1,20}",value):
+            value = int(value)
+        return value if type(value) is int and 0 < value < 2**64 else None
+    def prop(row,key):
+        value = row.get(key)
+        return value.get("rawvalue") if isinstance(value,dict) else None
+    def one(rows, key, value):
+        gate(type(rows) is list and len(rows) == 1 and type(rows[0]) is dict
+             and rows[0].get(key) == value)
+        return rows[0]
+    try:
+        row = one(rpc("vm.query",[["id","=",1]],{"limit":2}),"id",1)
+        uuid = row.get("uuid")
+        checks["vm_identity"] = (row.get("name") == "homeassistant"
+            and isinstance(uuid,str) and re.fullmatch(
+                r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",uuid) is not None)
+        gate(checks["vm_identity"])
+        devices = row.get("devices")
+        gate(type(devices) is list and len(devices) == 4 and all(type(d) is dict
+             and type(d.get("attributes")) is dict for d in devices))
+        attrs = [d["attributes"] for d in devices]
+        gate(sorted(a.get("dtype","") for a in attrs) == ["DISK","DISPLAY","NIC","USB"])
+        path = next(a.get("path") for a in attrs if a["dtype"] == "DISK")
+        gate(isinstance(path,str) and re.fullmatch(
+            r"/dev/zvol/USB_Storage_Space/homeassistant-[a-z0-9]{1,32}",path))
+        source = path.removeprefix("/dev/zvol/")
+        checks["device_inventory"] = True
+        state = rpc("vm.status",1)
+        checks["runtime_stable"] = (type(state) is dict and state.get("state") == "RUNNING"
+            and integer(state.get("pid")) and state.get("domain_state") == "RUNNING")
+    except Exception:
+        return {"state":"HA_IDENTITY_CHECKED","checks":checks}
+    # Independent, fixed read-only native ZFS property lookup. Dataset is
+    # obtained only from the validated exact VM disk mapping, not caller input.
+    native = None
+    try:
+        p = subprocess.run(["/usr/sbin/zfs","get","-H","-o","value","guid",source],
+                           stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL,env=ENV,timeout=10,check=False)
+        if p.returncode == 0 and len(p.stdout) <= 32:
+            native = number(p.stdout.decode("ascii").strip())
+    except Exception:
+        pass
+    checks["native_guid_reported"] = native is not None
+    for label, extra in (("default",{"flat":True,"retrieve_user_props":False}),
+                         ("explicit",{"flat":True,"retrieve_user_props":False,
+                                       "properties":["guid","readonly","volsize"]})):
+        try:
+            disk = one(rpc("pool.dataset.query",[["id","=",source]],
+                       {"limit":2,"extra":extra}),"id",source)
+            checks[label+"_dataset_query"] = True
+            guid = number(prop(disk,"guid"))
+            checks[label+"_guid_reported"] = guid is not None
+            checks[label+"_guid_matches_native"] = native is not None and native == guid
+            if label == "explicit":
+                checks["explicit_volume_type"] = disk.get("type") == "VOLUME"
+                checks["explicit_unlocked"] = disk.get("locked") is False
+                checks["explicit_writable"] = prop(disk,"readonly") == "off"
+                checks["explicit_size_reported"] = number(prop(disk,"volsize")) is not None
+        except Exception:
+            pass
+    return {"state":"HA_IDENTITY_CHECKED","checks":checks}
+
+
 def remote_request(mount, stream):
     # The only future sudo/SSH entry point. Exact bounded stdin protocol;
     # no remote arguments, paths, approvals, status, finish or shell.
@@ -916,10 +1006,13 @@ def main():
     if len(args) == 5 and args[0] == "owner-prepare":
         gate(re.fullmatch(r"[1-9][0-9]{0,18}",args[4]) is not None)
         return owner_prepare(mount,args[1],args[2],args[3],int(args[4]))
-    if len(args) == 5 and args[0] == "owner-release":
+    if args == ["owner-ha-identity-check"]:
+        return owner_ha_identity_check()
+    if len(args) == 5 and args[0] in {"owner-release","owner-release-review"}:
         gate(re.fullmatch(r"[1-9][0-9]{0,9}",args[1]) is not None
              and re.fullmatch(r"[1-9][0-9]{0,18}",args[3]) is not None)
-        return owner_release(mount,int(args[1]),args[2],int(args[3]),args[4])
+        release = owner_release_review if args[0] == "owner-release-review" else owner_release
+        return release(mount,int(args[1]),args[2],int(args[3]),args[4])
     if len(args) == 2 and args[0] == "owner-finish":
         gate(re.fullmatch(r"[1-9][0-9]{0,18}",args[1]) is not None)
         return owner_finish(mount,int(args[1]))
@@ -936,7 +1029,7 @@ if __name__ == "__main__":
     try:
         result = main()
         print(json.dumps(result,sort_keys=True))
-        sys.exit(0 if result["state"] in {"INSPECTED","CREDENTIAL_VERIFIED","REMOTE_READY","SUBMITTED","VERIFY_REQUIRED","COMPLETE","APPROVAL_CREATED"} else 1)
+        sys.exit(0 if result["state"] in {"INSPECTED","CREDENTIAL_VERIFIED","REMOTE_READY","SUBMITTED","VERIFY_REQUIRED","COMPLETE","APPROVAL_CREATED","HA_IDENTITY_CHECKED"} else 1)
     except CredentialError as exc:
         print(json.dumps({"state":"BLOCKED","diagnostic":str(exc)},sort_keys=True))
         sys.exit(1)

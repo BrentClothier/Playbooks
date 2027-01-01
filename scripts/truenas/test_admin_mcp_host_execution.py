@@ -643,5 +643,73 @@ class HostTests(unittest.TestCase):
             status.assert_not_called()
 
 
+
+    def test_combined_release_only_finishes_verified_job(self):
+        verified = {"state":"VERIFY_REQUIRED","job_id":77,"native_job_verified":True,
+                    "target_config_verified":True}
+        args = (1,165,"f"*40,1,self.plan["target_image"])
+        with patch.object(host,"owner_release",return_value=verified) as release, \
+             patch.object(host,"owner_finish",return_value={"state":"COMPLETE","job_id":77}) as finish:
+            self.assertEqual(host.owner_release_review(*args),{"state":"COMPLETE","job_id":77})
+            release.assert_called_once_with(*args)
+            finish.assert_called_once_with(1,77)
+        with patch.object(host,"owner_release") as release, patch.object(host,"owner_finish") as finish:
+            for state in ("SUBMITTED","REVIEW_REQUIRED","BLOCKED"):
+                release.return_value = {"state":state,"job_id":77}
+                self.assertEqual(host.owner_release_review(*args),release.return_value)
+            release.return_value = {**verified,"native_job_verified":False}
+            with self.assertRaises(ValueError):
+                host.owner_release_review(*args)
+            finish.assert_not_called()
+        with patch.object(host,"owner_release",return_value=verified) as release, \
+             patch.object(host,"owner_finish",side_effect=ValueError("review declined")) as finish:
+            with self.assertRaises(ValueError):
+                host.owner_release_review(*args)
+            release.assert_called_once()
+            finish.assert_called_once()
+
+    def test_combined_and_ha_probe_are_local_only(self):
+        for raw in (b"owner-release-review 165\n",b"owner-ha-identity-check\n"):
+            with self.assertRaises(ValueError):
+                host.remote_request(1,io.BytesIO(raw))
+
+    def test_ha_identity_check_reports_only_fixed_booleans(self):
+        source = "USB_Storage_Space/homeassistant-test"
+        uuid = "12345678-1234-1234-1234-123456789abc"
+        row = {"id":1,"name":"homeassistant","uuid":uuid,"devices":[
+            {"attributes":{"dtype":"DISK","path":"/dev/zvol/"+source}},
+            {"attributes":{"dtype":"DISPLAY"}},{"attributes":{"dtype":"NIC"}},
+            {"attributes":{"dtype":"USB"}}]}
+        dataset = {"id":source,"type":"VOLUME","locked":False,
+                   "guid":{"rawvalue":"1234567890123456"},"readonly":{"rawvalue":"off"},
+                   "volsize":{"rawvalue":"34359738368"}}
+        def rpc(method,*args):
+            if method == "vm.query":
+                return [row]
+            if method == "vm.status":
+                return {"state":"RUNNING","pid":123,"domain_state":"RUNNING"}
+            if method == "pool.dataset.query":
+                if "properties" in args[1]["extra"]:
+                    raise ValueError("Unsupported field")
+                return [dataset]
+            raise AssertionError(method)
+        with patch.object(host,"rpc",side_effect=rpc), \
+             patch.object(host.subprocess,"run",return_value=SimpleNamespace(
+                 returncode=0,stdout=b"1234567890123456\n")) as zfs:
+            result = host.owner_ha_identity_check()
+            self.assertTrue(result["checks"]["default_guid_matches_native"])
+            self.assertFalse(result["checks"]["explicit_dataset_query"])
+            self.assertTrue(result["checks"]["native_guid_reported"])
+            self.assertTrue(all(type(v) is bool for v in result["checks"].values()))
+            self.assertNotIn(source,str(result))
+            self.assertNotIn(uuid,str(result))
+            self.assertNotIn("1234567890123456",str(result))
+            zfs.assert_called_once()
+            row["name"] = "legacy"
+            zfs.reset_mock()
+            self.assertFalse(host.owner_ha_identity_check()["checks"]["vm_identity"])
+            zfs.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
