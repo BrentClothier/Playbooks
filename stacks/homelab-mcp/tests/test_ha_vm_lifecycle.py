@@ -56,7 +56,9 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         disk = {"id":source,"type":"VOLUME","locked":False,
                 "guid":{"rawvalue":"123456789"},"readonly":{"rawvalue":"off"},
                 "volsize":{"rawvalue":"34359738368"},
-                "encryption":{"rawvalue":"off"},"keystatus":{"rawvalue":"none"}}
+                "encrypted":False,"key_loaded":False,
+                "keystatus":{"parsed":None,"rawvalue":"none","value":"NONE",
+                             "source":"NONE","source_info":None}}
         async def read(method,params):
             if method == "pool.dataset.query":
                 return [disk]
@@ -90,6 +92,26 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                       row("aes-256-gcm","available",encrypted=False),
                       row("aes-256-gcm",None),row("unknown","available")):
             self.assertFalse(vm.zvol_access_verified(value))
+
+
+    def test_observed_unencrypted_projection_requires_all_affirmative_flags(self):
+        observed = {"encrypted":False,"key_loaded":False,"locked":False,
+                    "keystatus":{"parsed":None,"rawvalue":"none","value":"NONE",
+                                 "source":"NONE","source_info":None}}
+        self.assertTrue(vm.zvol_access_verified(observed))
+        for flag in ("encrypted","key_loaded","locked"):
+            self.assertFalse(vm.zvol_access_verified(
+                {k:v for k,v in observed.items() if k != flag}))
+            for wrong in (True,None,0,"false"):
+                self.assertFalse(vm.zvol_access_verified({**observed,flag:wrong}))
+        for wrong in (None,{},{"rawvalue":None},{"rawvalue":"available"},
+                      {"rawvalue":"unavailable"}):
+            self.assertFalse(vm.zvol_access_verified({**observed,"keystatus":wrong}))
+        for wrong in (None,{},{"rawvalue":None},{"rawvalue":"unknown"},
+                      {"rawvalue":"aes-256-gcm"}):
+            self.assertFalse(vm.zvol_access_verified({**observed,"encryption":wrong}))
+        self.assertFalse(vm.zvol_access_verified(
+            {**observed,"encryption":{"rawvalue":"off"},"key_loaded":True}))
 
     async def test_preflight_distinguishes_access_and_uncommissioned_binding(self):
         with self.env(TRUENAS_HA_VM_LIFECYCLE_ENABLED="false"), \
