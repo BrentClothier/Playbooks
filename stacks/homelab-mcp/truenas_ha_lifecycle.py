@@ -75,9 +75,13 @@ class ZvolAccessUnverified(ValueError):
 
 
 def zvol_access_verified(disk):
-    # Explicit property selection can omit the middleware-computed locked
-    # flag. Never interpret missing/None as False: require affirmative native
-    # encryption/key-state evidence and reject contradictory middleware flags.
+    # Installed 27.0.1 omits the raw encryption property even when explicitly
+    # requested, but requesting keystatus returns all three computed booleans.
+    # For that observed unencrypted shape require all three explicit False
+    # values AND a not-applicable raw keystatus. Native ZFS independently
+    # reported encryption=off, keystatus=- on the fixed volume at commissioning.
+    # Missing flags alone never establish access. Reject a present malformed
+    # encryption property rather than treating it as the observed omission.
     encryption = hv.property_value(disk, "encryption")
     key = hv.property_value(disk, "keystatus")
     locked = disk.get("locked")
@@ -87,8 +91,11 @@ def zvol_access_verified(disk):
         return False
     if locked is True:
         return False
+    if "encryption" not in disk:
+        return (encrypted is False and locked is False and loaded is False
+                and key in ("none", "-"))
     if encryption == "off":
-        return key in ("none", "-") and encrypted is not True
+        return key in ("none", "-") and encrypted is not True and loaded is not True
     if encryption in ("aes-128-ccm", "aes-192-ccm", "aes-256-ccm",
                       "aes-128-gcm", "aes-192-gcm", "aes-256-gcm"):
         return key == "available" and encrypted is not False and loaded is not False
