@@ -213,6 +213,22 @@ def prior_clear():
                 "Previous HA lifecycle attempt unresolved; owner reconciliation required.")
 
 
+def latest_completed_stop(identity, config):
+    # Called under the receipt fence. A later start, ambiguous ordering, or
+    # configuration drift must never reuse an older stop as admission.
+    prior_clear()
+    rows = [load(path) for path in ROOT.glob("ha-vm-lifecycle-*.json")]
+    if not rows:
+        return None
+    rows.sort(key=lambda row: tn._utc_parse(row["submitted_at"]), reverse=True)
+    latest = rows[0]
+    if len(rows) > 1 and tn._utc_parse(latest["submitted_at"]) == tn._utc_parse(rows[1]["submitted_at"]):
+        return None
+    if latest["action"] != "stop" or latest["identity"] != identity or latest["config"] != config:
+        return None
+    return latest
+
+
 async def admin_jobs(filters, options):
     async with asyncio.timeout(20):
         async with tn._ADMIN_SESSION.use(tn._write_credentials()) as session:
@@ -253,18 +269,37 @@ async def baseline(action):
     require(state == expected, "Unexpected initial HA VM state.")
     pin_ok, restore_ok = pins_match(ident)
     require(pin_ok and restore_ok, "Immutable identity or isolated recovery commissioning missing.")
+    # A verified, completed MCP stop can be followed by an explicitly
+    # approved return to service even if backup freshness subsequently fails.
+    # Never use this path to admit a stop, an unresolved receipt, or a changed
+    # identity/configuration. Owner must coordinate out-of-band maintenance.
+    if action == "stop":
+        require(len(list(ROOT.glob("ha-vm-lifecycle-*.json"))) < MAX_RECEIPTS - 1,
+                "Reserve receipt capacity for separately approved return to service.")
+    recovery = latest_completed_stop(ident, config) if action == "start" else None
     pools = await tn._read("pool.query", [])
+    required = ("USB_Storage_Space",) if recovery else ("USB_Storage_Space","Backup")
     require(isinstance(pools,list) and all(sum(isinstance(x,dict) and x.get("name") == name
             and x.get("status") == "ONLINE" and x.get("healthy") is True for x in pools) == 1
-            for name in ("USB_Storage_Space","Backup")), "Source or backup pool health not verified.")
-    audit = await hv.backup_audit()
-    require(audit.get("recovery_baseline_verified") is True and isinstance(audit.get("snapshot"),str)
-            and positive(audit.get("replication_job_id")), "Fresh matching HA replica not verified.")
+            for name in required), "Required pool health not verified.")
+    if recovery:
+        # Reconfirm the exact original native graceful stop job. Missing or
+        # expired job evidence fails closed; use owner-native recovery.
+        rows = await admin_jobs([["id","=",recovery["job_id"]]], {"limit":2})
+        require(isinstance(rows,list) and len(rows)==1 and
+                checked_stop_job(recovery,rows[0]) == "SUCCESS",
+                "Prior native graceful stop evidence unavailable.")
+        basis = ("completed-stop:"+recovery["plan_id"], recovery["job_id"])
+    else:
+        audit = await hv.backup_audit()
+        require(audit.get("recovery_baseline_verified") is True and isinstance(audit.get("snapshot"),str)
+                and positive(audit.get("replication_job_id")), "Fresh matching HA replica not verified.")
+        basis = (audit["snapshot"], audit["replication_job_id"])
     if action == "stop":
         await guest_ready(check_backup=True)
     await idle()
     require(await binding() == (ident, config, state, pid), "HA identity or runtime changed during preflight.")
-    return ident, config, state, pid, audit["snapshot"], audit["replication_job_id"]
+    return ident, config, state, pid, *basis
 
 
 async def preflight(action):
@@ -297,6 +332,8 @@ async def preflight(action):
                 plan = secrets.token_hex(32)
                 PLAN = (plan,action,time.monotonic()+TTL,observed)
                 return {**result,"preflight_passed":True,"confirmation":"ha-vm:"+action+":"+plan,
+                        "admission":("PRIOR_COMPLETED_STOP" if action == "start" and
+                                     observed[4].startswith("completed-stop:") else "FRESH_REPLICA"),
                         "expires_in_seconds":TTL}
         except (ValueError, RuntimeError, OSError, TypeError, KeyError, TimeoutError):
             result["blocker"] = "LIVE_PREFLIGHT_NOT_VERIFIED"
