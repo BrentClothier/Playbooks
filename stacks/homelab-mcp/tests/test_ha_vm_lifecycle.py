@@ -1,4 +1,6 @@
 import io
+import json
+import stat
 import os
 import sys
 import tempfile
@@ -45,6 +47,84 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         for action in ("restart","force","poweroff","legacy",1,None):
             with self.assertRaises(ValueError):
                 vm.action_spec(action)
+
+
+    def commissioning_record(self):
+        return {"version":1,"enabled":True,"identity":IDENT,
+                "recovery_verified_identity":IDENT,"scope":"isolated_vm_disk_recovery"}
+
+    def test_owner_record_strict_schema(self):
+        row = self.commissioning_record()
+        self.assertEqual(vm.parse_commissioning(json.dumps(row)),(IDENT,IDENT))
+        for changes in ({"enabled":False},{"enabled":1},{"version":True},
+                        {"version":2},{"scope":"full_restore"},
+                        {"identity":"bad"},{"recovery_verified_identity":"d"*64},
+                        {"extra":True}):
+            with self.assertRaises(ValueError):
+                vm.parse_commissioning(json.dumps({**row,**changes}))
+        with self.assertRaises(ValueError):
+            vm.parse_commissioning(json.dumps(row)[:-1]+',"enabled":true}')
+        with self.assertRaises(ValueError):
+            vm.parse_commissioning(json.dumps({k:v for k,v in row.items() if k != "scope"}))
+
+    def test_owner_file_metadata_and_symlink(self):
+        path = self.root / vm.COMMISSIONING_NAME
+        path.write_text(json.dumps(self.commissioning_record()))
+        actual = path.stat()
+        from types import SimpleNamespace
+        values = {key:getattr(actual,key) for key in
+                  ("st_dev","st_ino","st_size","st_mtime_ns","st_ctime_ns")}
+        values.update(st_uid=0,st_gid=456,st_nlink=1,st_mode=stat.S_IFREG|0o440)
+        valid = SimpleNamespace(**values)
+        with patch.object(vm,"receipt_storage"), \
+                patch.object(vm.os,"geteuid",return_value=123), \
+                patch.object(vm.os,"getegid",return_value=456), \
+                patch.object(vm.os,"fstat",return_value=valid) as fs, \
+                patch.object(Path,"lstat",return_value=valid):
+            self.assertEqual(vm.commissioning_file(),(IDENT,IDENT))
+            for invalid in ({"st_uid":123},{"st_gid":0},{"st_nlink":2},
+                            {"st_mode":stat.S_IFREG|0o640},
+                            {"st_mode":stat.S_IFREG|0o444},{"st_size":4097}):
+                fs.return_value = SimpleNamespace(**{**values,**invalid})
+                self.assertIsNone(vm.commissioning_file())
+            fs.return_value = valid
+            path.unlink()
+            other = self.root / "other"
+            other.write_text(json.dumps(self.commissioning_record()))
+            path.symlink_to(other)
+            self.assertIsNone(vm.commissioning_file())
+
+    def test_owner_file_does_not_override_environment(self):
+        with patch.dict(os.environ,{"TRUENAS_ADMIN_ENABLED":"true"},clear=True), \
+                patch.object(vm,"commissioning_file",return_value=(IDENT,IDENT)) as local:
+            self.assertTrue(vm.enabled())
+            self.assertEqual(vm.pins_match(IDENT),(True,True))
+            self.assertEqual(vm.pins_match("d"*64),(False,False))
+            local.return_value = None
+            self.assertFalse(vm.enabled())
+            local.return_value = (IDENT,IDENT)
+            os.environ["TRUENAS_ADMIN_ENABLED"] = "false"
+            self.assertFalse(vm.enabled())
+            os.environ["TRUENAS_ADMIN_ENABLED"] = "true"
+            os.environ["TRUENAS_HA_VM_LIFECYCLE_ENABLED"] = "false"
+            self.assertFalse(vm.enabled())
+            self.assertEqual(vm.pins_match(IDENT),(False,False))
+            local.reset_mock()
+            os.environ["TRUENAS_HA_VM_LIFECYCLE_ENABLED"] = "true"
+            self.assertEqual(vm.pins_match(IDENT),(False,False))
+            local.assert_not_called()
+
+    async def test_owner_file_preflight_missing_or_mismatched(self):
+        with patch.dict(os.environ,{"TRUENAS_ADMIN_ENABLED":"true"},clear=True), \
+                patch.object(vm,"commissioning_file",return_value=None) as local, \
+                patch.object(vm,"binding",new=AsyncMock(return_value=RUNNING)), \
+                patch.object(vm,"baseline",new=AsyncMock(return_value=BASE)) as base:
+            self.assertFalse((await vm.preflight("stop"))["preflight_passed"])
+            local.return_value = ("d"*64,"d"*64)
+            self.assertFalse((await vm.preflight("stop"))["preflight_passed"])
+            base.assert_not_awaited()
+            local.return_value = (IDENT,IDENT)
+            self.assertTrue((await vm.preflight("stop"))["preflight_passed"])
 
     async def test_private_binding(self):
         source = "USB_Storage_Space/homeassistant-test"
