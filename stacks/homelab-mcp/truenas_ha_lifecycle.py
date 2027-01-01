@@ -52,9 +52,72 @@ def positive(value):
     return type(value) is int and value > 0
 
 
+COMMISSIONING_KEYS = ("TRUENAS_HA_VM_LIFECYCLE_ENABLED",
+                      "TRUENAS_HA_VM_IDENTITY_SHA256",
+                      "TRUENAS_HA_VM_RECOVERY_VERIFIED_IDENTITY")
+COMMISSIONING_NAME = "ha-vm-commissioning.json"
+
+
+def parse_commissioning(raw):
+    def unique(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), "Duplicate commissioning fields.")
+        return obj
+    row = json.loads(raw, object_pairs_hook=unique)
+    require(type(row) is dict and set(row) == {"version","enabled","identity",
+            "recovery_verified_identity","scope"} and type(row["version"]) is int
+            and row["version"] == 1 and row["enabled"] is True
+            and row["scope"] == "isolated_vm_disk_recovery"
+            and valid_id(row["identity"]) and valid_id(row["recovery_verified_identity"])
+            and secrets.compare_digest(row["identity"], row["recovery_verified_identity"]),
+            "Invalid commissioning record.")
+    return row["identity"], row["recovery_verified_identity"]
+
+
+def commissioning_file():
+    # No MCP tool creates this record. The host owner publishes a root-owned
+    # read-only file into the existing durable data mount. The unprivileged
+    # service can remove it (fail closed) but cannot forge root ownership.
+    try:
+        receipt_storage()
+        require(os.geteuid() != 0, "Owner-file commissioning requires nonroot service.")
+        fd = os.open(ROOT / COMMISSIONING_NAME,
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            s = os.fstat(f.fileno())
+            require(stat.S_ISREG(s.st_mode) and s.st_uid == 0
+                    and s.st_gid == os.getegid() and s.st_nlink == 1
+                    and stat.S_IMODE(s.st_mode) == 0o440 and 0 < s.st_size <= 4096,
+                    "Commissioning file ownership or mode invalid.")
+            raw = f.read(4097)
+            after = os.fstat(f.fileno())
+            require(len(raw) == s.st_size and (s.st_dev,s.st_ino,s.st_size,
+                    s.st_mtime_ns,s.st_ctime_ns) == (after.st_dev,after.st_ino,
+                    after.st_size,after.st_mtime_ns,after.st_ctime_ns),
+                    "Commissioning file changed.")
+            current = (ROOT / COMMISSIONING_NAME).lstat()
+            require((current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns,
+                     current.st_ctime_ns) == (after.st_dev,after.st_ino,after.st_size,
+                     after.st_mtime_ns,after.st_ctime_ns), "Commissioning file replaced.")
+        return parse_commissioning(raw)
+    except (ValueError, RuntimeError, OSError, TypeError, KeyError):
+        return None
+
+
+def commissioning():
+    # Preserve explicitly configured environment policy, including explicit
+    # disable or partial settings. Only wholly absent settings permit the
+    # new local-file path; admin enablement is still mandatory for writes.
+    if any(key in os.environ for key in COMMISSIONING_KEYS):
+        return (os.getenv(COMMISSIONING_KEYS[0]) == "true",
+                os.getenv(COMMISSIONING_KEYS[1], ""),
+                os.getenv(COMMISSIONING_KEYS[2], ""))
+    pins = commissioning_file()
+    return (True, *pins) if pins else (False, "", "")
+
+
 def enabled():
-    return (os.getenv("TRUENAS_ADMIN_ENABLED") == "true"
-            and os.getenv("TRUENAS_HA_VM_LIFECYCLE_ENABLED") == "true")
+    return os.getenv("TRUENAS_ADMIN_ENABLED") == "true" and commissioning()[0]
 
 
 def action_spec(action):
@@ -139,8 +202,7 @@ async def binding():
 
 
 def pins_match(identity):
-    pin = os.getenv("TRUENAS_HA_VM_IDENTITY_SHA256", "")
-    restored = os.getenv("TRUENAS_HA_VM_RECOVERY_VERIFIED_IDENTITY", "")
+    _, pin, restored = commissioning()
     return (valid_id(pin) and secrets.compare_digest(pin, identity),
             valid_id(restored) and secrets.compare_digest(restored, identity))
 
