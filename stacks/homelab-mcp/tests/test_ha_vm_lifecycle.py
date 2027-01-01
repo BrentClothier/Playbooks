@@ -1,0 +1,186 @@
+import io
+import os
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import nullcontext
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import truenas_ha_lifecycle as vm
+
+IDENT = "a"*64
+CONFIG = "b"*64
+PLAN = "c"*64
+RUNNING = (IDENT,CONFIG,"RUNNING",123)
+STOPPED = (IDENT,CONFIG,"STOPPED",None)
+BASE = (*RUNNING,"ha-vm-2026-12-31_21-14",57711)
+
+
+class Tests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        for name,value in (("ROOT",self.root),("PLAN",None)):
+            p = patch.object(vm,name,value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch.object(vm,"fence",side_effect=lambda: nullcontext())
+        p.start()
+        self.addCleanup(p.stop)
+
+    def env(self, **extra):
+        return patch.dict(os.environ,{"TRUENAS_ADMIN_ENABLED":"true",
+            "TRUENAS_HA_VM_LIFECYCLE_ENABLED":"true",
+            "TRUENAS_HA_VM_IDENTITY_SHA256":IDENT,
+            "TRUENAS_HA_VM_RECOVERY_VERIFIED_IDENTITY":IDENT,**extra},clear=True)
+
+    def test_fixed_rpc_contract(self):
+        self.assertEqual(vm.action_spec("stop")[2:],("vm.stop",[1,{"force":False,"force_after_timeout":False}]))
+        self.assertEqual(vm.action_spec("start")[2:],("vm.start",[1,{"overcommit":False}]))
+        for action in ("restart","force","poweroff","legacy",1,None):
+            with self.assertRaises(ValueError):
+                vm.action_spec(action)
+
+    async def test_private_binding(self):
+        source = "USB_Storage_Space/homeassistant-test"
+        row = {"uuid":"12345678-1234-1234-1234-123456789abc","autostart":True,
+               "shutdown_timeout":90,"suspend_on_snapshot":True}
+        attrs = [{"dtype":"DISK","path":"/dev/zvol/"+source},
+                 {"dtype":"DISPLAY","bind":"127.0.0.1","password":"private"},
+                 {"dtype":"NIC","mac":"private"},{"dtype":"USB","device":"private"}]
+        disk = {"id":source,"type":"VOLUME","locked":False,
+                "guid":{"rawvalue":"123456789"},"readonly":{"rawvalue":"off"},
+                "volsize":{"rawvalue":"34359738368"}}
+        async def read(method,params):
+            if method == "pool.dataset.query":
+                return [disk]
+            return {"state":"RUNNING","pid":123,"domain_state":"RUNNING"}
+        with patch.object(vm.hv,"vm",new=AsyncMock(return_value=(row,attrs,source))), \
+                patch.object(vm.tn,"_read",side_effect=read):
+            before = await vm.binding()
+            self.assertEqual(before[0],vm.digest([row["uuid"],source,123456789]))
+            self.assertNotIn("private",str(before))
+            disk["guid"]["rawvalue"] = "123456790"
+            self.assertNotEqual((await vm.binding())[0],before[0])
+            disk["guid"]["rawvalue"] = None
+            with self.assertRaises(ValueError):
+                await vm.binding()
+
+    async def test_default_disabled_and_missing_recovery(self):
+        with patch.object(vm,"binding",new=AsyncMock(return_value=RUNNING)), \
+                patch.object(vm,"baseline",new=AsyncMock()) as base:
+            for cfg in ({"TRUENAS_HA_VM_LIFECYCLE_ENABLED":"false"},
+                        {"TRUENAS_HA_VM_RECOVERY_VERIFIED_IDENTITY":""},
+                        {"TRUENAS_HA_VM_IDENTITY_SHA256":"d"*64}):
+                with self.env(**cfg):
+                    result = await vm.preflight("stop")
+                    self.assertFalse(result["preflight_passed"])
+                    self.assertIsNone(result["confirmation"])
+                    with self.assertRaises(ValueError):
+                        await vm.execute("stop","invalid",True)
+            base.assert_not_awaited()
+
+    async def test_baseline_requires_fresh_replica_and_guest_idle(self):
+        pools = [{"name":name,"status":"ONLINE","healthy":True} for name in ("USB_Storage_Space","Backup")]
+        with self.env(), patch.object(vm,"binding",new=AsyncMock(return_value=RUNNING)), \
+                patch.object(vm.tn,"_read",new=AsyncMock(return_value=pools)), \
+                patch.object(vm.hv,"backup_audit",new=AsyncMock(return_value={
+                    "recovery_baseline_verified":True,"snapshot":BASE[4],"replication_job_id":BASE[5]})) as audit, \
+                patch.object(vm,"idle",new=AsyncMock()), \
+                patch.object(vm,"guest_ready",new=AsyncMock(return_value=True)) as ready:
+            self.assertEqual(await vm.baseline("stop"),BASE)
+            ready.assert_awaited_once_with(check_backup=True)
+            audit.return_value["recovery_baseline_verified"] = False
+            with self.assertRaises(ValueError):
+                await vm.baseline("stop")
+
+    async def test_submit_once_and_preserve_receipt(self):
+        with self.env(), patch.object(vm,"binding",new=AsyncMock(return_value=RUNNING)), \
+                patch.object(vm,"baseline",new=AsyncMock(return_value=BASE)), \
+                patch.object(vm,"idle",new=AsyncMock()), \
+                patch.object(vm,"admin_jobs",new=AsyncMock(return_value=[{"id":40}])), \
+                patch.object(vm.tn,"_admin_exchange",new=AsyncMock(return_value=41)) as submit:
+            plan = await vm.preflight("stop")
+            self.assertTrue(plan["preflight_passed"])
+            with self.assertRaises(ValueError):
+                await vm.execute("stop",plan["confirmation"],False)
+            result = await vm.execute("stop",plan["confirmation"],True)
+            self.assertEqual(result["state"],"SUBMITTED")
+            self.assertEqual(result["job_id"],41)
+            self.assertEqual(vm.load(vm.path_for(result["plan_id"]))["phase"],"SUBMITTED")
+            submit.assert_awaited_once_with("vm.stop",[1,{"force":False,"force_after_timeout":False}])
+            with self.assertRaises(ValueError):
+                await vm.execute("stop",plan["confirmation"],True)
+            self.assertFalse((await vm.preflight("stop"))["preflight_passed"])
+            submit.assert_awaited_once()
+
+    async def test_ambiguous_start_fences_restart(self):
+        base = (*STOPPED,BASE[4],BASE[5])
+        with self.env(), patch.object(vm,"binding",new=AsyncMock(return_value=STOPPED)), \
+                patch.object(vm,"baseline",new=AsyncMock(return_value=base)), \
+                patch.object(vm,"idle",new=AsyncMock()), \
+                patch.object(vm,"admin_jobs",new=AsyncMock(return_value=[{"id":40}])), \
+                patch.object(vm.tn,"_admin_exchange",new=AsyncMock(side_effect=RuntimeError("private"))) as submit:
+            plan = await vm.preflight("start")
+            with self.assertRaises(RuntimeError):
+                await vm.execute("start",plan["confirmation"],True)
+            path = next(self.root.glob("*.json"))
+            self.assertEqual(vm.load(path)["phase"],"PENDING")
+            self.assertFalse((await vm.preflight("start"))["preflight_passed"])
+            submit.assert_awaited_once_with("vm.start",[1,{"overcommit":False}])
+
+    async def test_expired_or_drifted_confirmation(self):
+        with self.env(), patch.object(vm,"binding",new=AsyncMock(return_value=RUNNING)), \
+                patch.object(vm,"baseline",new=AsyncMock(return_value=BASE)) as base, \
+                patch.object(vm.tn,"_admin_exchange",new=AsyncMock()) as submit:
+            plan = await vm.preflight("stop")
+            vm.PLAN = (*vm.PLAN[:2],time.monotonic()-1,vm.PLAN[3])
+            with self.assertRaises(ValueError):
+                await vm.execute("stop",plan["confirmation"],True)
+            plan = await vm.preflight("stop")
+            base.return_value = (*RUNNING,BASE[4],57712)
+            with self.assertRaises(ValueError):
+                await vm.execute("stop",plan["confirmation"],True)
+            submit.assert_not_awaited()
+            self.assertFalse(list(self.root.glob("*.json")))
+
+    def receipt(self,action,phase,job_id):
+        row = {"plan_id":PLAN,"action":action,"identity":IDENT,"config":CONFIG,
+               "submitted_at":datetime.now(timezone.utc).isoformat(),"phase":phase,
+               "job_id":job_id,"job_floor":40,"initial_pid":123 if action=="stop" else None}
+        vm.save(vm.path_for(PLAN),row,initial=True)
+        return row
+
+    async def test_stop_requires_job_and_stopped(self):
+        row = self.receipt("stop","SUBMITTED",41)
+        raw = {"id":41,"method":"vm.stop","arguments":vm.action_spec("stop")[3],
+               "state":"SUCCESS","time_started":row["submitted_at"],
+               "time_finished":row["submitted_at"]}
+        with self.env(), patch.object(vm,"admin_jobs",new=AsyncMock(return_value=[raw])), \
+                patch.object(vm,"binding",new=AsyncMock(return_value=RUNNING)) as binding:
+            self.assertEqual((await vm.status(PLAN))["state"],"SUBMITTED")
+            binding.return_value = STOPPED
+            raw["arguments"] = [2,{"force":False,"force_after_timeout":False}]
+            self.assertEqual((await vm.status(PLAN))["native_job_state"],"UNKNOWN")
+            raw["arguments"] = vm.action_spec("stop")[3]
+            self.assertEqual((await vm.status(PLAN))["state"],"COMPLETE")
+
+    async def test_start_requires_authenticated_guest(self):
+        self.receipt("start","ACKNOWLEDGED",None)
+        with self.env(), patch.object(vm,"binding",new=AsyncMock(return_value=RUNNING)), \
+                patch.object(vm,"guest_ready",new=AsyncMock(side_effect=ValueError("not ready"))) as ready:
+            self.assertEqual((await vm.status(PLAN))["state"],"ACKNOWLEDGED")
+            ready.side_effect = None
+            ready.return_value = True
+            result = await vm.status(PLAN)
+            self.assertEqual(result["state"],"COMPLETE")
+            self.assertTrue(result["authenticated_ha_ready"])
+
+
+if __name__ == "__main__":
+    unittest.main()
