@@ -273,6 +273,9 @@ async def baseline(action):
     # approved return to service even if backup freshness subsequently fails.
     # Never use this path to admit a stop, an unresolved receipt, or a changed
     # identity/configuration. Owner must coordinate out-of-band maintenance.
+    if action == "stop":
+        require(len(list(ROOT.glob("ha-vm-lifecycle-*.json"))) < MAX_RECEIPTS - 1,
+                "Reserve receipt capacity for separately approved return to service.")
     recovery = latest_completed_stop(ident, config) if action == "start" else None
     pools = await tn._read("pool.query", [])
     required = ("USB_Storage_Space",) if recovery else ("USB_Storage_Space","Backup")
