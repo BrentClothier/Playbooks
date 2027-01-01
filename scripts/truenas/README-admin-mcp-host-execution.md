@@ -253,3 +253,60 @@ to probe and remove the plan ID variable, not the protected evidence.
 
 These new local commands have not yet been commissioned on the live host.
 The completed earlier lifecycle does not prove this utility's implementation.
+
+
+## Owner-local single-approval release candidate
+
+The owner wants routine deployments to require decisions, not manual transfer
+of deployment metadata. The new `owner-release` command consolidates release
+validation, candidate staging, recovery preparation, local approval, submission
+and bounded native status polling. It does not use the active MCP tunnel to
+deploy itself. This candidate uses the already commissioned native host
+controller directly from the owner's root terminal, rather than requiring an
+additional Semaphore environment edit or task launch. The existing restricted
+Semaphore protocol is unchanged and remains available for separate commissioning
+or recovery work.
+
+The assistant supplies a complete command containing the independently reviewed
+PR number, merge SHA, successful main-push workflow run, and **exact digest
+from that run's publication log**. The digest is not inferred from a mutable tag
+or merely from a successful build. The host checks the public GitHub API over
+verified HTTPS without credentials or redirects: merged PR into main, exact
+commit, fixed workflow ID, push event and branch, successful test and publication
+jobs, and successful publication step. Unknown or changed schemas, rate limits
+or unavailable network access stop the release. It pulls the exact commit tag
+from the fixed GHCR repository and requires the reviewed digest and cached
+image configuration identity to match. The prior running digest must remain
+cached. A mismatched candidate is never executed; staging may leave an unused
+cached image, which is not automatically removed.
+
+Example for the pending PR 163 administrative release (after reviewed helper
+installation, with no other maintenance and Semaphore left in probe mode):
+
+    /usr/bin/python3 -I /mnt/Backup/system/admin-mcp-deployment/admin_mcp_host_execution.py owner-release 163 08bb299ff9a48762377b49081e18f96768e999a1 53094222680 ghcr.io/brentclothier/homelab-mcp@sha256:7faabd8bd63d57a7f9560daa8798f09b14e6054c234c087061dcd201233f755c
+
+Only type APPROVE DEPLOY after reviewing the displayed exact release, protected
+recovery bundle, recovery evidence and maintenance exclusivity. Declining never
+submits a deployment. The existing approval lifetime, credential gate, receipt
+lock, full Compose preservation, private-input verification and durable
+pre-submission fence remain. The exact freshly approved plan is passed internally
+to the existing local apply path; no plan ID copy, remote approval, extra sudo
+grant, generic RPC, or new service. No automatic retries or rollback.
+
+The command polls only the bound native job for a bounded number of checks and
+prints sanitized state and job ID, not the private plan or runtime fingerprint.
+SUBMITTED means still pending; VERIFY_REQUIRED means native success and target
+verification, **not** end-to-end completion. REVIEW_REQUIRED or an interrupted
+command requires explicit reconciliation, never another submission. Independent
+external administrative/PCTX connector and unaffected service tests still must
+occur, followed by the existing owner-finish JOB_ID confirmation; that attests
+functional review, not a second deployment approval. Plugin Action refresh
+remains owner-controlled where required. Automating independent functional-review
+delivery is separate work; do not replace it with host-only container health.
+
+This is a source/test candidate, not a deployed or live-tested helper. Install
+only the exact reviewed merged module using the existing root-private staging,
+hash verification and retained previous-module procedure. No MCP image rebuild
+or tool refresh is required for this host-helper-only revision. Do not change
+SSH/sudo credentials, import inventory, or receipt schema. The PR 163 image
+remains undeployed until separately approved through the resulting workflow.

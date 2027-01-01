@@ -547,9 +547,100 @@ class HostTests(unittest.TestCase):
         self.assertEqual(host.owner_finish(1,77),{"state":"COMPLETE","job_id":77})
 
     def test_owner_commands_not_in_remote_protocol(self):
-        for data in (b"owner-prepare deploy\n",b"owner-finish 77\n"):
+        for data in (b"owner-prepare deploy\n",b"owner-finish 77\n",b"owner-release 163\n"):
             with self.assertRaises(ValueError):
                 host.remote_request(1,io.BytesIO(data))
+
+
+    def release_fixture(self):
+        commit = "f"*40
+        pull = {"number":163,"merged":True,"state":"closed","merge_commit_sha":commit,
+                "base":{"ref":"main","repo":{"full_name":host.RELEASE_REPO}}}
+        build = {"id":1,"workflow_id":host.RELEASE_WORKFLOW,"name":"Build HomeLab MCP image",
+                 "head_sha":commit,"head_branch":"main","event":"push","status":"completed",
+                 "conclusion":"success","repository":{"full_name":host.RELEASE_REPO},
+                 "head_repository":{"full_name":host.RELEASE_REPO}}
+        rows = [{"name":name,"run_id":1,"head_sha":commit,"status":"completed",
+                 "conclusion":"success","steps":[]} for name in ("test","build-and-push")]
+        rows[1]["steps"] = [{"name":"Build and publish HomeLab MCP","status":"completed","conclusion":"success"}]
+        return pull,build,{"total_count":2,"jobs":rows}
+
+    def test_release_evidence(self):
+        pull,build,jobs = self.release_fixture()
+        def verify():
+            with patch.object(host,"release_json",side_effect=[pull,build,jobs]) as get:
+                host.release_evidence(163,"f"*40,1)
+                self.assertEqual([c.args[0] for c in get.call_args_list],
+                    ["/pulls/163","/actions/runs/1","/actions/runs/1/jobs?per_page=100"])
+        verify()
+        for obj,key,wrong in ((pull,"merged",False),(pull,"merge_commit_sha","e"*40),
+                              (build,"event","pull_request"),(build,"workflow_id",5),
+                              (build,"head_branch","feature"),(jobs,"total_count",3),
+                              (jobs["jobs"][0],"conclusion","failure"),
+                              (jobs["jobs"][1]["steps"][0],"conclusion","skipped")):
+            old = obj[key]
+            obj[key] = wrong
+            with self.assertRaises(ValueError):
+                verify()
+            obj[key] = old
+
+    def test_stage_exact_reviewed_digest(self):
+        target = self.plan["target_image"]
+        row = {"Id":"sha256:"+"2"*64,"RepoDigests":[target]}
+        with patch.object(host.subprocess,"run",return_value=SimpleNamespace(returncode=0)) as pull, \
+             patch.object(host.pre,"read_json",return_value=[row]), \
+             patch.object(host,"image_id",return_value="2"*64):
+            host.stage_release("f"*40,target)
+            self.assertEqual(pull.call_args.args[0],host.pre.DOCKER+["pull",host.RELEASE_IMAGE+":"+"f"*40])
+            row["RepoDigests"] = [self.plan["current_image"]]
+            with self.assertRaises(ValueError):
+                host.stage_release("f"*40,target)
+
+    def test_owner_release_single_apply_and_safe_output(self):
+        target = self.plan["target_image"]
+        tty = io.StringIO()
+        tty.isatty = lambda: True
+        with ExitStack() as stack:
+            stack.enter_context(patch("builtins.open",return_value=tty))
+            for name,value in {"release_evidence":None,"credential_check":None,
+                    "inspect_receipts":self.store,"observe":self.obs,"owner_previous":None,
+                    "image_id":self.obs["current_image_id"],"no_active_updates":None,
+                    "stage_release":None}.items():
+                stack.enter_context(patch.object(host,name,return_value=value))
+            prepared = stack.enter_context(patch.object(host,"owner_prepare",return_value={
+                "state":"APPROVAL_CREATED","plan_id":self.ident,"submission_attempted":False}))
+            apply = stack.enter_context(patch.object(host,"apply",return_value={
+                "state":"SUBMITTED","plan_id":self.ident,"job_id":77}))
+            status = stack.enter_context(patch.object(host,"status",return_value={
+                "state":"VERIFY_REQUIRED","plan_id":self.ident,"job_id":77,"runtime_fingerprint":"private"}))
+            out = host.owner_release(1,163,"f"*40,1,target)
+            self.assertEqual(out,{"state":"VERIFY_REQUIRED","job_id":77})
+            apply.assert_called_once_with(1,expected_plan_id=self.ident)
+            status.assert_called_once_with(1,self.ident)
+            prepared.assert_called_once_with(1,"deploy",target,"f"*40,1)
+
+    def test_owner_release_decline_or_uncertain_never_retries(self):
+        target = self.plan["target_image"]
+        with ExitStack() as stack:
+            tty = stack.enter_context(patch("builtins.open"))
+            tty.return_value.__enter__.return_value.isatty.return_value = True
+            for name,value in {"release_evidence":None,"credential_check":None,
+                    "inspect_receipts":self.store,"observe":self.obs,"owner_previous":None,
+                    "image_id":self.obs["current_image_id"],"no_active_updates":None,
+                    "stage_release":None}.items():
+                stack.enter_context(patch.object(host,name,return_value=value))
+            prepare = stack.enter_context(patch.object(host,"owner_prepare",side_effect=ValueError("declined")))
+            apply = stack.enter_context(patch.object(host,"apply",return_value={
+                "state":"REVIEW_REQUIRED","plan_id":self.ident}))
+            status = stack.enter_context(patch.object(host,"status"))
+            with self.assertRaises(ValueError):
+                host.owner_release(1,163,"f"*40,1,target)
+            apply.assert_not_called()
+            prepare.side_effect = None
+            prepare.return_value = {"state":"APPROVAL_CREATED","plan_id":self.ident,"submission_attempted":False}
+            self.assertEqual(host.owner_release(1,163,"f"*40,1,target),{"state":"REVIEW_REQUIRED"})
+            apply.assert_called_once()
+            status.assert_not_called()
 
 
 if __name__ == "__main__":
