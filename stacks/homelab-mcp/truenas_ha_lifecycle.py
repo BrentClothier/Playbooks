@@ -70,6 +70,31 @@ def guid(raw):
     return raw if positive(raw) and raw < 2**64 else None
 
 
+class ZvolAccessUnverified(ValueError):
+    """Missing or contradictory positive ZFS access evidence."""
+
+
+def zvol_access_verified(disk):
+    # Explicit property selection can omit the middleware-computed locked
+    # flag. Never interpret missing/None as False: require affirmative native
+    # encryption/key-state evidence and reject contradictory middleware flags.
+    encryption = hv.property_value(disk, "encryption")
+    key = hv.property_value(disk, "keystatus")
+    locked = disk.get("locked")
+    encrypted = disk.get("encrypted")
+    loaded = disk.get("key_loaded")
+    if any(v is not None and type(v) is not bool for v in (locked, encrypted, loaded)):
+        return False
+    if locked is True:
+        return False
+    if encryption == "off":
+        return key in ("none", "-") and encrypted is not True
+    if encryption in ("aes-128-ccm", "aes-192-ccm", "aes-256-ccm",
+                      "aes-128-gcm", "aes-192-gcm", "aes-256-gcm"):
+        return key == "available" and encrypted is not False and loaded is not False
+    return False
+
+
 async def binding():
     row, attrs, source = await hv.vm()
     uuid = row.get("uuid")
@@ -77,12 +102,14 @@ async def binding():
     # Explicit ZFS property request; do not infer a dataset GUID from its name.
     disk = hv.one(await tn._read("pool.dataset.query", [[[ "id", "=", source]], {
         "limit": 2, "extra": {"flat": True, "retrieve_user_props": False,
-                              "properties": ["guid", "readonly", "volsize"]}}]), "id", source)
+                              "properties": ["guid", "readonly", "volsize", "encryption", "keystatus"]}}]), "id", source)
     ident = guid(hv.property_value(disk, "guid"))
     size = guid(hv.property_value(disk, "volsize"))
-    require(disk.get("type") == "VOLUME" and disk.get("locked") is False
+    require(disk.get("type") == "VOLUME"
             and hv.property_value(disk, "readonly") == "off" and ident is not None
             and size is not None, "Source zvol identity or writable state unavailable.")
+    if not zvol_access_verified(disk):
+        raise ZvolAccessUnverified("Positive source zvol encryption/access evidence unavailable.")
     # Bind exact private UUID, source name and immutable ZFS GUID; expose
     # only match booleans, never the input or digest.
     identity = digest([uuid.lower(), source, ident])
@@ -239,13 +266,17 @@ async def preflight(action):
     async with LOCK:
         PLAN = None
         # Default-disabled path provides useful non-mutating readiness evidence.
-        result = {"action":action,"enabled":enabled(),"identity_bound":False,
+        result = {"action":action,"enabled":enabled(),"identity_bound":False,"binding_verified":False,
                   "isolated_recovery_attested":False,"preflight_passed":False,
                   "confirmation":None,"coverage":COVERAGE}
         try:
             ident, _, state, _ = await binding()
             result["vm_state"] = state
+            result["binding_verified"] = True
             result["identity_bound"], result["isolated_recovery_attested"] = pins_match(ident)
+        except ZvolAccessUnverified:
+            result["blocker"] = "ZVOL_ACCESS_UNVERIFIED"
+            return result
         except (ValueError, RuntimeError, OSError, TypeError, KeyError):
             result["blocker"] = "IMMUTABLE_BINDING_UNAVAILABLE"
             return result
