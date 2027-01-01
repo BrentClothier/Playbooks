@@ -333,6 +333,10 @@ def diagnostic_command(target):
         return {"type": "repairs/list_issues"}, False
     if target in DIAG_APPS:
         return {"type": "supervisor/api", "endpoint": DIAG_APPS[target], "method": "get"}, False
+    if target in {"os", "core_update", "supervisor_update", "addons_update"}:
+        path = {"os": "/os/info", "core_update": "/core/info",
+                "supervisor_update": "/supervisor/info", "addons_update": "/addons"}[target]
+        return {"type": "supervisor/api", "endpoint": path, "method": "get"}, True
     if target in {"supervisor", "network", "core", "docker"}:
         return {"type": "supervisor/api", "endpoint": "/" + target + "/info", "method": "get"}, True
     raise ValueError("Unsupported diagnostics target.")
@@ -461,6 +465,22 @@ def project_diagnostic_state(target, raw):
                 "coverage": "Config-entry reported states; not per-device functional tests."}
     if not isinstance(raw, dict):
         raise RuntimeError("Unexpected diagnostics response.")
+    if target in {"os", "core_update", "supervisor_update"}:
+        return {"version": _version(raw.get("version")),
+                "version_latest": _version(raw.get("version_latest")),
+                "update_available": _bool(raw.get("update_available")),
+                **({"version_pending": _version(raw.get("version_pending"))} if target == "os" else {})}
+    if target == "addons_update":
+        rows = raw.get("addons")
+        if not isinstance(rows, list) or len(rows) > 100 or any(not isinstance(r, dict) for r in rows):
+            raise RuntimeError("Unexpected app update inventory.")
+        items = [{"version": _version(r.get("version")),
+                  "version_latest": _version(r.get("version_latest")),
+                  "update_available": _bool(r.get("update_available"))}
+                 for r in rows]
+        return {"total": len(items), "offered": sum(r["update_available"] is True for r in items),
+                "unknown": sum(r["update_available"] is None for r in items),
+                "items": items}
     if target == "core_adapters":
         return _adapter_projection(raw)
     if target == "thread_datasets":
@@ -567,6 +587,18 @@ def register_diagnostics(mcp, state=fetch_diagnostic_state, logs=fetch_diagnosti
     async def homeassistant_supervisor_health() -> dict:
         """Read Supervisor version and reported healthy/supported flags; requires diagnostic credential."""
         return await state("supervisor")
+
+    @mcp.tool
+    async def homeassistant_update_inventory() -> dict:
+        """Read installed and offered Core, Supervisor, OS and app versions; no update checks or installs."""
+        result = {}
+        for target in ("core_update", "supervisor_update", "os", "addons_update"):
+            try:
+                result[target] = await state(target)
+            except (RuntimeError, ValueError, OSError):
+                result[target] = None
+        result["coverage"] = "Supervisor reported version metadata; null is unavailable, not no updates. App names withheld. No reload, installation or restart."
+        return result
 
     @mcp.tool
     async def homeassistant_core_network_settings() -> dict:

@@ -3190,3 +3190,6 @@ def register(mcp):
     register_routine_backup(mcp)
     from truenas_snapshot_backup import register as register_snapshot_backup
     register_snapshot_backup(mcp)
+
+    from truenas_ha_vm import register as register_ha_vm
+    register_ha_vm(mcp)
