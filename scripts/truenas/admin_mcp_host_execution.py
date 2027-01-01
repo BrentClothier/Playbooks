@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 ROOT = Path("/mnt/Backup/system/admin-mcp-deployment")
 PRIVATE = Path("/mnt/NVMe/appdata/homelab-mcp/private")
@@ -769,6 +770,121 @@ def owner_finish(mount, expected_job):
     return {"state":final["state"],"job_id":expected_job}
 
 
+
+# Fixed public repository and workflow. No GitHub token, arbitrary URL,
+# workflow dispatch, external runner or remote command is introduced.
+RELEASE_REPO = "BrentClothier/Playbooks"
+RELEASE_WORKFLOW = 364625234
+RELEASE_IMAGE = "ghcr.io/brentclothier/homelab-mcp"
+
+
+class NoReleaseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def release_json(route):
+    gate(re.fullmatch(r"/(?:pulls/[1-9][0-9]{0,9}|actions/runs/[1-9][0-9]{0,18}(?:/jobs\?per_page=100)?)", route))
+    url = "https://api.github.com/repos/" + RELEASE_REPO + route
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoReleaseRedirect())
+    req = urllib.request.Request(url, headers={"Accept":"application/vnd.github+json",
+        "User-Agent":"homelab-owner-release", "X-GitHub-Api-Version":"2022-11-28"})
+    with opener.open(req, timeout=15) as response:
+        gate(response.status == 200 and response.geturl() == url)
+        raw = response.read(MAX + 1)
+    gate(0 < len(raw) <= MAX)
+    data = json.loads(raw)
+    gate(type(data) is dict)
+    return data
+
+
+def release_evidence(pr, commit, run):
+    gate(integer(pr) and pr <= 9999999999 and integer(run) and run <= 9999999999999999999
+         and re.fullmatch(r"[0-9a-f]{40}", commit) is not None)
+    pull = release_json(f"/pulls/{pr}")
+    gate(pull.get("number") == pr and pull.get("merged") is True
+         and pull.get("state") == "closed" and pull.get("merge_commit_sha") == commit
+         and pull.get("base", {}).get("ref") == "main"
+         and pull.get("base", {}).get("repo", {}).get("full_name") == RELEASE_REPO)
+    build = release_json(f"/actions/runs/{run}")
+    gate(build.get("id") == run and build.get("workflow_id") == RELEASE_WORKFLOW
+         and build.get("name") == "Build HomeLab MCP image"
+         and build.get("head_sha") == commit and build.get("head_branch") == "main"
+         and build.get("event") == "push" and build.get("status") == "completed"
+         and build.get("conclusion") == "success"
+         and build.get("repository", {}).get("full_name") == RELEASE_REPO
+         and build.get("head_repository", {}).get("full_name") == RELEASE_REPO)
+    jobs = release_json(f"/actions/runs/{run}/jobs?per_page=100")
+    rows = jobs.get("jobs")
+    gate(type(rows) is list and len(rows) == jobs.get("total_count") == 2
+         and all(type(row) is dict for row in rows)
+         and {row.get("name") for row in rows} == {"test","build-and-push"}
+         and all(row.get("run_id") == run and row.get("head_sha") == commit
+                 and row.get("status") == "completed" and row.get("conclusion") == "success"
+                 for row in rows))
+    publish = next(row for row in rows if row["name"] == "build-and-push")
+    steps = publish.get("steps")
+    gate(type(steps) is list and all(type(step) is dict for step in steps))
+    matching = [step for step in steps if step.get("name") == "Build and publish HomeLab MCP"]
+    gate(len(matching) == 1 and matching[0].get("status") == "completed"
+         and matching[0].get("conclusion") == "success")
+
+
+def stage_release(commit, target):
+    gate(re.fullmatch(r"[0-9a-f]{40}", commit) is not None and matches(IMAGE,target))
+    tag = RELEASE_IMAGE + ":" + commit
+    # Pull the exact immutable-by-convention commit tag, then require the
+    # separately reviewed CI manifest digest; a changed tag cannot authorize
+    # a different image. No latest tag, shell, prune or app mutation.
+    p = subprocess.run(pre.DOCKER + ["pull",tag], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       env=ENV, timeout=300, check=False)
+    gate(p.returncode == 0)
+    rows = pre.read_json(pre.DOCKER + ["image","inspect",tag])
+    gate(type(rows) is list and len(rows) == 1 and type(rows[0]) is dict
+         and target in (rows[0].get("RepoDigests") or []))
+    gate(rows[0].get("Id") == "sha256:" + image_id(target))
+
+
+def owner_release(mount, pr, commit, run, target):
+    # Only the local root CLI can reach this entry point. The restricted
+    # Semaphore credential keeps its original exact probe/apply protocol.
+    gate(matches(IMAGE,target))
+    with open("/dev/tty","r") as tty:
+        gate(tty.isatty())
+    release_evidence(pr,commit,run)
+    credential_check(mount)
+    with inspect_receipts(mount).locked() as recs:
+        obs = observe()
+        owner_previous(recs,mount,obs)
+        gate(image_id(obs["current_image"]) == obs["current_image_id"]
+             and obs["current_image"] != target)
+        no_active_updates()
+    stage_release(commit,target)
+    print("Exact main push and publication step verified; candidate tag and reviewed digest matched.",flush=True)
+    # Existing local confirmation, recovery capture, recheck and durable
+    # approval remain the single deployment authorization boundary.
+    prepared = owner_prepare(mount,"deploy",target,commit,run)
+    gate(prepared.get("state") == "APPROVAL_CREATED"
+         and matches(HEX,prepared.get("plan_id"))
+         and prepared.get("submission_attempted") is False)
+    ident = prepared["plan_id"]
+    # Local independent initiation: no environment or plan ID handoff.
+    # Existing apply rechecks exact approval under the receipt lock.
+    result = apply(mount,expected_plan_id=ident)
+    gate(result.get("plan_id") == ident)
+    # Never retry a submission. Poll only the bound receipt, then leave
+    # independent external connector review to the existing owner-finish.
+    for _ in range(12):
+        if result.get("state") != "SUBMITTED":
+            break
+        result = status(mount,ident)
+        if result.get("state") == "SUBMITTED":
+            time.sleep(5)
+    return {key:result[key] for key in ("state","job_id","job_state",
+            "native_job_verified","target_config_verified") if key in result}
+
+
 def remote_request(mount, stream):
     # The only future sudo/SSH entry point. Exact bounded stdin protocol;
     # no remote arguments, paths, approvals, status, finish or shell.
@@ -800,6 +916,10 @@ def main():
     if len(args) == 5 and args[0] == "owner-prepare":
         gate(re.fullmatch(r"[1-9][0-9]{0,18}",args[4]) is not None)
         return owner_prepare(mount,args[1],args[2],args[3],int(args[4]))
+    if len(args) == 5 and args[0] == "owner-release":
+        gate(re.fullmatch(r"[1-9][0-9]{0,9}",args[1]) is not None
+             and re.fullmatch(r"[1-9][0-9]{0,18}",args[3]) is not None)
+        return owner_release(mount,int(args[1]),args[2],int(args[3]),args[4])
     if len(args) == 2 and args[0] == "owner-finish":
         gate(re.fullmatch(r"[1-9][0-9]{0,18}",args[1]) is not None)
         return owner_finish(mount,int(args[1]))
