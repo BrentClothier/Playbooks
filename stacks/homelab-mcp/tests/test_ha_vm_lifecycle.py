@@ -157,6 +157,50 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await vm.baseline("stop")
 
+
+    async def test_return_to_service_after_completed_stop(self):
+        row = self.receipt("stop","COMPLETE",41)
+        raw = {"id":41,"method":"vm.stop","arguments":vm.action_spec("stop")[3],
+               "state":"SUCCESS","time_started":row["submitted_at"],
+               "time_finished":row["submitted_at"]}
+        pools = [{"name":"USB_Storage_Space","status":"ONLINE","healthy":True}]
+        with self.env(), patch.object(vm,"binding",new=AsyncMock(return_value=STOPPED)), \
+                patch.object(vm.tn,"_read",new=AsyncMock(return_value=pools)), \
+                patch.object(vm.hv,"backup_audit",new=AsyncMock(side_effect=RuntimeError("backup unavailable"))) as audit, \
+                patch.object(vm,"idle",new=AsyncMock()), \
+                patch.object(vm,"admin_jobs",new=AsyncMock(return_value=[raw])):
+            result = await vm.preflight("start")
+            self.assertTrue(result["preflight_passed"])
+            self.assertEqual(result["admission"],"PRIOR_COMPLETED_STOP")
+            audit.assert_not_awaited()
+            raw["arguments"] = [2,{"force":False,"force_after_timeout":False}]
+            self.assertFalse((await vm.preflight("start"))["preflight_passed"])
+            raw["arguments"] = vm.action_spec("stop")[3]
+            pools[0]["healthy"] = False
+            self.assertFalse((await vm.preflight("start"))["preflight_passed"])
+
+    async def test_no_recovery_admission_without_matching_latest_completed_stop(self):
+        row = self.receipt("stop","COMPLETE",41)
+        self.assertEqual(vm.latest_completed_stop(IDENT,CONFIG),row)
+        self.assertIsNone(vm.latest_completed_stop(IDENT,"d"*64))
+        self.assertIsNone(vm.latest_completed_stop("d"*64,CONFIG))
+        later = {**row,"plan_id":"e"*64,"action":"start","job_id":None,
+                 "initial_pid":None,"submitted_at":"2099-01-01T00:00:00+00:00"}
+        vm.save(vm.path_for(later["plan_id"]),later,initial=True)
+        self.assertIsNone(vm.latest_completed_stop(IDENT,CONFIG))
+        later["phase"] = "PENDING"
+        vm.save(vm.path_for(later["plan_id"]),later)
+        with self.assertRaises(ValueError):
+            vm.latest_completed_stop(IDENT,CONFIG)
+
+    async def test_stop_reserves_return_receipt_capacity(self):
+        self.receipt("stop","COMPLETE",41)
+        with self.env(), patch.object(vm,"MAX_RECEIPTS",2), \
+                patch.object(vm,"binding",new=AsyncMock(return_value=RUNNING)), \
+                patch.object(vm.tn,"_read",new=AsyncMock()) as read:
+            self.assertFalse((await vm.preflight("stop"))["preflight_passed"])
+            read.assert_not_awaited()
+
     async def test_submit_once_and_preserve_receipt(self):
         with self.env(), patch.object(vm,"binding",new=AsyncMock(return_value=RUNNING)), \
                 patch.object(vm,"baseline",new=AsyncMock(return_value=BASE)), \
