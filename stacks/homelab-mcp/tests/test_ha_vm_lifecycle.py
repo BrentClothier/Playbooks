@@ -55,7 +55,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                  {"dtype":"NIC","mac":"private"},{"dtype":"USB","device":"private"}]
         disk = {"id":source,"type":"VOLUME","locked":False,
                 "guid":{"rawvalue":"123456789"},"readonly":{"rawvalue":"off"},
-                "volsize":{"rawvalue":"34359738368"}}
+                "volsize":{"rawvalue":"34359738368"},
+                "encryption":{"rawvalue":"off"},"keystatus":{"rawvalue":"none"}}
         async def read(method,params):
             if method == "pool.dataset.query":
                 return [disk]
@@ -70,6 +71,41 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             disk["guid"]["rawvalue"] = None
             with self.assertRaises(ValueError):
                 await vm.binding()
+
+
+    def test_positive_zvol_access_evidence(self):
+        def row(enc, key, **flags):
+            return {"encryption":{"rawvalue":enc},"keystatus":{"rawvalue":key},**flags}
+        for value in (row("off","none"),row("off","-"),
+                      row("off","none",locked=False,encrypted=False,key_loaded=False),
+                      row("aes-256-gcm","available"),
+                      row("aes-128-ccm","available",locked=False,encrypted=True,key_loaded=True)):
+            self.assertTrue(vm.zvol_access_verified(value))
+        for value in ({},row(None,None,locked=False),row("off",None),
+                      row("off","available"),row("off","none",locked=True),
+                      row("off","none",encrypted=True),row("off","none",locked=0),
+                      row("aes-256-gcm","unavailable",locked=False),
+                      row("aes-256-gcm","available",locked=True),
+                      row("aes-256-gcm","available",key_loaded=False),
+                      row("aes-256-gcm","available",encrypted=False),
+                      row("aes-256-gcm",None),row("unknown","available")):
+            self.assertFalse(vm.zvol_access_verified(value))
+
+    async def test_preflight_distinguishes_access_and_uncommissioned_binding(self):
+        with self.env(TRUENAS_HA_VM_LIFECYCLE_ENABLED="false"), \
+             patch.object(vm,"binding",new=AsyncMock(side_effect=vm.ZvolAccessUnverified("private"))) as bind:
+            result = await vm.preflight("stop")
+            self.assertEqual(result["blocker"],"ZVOL_ACCESS_UNVERIFIED")
+            self.assertFalse(result["binding_verified"])
+            self.assertFalse(result["preflight_passed"])
+            self.assertIsNone(result["confirmation"])
+            self.assertNotIn("private",str(result))
+            bind.side_effect = None
+            bind.return_value = RUNNING
+            result = await vm.preflight("stop")
+            self.assertTrue(result["binding_verified"])
+            self.assertFalse(result["preflight_passed"])
+            self.assertEqual(result["blocker"],"COMMISSIONING_REQUIRED")
 
     async def test_default_disabled_and_missing_recovery(self):
         with patch.object(vm,"binding",new=AsyncMock(return_value=RUNNING)), \
